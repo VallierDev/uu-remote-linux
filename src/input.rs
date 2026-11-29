@@ -123,6 +123,11 @@ impl Controller {
         }
     }
 }
+/// Cmd hold-back and Cmd+C/V/A/F/X/Z → Ctrl rewrite apply to Mac controllers unless `UU_MAC_SHORTCUTS=0`,
+/// which passes Cmd through as Super immediately (tiling window managers bind Super and Super+drag).
+fn mac_cmd_rewrite(controller: Controller, setting: Option<&str>) -> bool {
+    controller == Controller::Mac && setting != Some("0")
+}
 /// Mac viewer with 「使用 macOS 快捷键」 off sends Cmd as VK_LWIN (verified: Cmd 0x5B, Option 0xA4,
 /// Ctrl 0xA2). Cmd is held back until we know whether it starts a Mac shortcut.
 #[derive(Default)]
@@ -359,7 +364,7 @@ impl InputInjector {
     /// The current desktop controller's platform (connect header controller_platform).
     /// Mobile drags follow `UU_TOUCH_INPUT`: unset = gesture, `touch` = portal touchscreen, `0` = mouse.
     pub fn set_controller(&self, controller: Controller) {
-        self.mac_controller.store(controller == Controller::Mac, std::sync::atomic::Ordering::Relaxed);
+        self.mac_controller.store(mac_cmd_rewrite(controller, std::env::var("UU_MAC_SHORTCUTS").ok().as_deref()), std::sync::atomic::Ordering::Relaxed);
         *self.cmd.lock().unwrap() = CmdState::default();
         let mut touch = self.touch.lock().unwrap();
         self.lift_finger(&mut touch);
@@ -1509,6 +1514,13 @@ mod touch_tests {
         assert_eq!(Controller::from_platform(Some(&json!(1))), Controller::Windows);
         assert_eq!(Controller::from_platform(Some(&json!("Windows"))), Controller::Windows);
         assert_eq!(Controller::from_platform(None), Controller::Other);
+    }
+    #[test]
+    fn mac_cmd_rewrite_follows_uu_mac_shortcuts() {
+        assert!(mac_cmd_rewrite(Controller::Mac, None));
+        assert!(mac_cmd_rewrite(Controller::Mac, Some("1")));
+        assert!(!mac_cmd_rewrite(Controller::Mac, Some("0")));
+        assert!(!mac_cmd_rewrite(Controller::Windows, None));
     }
     #[test]
     fn a_press_scrolls_past_the_slop_and_selects_when_held() {
