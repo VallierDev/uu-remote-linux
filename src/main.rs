@@ -74,6 +74,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use webrtc::WebRtcSession;
 
+const DEFAULT_CLIENT_VERSION: &str = "4.45.0.4318";
+const DEFAULT_VERSION_CODE: &str = "4318";
+
 /// Set before a normal return when the host must come back in the other mode (signed in / out).
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
