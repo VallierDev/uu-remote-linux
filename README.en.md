@@ -459,8 +459,8 @@ Common environment variables:
 |---|---|
 | `UU_CONFIG` | Config file path (default `~/.config/uuremote/config.json`) |
 | `UU_BASE_URL` | Cloud API base URL (default `https://api.nrd.nie.163.com`); corresponds to `base_url` in config file, environment variable takes precedence; a set but invalid value (e.g. missing `https://`) is an error; a successful QR login saves the address it used as `base_url` in the config file, so a host service started without the variable sends the credentials to the same server. For a lasting setup use only the config file `base_url` and do not set this variable in the systemd unit: it overrides the config file, and if it differs from the address used at login the credentials go to the other server |
-| `UU_CLIENT_VERSION` | Reported host client version (`x-param-vn` and User-Agent), default `4.45.0.4318`; corresponds to `client_version` in config file, environment variable takes precedence |
-| `UU_VERSION_CODE` | Reported host version code (`x-param-vc`), default `4318`; corresponds to `version_code` in config file, environment variable takes precedence |
+| `UU_CLIENT_VERSION` | Reported UU client version (`x-param-vn` and User-Agent), default `4.49.0.6162`; corresponds to `client_version` in config file, environment variable takes precedence |
+| `UU_VERSION_CODE` | Reported UU client version code (`x-param-vc`), default `6162`; corresponds to `version_code` in config file, environment variable takes precedence |
 | `UU_DESKTOP_BACKEND` | `auto` / `x11` / `wayland` / `portal` / `kms` (experimental feature) / `none` (headless) |
 | `UU_DESKTOP_RESIZE=0` | on X11, keep the desktop resolution and only scale the encoded stream when the viewer picks a resolution |
 | `UU_NVENC_RGB=0` / `=1` | NVENC encodes BGRA directly (saves CPU). Off by default when a monitor is connected to the NVIDIA card (slower when the desktop is composited on the same GPU); `0` forces off, `1` forces on |

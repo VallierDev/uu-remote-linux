@@ -9,7 +9,7 @@
   "csrf": "<csrf token>",
   "sign_key": "<optional: overrides the built-in signing key>",
   "ffmpeg_root": "<optional: bundled FFmpeg prefix; default uses ffmpeg on PATH>",
-  "client_version": "<optional: reported client version (x-param-vn), default 4.45.0.4318>",
-  "version_code": "<optional: reported client version code (x-param-vc), default 4318>",
+  "client_version": "<optional: reported client version (x-param-vn), default 4.49.0.6162>",
+  "version_code": "<optional: reported client version code (x-param-vc), default 6162>",
   "base_url": "<optional: cloud API base URL, default https://api.nrd.nie.163.com>"
 }

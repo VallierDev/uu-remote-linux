@@ -272,7 +272,7 @@ impl UUAuthClient {
         if let Ok(v) = HeaderValue::from_str(&ua) {
             headers.insert("User-Agent", v);
         } else {
-            headers.insert("User-Agent", HeaderValue::from_static("UURemote/4.45.0 (Windows NT 10.0; Win64; x64)"));
+            headers.insert("User-Agent", HeaderValue::from_static("UURemote/4.49.0 (Windows NT 10.0; Win64; x64)"));
         }
         if !self.creds.token.is_empty() {
             if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.creds.token)) { headers.insert("Authorization", v); }
@@ -449,9 +449,9 @@ mod guest_tests {
     fn version_headers_report_modern_client_version() {
         let client = UUAuthClient::new(Credentials::default());
         let headers = client.build_headers("GET", "/api/v1/test", "");
-        assert_eq!(headers["x-param-vn"], "4.45.0.4318");
-        assert_eq!(headers["x-param-vc"], "4318");
-        assert_eq!(headers["user-agent"], "UURemote/4.45.0 (Windows NT 10.0; Win64; x64)");
+        assert_eq!(headers["x-param-vn"], "4.49.0.6162");
+        assert_eq!(headers["x-param-vc"], "6162");
+        assert_eq!(headers["user-agent"], "UURemote/4.49.0 (Windows NT 10.0; Win64; x64)");
     }
 }
 
