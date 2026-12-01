@@ -50,21 +50,21 @@ pub fn ffmpeg_root() -> Option<PathBuf> {
 }
 
 /// Reported client version (x-param-vn and User-Agent).
-/// Defaults to matching modern official Windows client (4.49.0.6162).
+/// Defaults to the version for this binary.
 /// Can be overridden via UU_CLIENT_VERSION or config "client_version".
 pub fn client_version() -> String {
     std::env::var("UU_CLIENT_VERSION").ok().filter(|v| !v.is_empty())
         .or_else(|| file().ok().flatten().and_then(|f| f.get("client_version")).and_then(|v| v.as_str()).map(str::to_owned))
-        .unwrap_or_else(|| "4.49.0.6162".into())
+        .unwrap_or_else(|| crate::DEFAULT_CLIENT_VERSION.into())
 }
 
 /// Reported client version code (x-param-vc).
-/// Defaults to matching modern official Windows client (6162).
+/// Defaults to the version code for this binary.
 /// Can be overridden via UU_VERSION_CODE or config "version_code".
 pub fn version_code() -> String {
     std::env::var("UU_VERSION_CODE").ok().filter(|v| !v.is_empty())
         .or_else(|| file().ok().flatten().and_then(|f| f.get("version_code")).and_then(|v| v.as_str()).map(str::to_owned))
-        .unwrap_or_else(|| "6162".into())
+        .unwrap_or_else(|| crate::DEFAULT_VERSION_CODE.into())
 }
 
 /// Why no base URL can be used. `Display` is the English log text; `localized` is for windows.
