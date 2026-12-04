@@ -19,6 +19,7 @@ use crate::capture_setting::{VideoCodec, VideoSettings};
 /// Default frame rate; the viewer's 帧率 setting overrides it per connection.
 pub const FPS: u64 = 60;
 
+
 /// Refresh rate reported to the viewer (display_info / capability / codec negotiation), like the
 /// official hosts report the monitor's mode (official Mac capability: 120). `UU_DISPLAY_FPS` overrides;
 /// Hyprland from `hyprctl -j monitors`, X11 from the current `xrandr` mode, otherwise 60.
@@ -87,6 +88,31 @@ fn gop_frames(fps: u32, in_process: bool) -> u64 {
     ((f64::from(fps) * seconds).round() as u64).max(1)
 }
 const MAX_ACCESS_UNIT: usize = 8 * 1024 * 1024;
+
+/// True when the unit carries at least one slice, i.e. an actual picture.
+///
+/// A unit holding only AUD/SPS/PPS/SEI is a parameter-set prefix emitted by
+/// encoders that do not repeat headers (the V4L2 M2M encoders do not); it
+/// belongs to the picture that follows it.
+fn has_slice_for(bytes: &[u8], codec: VideoCodec) -> bool {
+    match codec {
+        VideoCodec::H264 => !nal_offsets_for(bytes, 1, codec).is_empty()
+                         || !nal_offsets_for(bytes, 5, codec).is_empty(),
+        VideoCodec::H265 => {
+            let mut found = false;
+            let mut i = 0;
+            while i + 3 < bytes.len() {
+                let prefix = if bytes[i..].starts_with(&[0, 0, 0, 1]) { 4 }
+                    else if bytes[i..].starts_with(&[0, 0, 1]) { 3 } else { i += 1; continue };
+                if let Some(kind) = hevc_nal_kind(bytes, i + prefix) {
+                    if kind < 32 { found = true; break; }
+                }
+                i += prefix;
+            }
+            found
+        }
+    }
+}
 
 fn nal_offsets_for(bytes: &[u8], kind: u8, codec: VideoCodec) -> Vec<usize> {
     let mut result = Vec::new();
@@ -857,27 +883,27 @@ async fn read_encoder_with(
         let max_kbps = settings.max_kbps().unwrap_or(30_000) as i64;
         let config = crate::inproc_encoder::Config {
             portal: portal.clone(),
-            display: display.clone(), input: size, output: settings.output, fps: u32::from(settings.fps),
-            gop: gop_frames(settings.fps, true) as u32, cq: settings.cq() as u32,
+            display: display.clone(), input: size, output: settings.output, fps: settings.effective_fps(),
+            gop: gop_frames(settings.effective_fps(), true) as u32, cq: settings.cq() as u32,
             target_bps: settings.max_kbps().map_or(16_000, |k| i64::from(k) * 3 / 4) * 1000,
             max_bps: max_kbps * 1000, buffer_bits: i64::from(buffer_for(&settings, encoder)) * 1000, codec: settings.codec, chroma: settings.chroma,
             vaapi: encoder == Encoder::Vaapi,
         };
         log::info!("Desktop encoder: display={} source={}x{} output={:?} fps={} cq={} maxrate={}k encoder={} source={} pipeline=in-process",
-            display,size.0,size.1,settings.output,settings.fps,config.cq,max_kbps,encoder.name_for(settings.codec),
+            display,size.0,size.1,settings.output,settings.effective_fps(),config.cq,max_kbps,encoder.name_for(settings.codec),
             crate::video_select::encoder_source_label(selection.encoder_source));
         return read_inprocess(config, latest, sequence, idr, budget, (settings.source_id, settings.source_generation)).await;
     }
     let source_size = size;
     let size = format!("{}x{}", size.0, size.1);
-    let fps = settings.fps.to_string();
+    let fps = settings.effective_fps().to_string();
     // Keep the IDR interval at 2 s whatever the frame rate.
-    let gop = gop_frames(settings.fps, false).to_string();
+    let gop = gop_frames(settings.effective_fps(), false).to_string();
     let (maxrate, _) = rate_args(&settings, encoder);
     let cq = settings.cq().to_string();
     // x11grab delivers bgr0; the Wayland/portal/KMS pipe is bgra.
     let rgb = nvenc_rgb_input(&settings, encoder, if wayland { "bgra" } else { "bgr0" });
-    log::info!("Desktop encoder: display={} source={} output={:?} fps={} cq={} maxrate={} encoder={} source={} pix_fmt={} low_latency=true",display,size,settings.output,settings.fps,cq,maxrate,encoder.name_for(settings.codec),crate::video_select::encoder_source_label(selection.encoder_source),if encoder == Encoder::Vaapi { "nv12" } else { rgb.unwrap_or(chroma_args(&settings, encoder).1) });
+    log::info!("Desktop encoder: display={} source={} output={:?} fps={} cq={} maxrate={} encoder={} source={} pix_fmt={} low_latency=true",display,size,settings.output,settings.effective_fps(),cq,maxrate,encoder.name_for(settings.codec),crate::video_select::encoder_source_label(selection.encoder_source),if encoder == Encoder::Vaapi { "nv12" } else { rgb.unwrap_or(chroma_args(&settings, encoder).1) });
     // A bundled FFmpeg prefix (config ffmpeg_root / UU_FFMPEG_ROOT) or `ffmpeg` on PATH.
     let ffmpeg = ffmpeg_spec();
     let mut command = ffmpeg.command();
@@ -910,7 +936,7 @@ async fn read_encoder_with(
         let executable=std::path::PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os="linux"))]
         let executable=std::env::current_exe().map_err(|e|format!("Capture executable: {e}"))?;
-        let mut capture_command=wayland_capture_command(&executable,settings.fps);
+        let mut capture_command=wayland_capture_command(&executable,settings.effective_fps());
         if let Some(output)=selected_output {capture_command.env("UU_WAYLAND_OUTPUT",&output.name);}
         let mut capture=capture_command
             .env("UU_WAYLAND_DEMAND","1")
@@ -921,7 +947,7 @@ async fn read_encoder_with(
         command.stdin(source);
         native_capture=Some(capture);
     } else if wayland { command.stdin(std::process::Stdio::piped()); }
-    let timing = timing_args(ffmpeg_timing_mode(&ffmpeg).await, settings.fps);
+    let timing = timing_args(ffmpeg_timing_mode(&ffmpeg).await, settings.effective_fps());
     let mut output_args = timing;
     output_args.extend(["-f".into(), if settings.codec == VideoCodec::H265 { "hevc".into() } else { "h264".into() }, "pipe:1".into()]);
     let mut child=command.args(output_args)
@@ -934,7 +960,7 @@ async fn read_encoder_with(
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
         Some(EncoderTask(tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
-            let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.fps)));
+            let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps())));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut bytes=vec![0;capture.width as usize*capture.height as usize*4];
             loop {
@@ -952,22 +978,32 @@ async fn read_encoder_with(
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
         Some(EncoderTask(tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
-            let interval=Duration::from_nanos(1_000_000_000/u64::from(settings.fps));
+            let interval=Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps()));
             let mut tick=tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let (width,height)=session.size();
             let mut frame=vec![0;(width as usize)*(height as usize)*4];
             let mut version=None;
+            let (mut fresh,mut repeated)=(0u32,0u32);
+            let mut window=std::time::Instant::now();
             loop {
                 tick.tick().await;
                 let permit=budget.clone().acquire_owned().await.map_err(|_|"Encoder stopped")?;
                 permits_tx.send(permit).await.map_err(|_|"Encoder stopped")?;
                 let session=session.clone();
-                (frame,version)=tokio::task::spawn_blocking(move || {
-                    session.capture_changed(&mut frame,&mut version)?;
-                    Ok::<_,String>((frame,version))
+                let (next,next_version,changed)=tokio::task::spawn_blocking(move || {
+                    let changed=session.capture_changed(&mut frame,&mut version)?;
+                    Ok::<_,String>((frame,version,changed))
                 }).await.map_err(|e|format!("Portal capture worker: {e}"))??;
+                (frame,version)=(next,next_version);
                 sink.write_all(&frame).await.map_err(|e|format!("Portal encoder pipe: {e}"))?;
+                // Repeats are expected on a static desktop; a compositor that stopped painting
+                // (powered-off outputs) sends zero new frames while the stream still looks alive.
+                if changed { fresh+=1; } else { repeated+=1; }
+                if window.elapsed()>=Duration::from_secs(30) {
+                    log::info!("Portal frames: new={fresh} repeated={repeated} window_s={}",window.elapsed().as_secs());
+                    (fresh,repeated)=(0,0); window=std::time::Instant::now();
+                }
             }
         })))
     } else if let Some(mut capture)=native_capture {
@@ -976,7 +1012,7 @@ async fn read_encoder_with(
             use tokio::io::AsyncWriteExt;
             tokio::select! {
                 result=async {
-                    let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.fps)));
+                    let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps())));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         let permit=budget.clone().acquire_owned().await.map_err(|_|"Encoder stopped")?;
@@ -996,6 +1032,9 @@ async fn read_encoder_with(
     } else { None };
     let mut stdout = child.stdout.take().ok_or("Encoder stdout missing")?;
     let mut pending = Vec::new();
+    // Parameter sets that arrived in an access unit of their own, waiting for the
+    // picture they belong to.
+    let mut prefix: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16384];
     let mut gate = DependencyGate::default();
     loop {
@@ -1008,7 +1047,20 @@ async fn read_encoder_with(
             if aud.len() < 2 { break; }
             let next = aud[1];
             if next > MAX_ACCESS_UNIT { return Err("Encoder access unit exceeds limit".into()); }
-            let frame: bytes::Bytes = pending.drain(..next).collect::<Vec<u8>>().into();
+            let mut unit: Vec<u8> = pending.drain(..next).collect();
+            if !has_slice_for(&unit, settings.codec) {
+                // Header-only unit: hold it for the picture that follows instead of
+                // dropping the parameter sets together with it.
+                prefix.extend_from_slice(&unit);
+                if prefix.len() > MAX_ACCESS_UNIT { prefix.clear(); }
+                continue;
+            }
+            let frame: bytes::Bytes = if prefix.is_empty() {
+                unit.into()
+            } else {
+                prefix.extend_from_slice(&unit);
+                std::mem::take(&mut prefix).into()
+            };
             let sequence = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let permit=if wayland {Some(permits_rx.recv().await.ok_or("Capture producer stopped")?)} else {None};
             gate.submit(&latest, Arc::new(CompleteFrame { source_generation: settings.source_generation, source_id: settings.source_id,
@@ -1224,7 +1276,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // The privacy screen swaps the portal stream to a virtual output that can have another size.
     let mut portal_size = portal.as_ref().map(|p| p.size());
     let mut previous = None;
-    let mut timeline = RtpTimeline { fps: u64::from(current.fps), ..Default::default() };
+    let mut timeline = RtpTimeline { fps: u64::from(current.effective_fps()), ..Default::default() };
     let mut settings_open = true;
     let mut frames = 0u64;
     let mut skipped = 0u64;
@@ -1278,7 +1330,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
         if next != current || send_interrupted {
             let discard = next.codec != current.codec || next.source_generation != current.source_generation || next.source_id != current.source_id || send_interrupted;
             current = next;
-            timeline.fps = u64::from(next.fps);
+            timeline.fps = u64::from(next.effective_fps());
             // A viewer resolution choice may have changed the X11 display mode (desktop_mode).
             if let Some(resized) = x11_resized(&display, portal_stream, size) { size = resized; }
             if discard {
@@ -1391,6 +1443,12 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_quality_encodes_at_the_8m_ceiling() {
+        assert_eq!(super::rate_args(&crate::capture_setting::VideoSettings::default(), super::Encoder::Cpu).0,
+            format!("{}k", crate::video_governor::AUTO_CEILING_KBPS));
+    }
+
     #[test]
     fn nvidia_display_is_detected_from_connected_connectors() {
         use std::os::unix::fs::symlink;
@@ -1846,8 +1904,9 @@ mod tests {
     fn hevc_options_keep_420_low_latency_and_existing_rate_policy() {
         let settings = VideoSettings { codec: VideoCodec::H265, ..Default::default() };
         let cpu = cpu_hevc_options(&settings, "30");
+        // Auto quality now caps at 8 Mbit/s instead of the old 30M VBV fallback.
         for pair in [["-c:v", "libx265"], ["-profile:v", "main"], ["-pix_fmt", "yuv420p"],
-            ["-bf", "0"], ["-bufsize", "30000k"]] {
+            ["-bf", "0"], ["-bufsize", "8000k"]] {
             assert!(cpu.windows(2).any(|window| window == pair));
         }
         let params = x265_params("30");

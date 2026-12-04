@@ -11,10 +11,16 @@
 //! (`loginctl unlock-session`, allowed for the session owner), which avoids remote keystrokes
 //! and gives an exact wrong-password result. The password is never logged or stored.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::watch;
+
+mod logind;
+#[cfg_attr(test, allow(dead_code))] // not called from tests: it kills real processes
+mod stale_greeter;
 
 /// Official UnlockResult cases (LockScreenManager).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,10 +35,44 @@ extern "C" {
     fn uu_pam_check(service: *const libc::c_char, user: *const libc::c_char, password: *const libc::c_char) -> libc::c_int;
 }
 
+// Resolve once: execvp's unsuccessful PATH candidates are also recorded by auditd.
+fn loginctl_path() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .map(|dir| dir.join("loginctl"))
+            .find(|path| path.is_file() && std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                .map(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) == 0 }).unwrap_or(false))
+            .and_then(|path| std::fs::canonicalize(path).ok())
+    }).as_deref()
+}
+
+#[cfg(test)]
+static COMMAND_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn bounded_command(path: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    #[cfg(test)]
+    COMMAND_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut child = Command::new(path).args(args).stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() { return None; }
+                let mut text = String::new();
+                child.stdout.take()?.take(4096).read_to_string(&mut text).ok()?;
+                return Some(text.trim().to_owned());
+            }
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    }
+}
+
 fn loginctl(args: &[&str]) -> Option<String> {
-    let out = Command::new("loginctl").args(args).output().ok()?;
-    if !out.status.success() { return None; }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    bounded_command(loginctl_path()?, args, Duration::from_secs(3)).filter(|s| !s.is_empty())
 }
 
 /// The logind session that owns this user's graphical display.
@@ -41,10 +81,17 @@ fn display_session() -> Option<String> {
     loginctl(&["show-user", &uid, "-p", "Display", "--value"])
 }
 
-pub fn locked_now() -> Option<bool> { display_session().as_deref().and_then(session_locked) }
+pub fn locked_now() -> Option<bool> { observed_now().map(|(_, locked)| locked) }
+
+/// The display session and its lock state, read together (loginctl fallback).
+fn observed_now() -> Option<Observed> {
+    let session = display_session()?;
+    let locked = session_locked(&session)?;
+    Some((session, locked))
+}
 
 fn session_locked(session: &str) -> Option<bool> {
-    loginctl(&["show-session", session, "-p", "LockedHint", "--value"]).map(|v| v == "yes")
+    loginctl(&["show-session", session, "-p", "LockedHint", "--value"]).and_then(|v| match v.as_str() { "yes" => Some(true), "no" => Some(false), _ => None })
 }
 
 fn user_name() -> Option<String> {
@@ -78,28 +125,52 @@ pub fn supported() -> bool {
     *SUPPORTED.get_or_init(|| pam_available() && display_session().is_some())
 }
 
-/// Current lock state (None = unknown), refreshed every second by one background thread.
+/// Current lock state (None = unknown), shared by all desktop connections.
 pub fn watch_locked() -> watch::Receiver<Option<bool>> {
     static STATE: OnceLock<watch::Sender<Option<bool>>> = OnceLock::new();
     STATE.get_or_init(|| {
         let (tx, _) = watch::channel(None);
-        let sender = tx.clone();
+        let mut state = LockState::new(tx.clone());
         std::thread::Builder::new().name("uu-lock-state".into()).spawn(move || {
-            let mut session = None;
-            loop {
-                if session.is_none() { session = display_session(); }
-                let locked = session.as_deref().and_then(session_locked);
-                if locked.is_none() { session = None; } // session ended or changed: look it up again
-                sender.send_if_modified(|current| if *current != locked {
-                    log::info!("Desktop lock state: {}", match locked { Some(true) => "locked", Some(false) => "unlocked", None => "unknown" });
-                    if locked == Some(true) { log::info!("Desktop is locked; capture continues while the compositor supplies frames"); }
-                    *current = locked; true
-                } else { false });
-                std::thread::sleep(Duration::from_secs(1));
-            }
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .expect("lock monitor runtime").block_on(logind::monitor(&mut state));
         }).expect("spawn lock state thread");
         tx
     }).subscribe()
+}
+
+/// A logind session id and its `LockedHint`, read in one snapshot.
+type Observed = (String, bool);
+
+/// An unlock is a session seen locked and then seen unlocked. `User.Display` moving from a locked
+/// session to another, unlocked one is not: nothing was unlocked, and neither session's greeter
+/// is stale.
+fn same_session_unlocked(before: Option<(&str, bool)>, after: Option<(&str, bool)>) -> bool {
+    matches!((before, after), (Some((was, true)), Some((now, false))) if was == now)
+}
+
+/// Publishes the display session's lock state and remembers which session it was read from, so an
+/// unlock is acted on for the session that produced it and not for whichever owns the display later.
+struct LockState { sender: watch::Sender<Option<bool>>, observed: Option<Observed> }
+
+impl LockState {
+    fn new(sender: watch::Sender<Option<bool>>) -> Self { Self { sender, observed: None } }
+
+    fn publish(&mut self, observed: Option<Observed>) {
+        fn view(observed: &Option<Observed>) -> Option<(&str, bool)> { observed.as_ref().map(|(session, locked)| (session.as_str(), *locked)) }
+        let unlocked = same_session_unlocked(view(&self.observed), view(&observed));
+        let locked = observed.as_ref().map(|(_, locked)| *locked);
+        self.sender.send_if_modified(|current| if *current != locked {
+            log::info!("Desktop lock state: {}", match locked { Some(true) => "locked", Some(false) => "unlocked", None => "unknown" });
+            if locked == Some(true) { log::info!("Desktop is locked; capture continues while the compositor supplies frames"); }
+            *current = locked; true
+        } else { false });
+        #[cfg(not(test))]
+        if unlocked { if let Some((session, _)) = &observed { stale_greeter::reap_after_unlock(session.clone()); } }
+        #[cfg(test)]
+        let _ = unlocked;
+        self.observed = observed;
+    }
 }
 
 /// Verifies the session user's password and unlocks the display session. Blocking (PAM may
@@ -111,21 +182,31 @@ pub fn unlock(password: String) -> UnlockResult {
     result
 }
 
+/// 100 ms polls (2 s) the lock screen greeter gets to exit after logind's Unlock.
+#[cfg_attr(test, allow(dead_code))]
+const GREETER_EXIT_POLLS: u32 = 20;
+
 fn unlock_with(password: &str) -> UnlockResult {
     let Some(session) = display_session() else { return UnlockResult::NoLoggedInUser };
     if session_locked(&session) == Some(false) { return UnlockResult::Success; }
     let Some(user) = user_name() else { return UnlockResult::NoLoggedInUser };
     if password.is_empty() || password.contains('\0') { return UnlockResult::WrongPassword; }
     match pam_check(&user, password) { 0 => {}, 1 => return UnlockResult::WrongPassword, _ => return UnlockResult::Failed }
-    if Command::new("loginctl").args(["unlock-session", &session]).status().map(|s| !s.success()).unwrap_or(true) {
+    let requested_at = stale_greeter::boot_ticks();
+    if loginctl_path().and_then(|path| bounded_command(path, &["unlock-session", &session], Duration::from_secs(3))).is_none() {
         return UnlockResult::NoPermission;
     }
     if let Err(error) = crate::capture::keep_display_awake() {
         log::warn!("Display wake after auto unlock failed: {error}");
     }
     // Post-unlock confirmation like the official host: the lock screen must actually go away.
-    for _ in 0..100 { // GNOME takes ~3 s to drop the shield after logind's Unlock
+    for attempt in 0..100 { // GNOME takes ~3 s to drop the shield after logind's Unlock
         if session_locked(&session) == Some(false) { return UnlockResult::Success; }
+        // KDE unlocks only once its greeter has exited; a healthy one is gone within milliseconds.
+        #[cfg(not(test))]
+        if attempt == GREETER_EXIT_POLLS { if let Some(at) = requested_at { stale_greeter::kill_ignoring_unlock(&session, at); } }
+        #[cfg(test)]
+        let _ = (attempt, requested_at);
         std::thread::sleep(Duration::from_millis(100));
     }
     UnlockResult::Failed
@@ -204,6 +285,44 @@ pub fn password_from_args(args: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unknown_state_is_preserved_and_repeated_states_do_not_notify() {
+        let (tx, mut rx) = watch::channel(Some(true));
+        let mut state = LockState::new(tx);
+        state.publish(None);
+        assert_eq!(*rx.borrow_and_update(), None);
+        state.publish(None);
+        assert!(!rx.has_changed().unwrap());
+        state.publish(Some(("3".into(), false)));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), Some(false));
+        // The same state read from another session does not notify, but the session is remembered.
+        state.publish(Some(("7".into(), false)));
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(state.observed, Some(("7".into(), false)));
+    }
+
+    #[test]
+    fn only_the_session_seen_locked_and_then_unlocked_counts_as_unlocked() {
+        assert!(same_session_unlocked(Some(("3", true)), Some(("3", false))));
+        // Session 3 logs out while locked and the display moves to session 7: no unlock, and a
+        // later lock state of 7 must never be taken for 3's.
+        assert!(!same_session_unlocked(Some(("3", true)), Some(("7", false))));
+        assert!(!same_session_unlocked(Some(("3", true)), Some(("7", true))));
+        assert!(!same_session_unlocked(Some(("3", true)), Some(("31", false))));
+        // No lock was seen, or the state in between was unknown.
+        assert!(!same_session_unlocked(Some(("3", false)), Some(("3", false))));
+        assert!(!same_session_unlocked(None, Some(("3", false))));
+        assert!(!same_session_unlocked(Some(("3", true)), None));
+    }
+
+    #[test]
+    fn hung_fallback_is_killed_and_reaped() {
+        let start = std::time::Instant::now();
+        assert_eq!(bounded_command(Path::new("/bin/sleep"), &["10"], Duration::from_millis(30)), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
     #[test]
     fn password_comes_from_the_official_key_field() {
         assert_eq!(password_from_args(br#"{"key":"p@ss word"}"#).as_deref(), Some("p@ss word"));

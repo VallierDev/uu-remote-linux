@@ -23,7 +23,7 @@ impl std::fmt::Display for RoomError {
     }
 }
 
-pub const BASE_URL: &str = "https://api.nrd.nie.163.com";
+pub const DEFAULT_BASE_URL: &str = "https://api.nrd.nie.163.com";
 
 /// Account binding and request-signing key. Never committed: loaded at startup from
 /// a private config file or environment variables (see config.example.json).
@@ -37,6 +37,8 @@ pub struct Credentials {
     pub csrf: String,
     /// HMAC-SHA256 key for x-param-sign.
     pub sign_key: String,
+    /// Custom cloud API base URL, read with the token so it always goes to the server that issued it.
+    pub base_url: Option<String>,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -58,12 +60,15 @@ impl Credentials {
             user_id: get("user_id"), device_id: get("device_id"), client_id: get("client_id"),
             system_id: get("system_id"), token: get("token"), csrf: get("csrf"),
             sign_key: Some(get("sign_key")).filter(|k| !k.is_empty()).unwrap_or_else(|| DEFAULT_SIGN_KEY.into()),
+            base_url: crate::config::custom_base_url_in(file)?,
         };
         let missing: Vec<&str> = [("user_id", &creds.user_id), ("device_id", &creds.device_id), ("client_id", &creds.client_id),
             ("system_id", &creds.system_id), ("token", &creds.token), ("csrf", &creds.csrf), ("sign_key", &creds.sign_key)]
             .iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| *k).collect();
         if missing.is_empty() { Ok(creds) } else { Err(format!("missing credential settings: {}", missing.join(", "))) }
     }
+
+    pub fn api_base(&self) -> &str { self.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL) }
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +186,12 @@ fn proxy_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+fn client_user_agent(version: &str) -> Result<HeaderValue, reqwest::header::InvalidHeaderValue> {
+    let short_version = version.split('.').take(3).collect::<Vec<_>>().join(".");
+    let user_agent = format!("UURemote/{short_version} (Windows NT 10.0; Win64; x64)");
+    HeaderValue::from_str(&user_agent)
+}
+
 impl UUAuthClient {
     pub fn new(creds: Credentials) -> Self {
         let http = http_client_builder()
@@ -238,10 +249,13 @@ impl UUAuthClient {
             .as_secs();
         let ts = now.to_string();
 
+        let vn = crate::config::client_version();
+        let vc = crate::config::version_code();
+
         let mut param_map = BTreeMap::new();
         param_map.insert("x-param-plat".into(), "1".into());
-        param_map.insert("x-param-vn".into(), "4.42.0.2770".into());
-        param_map.insert("x-param-vc".into(), "2770".into());
+        param_map.insert("x-param-vn".into(), vn.clone());
+        param_map.insert("x-param-vc".into(), vc);
         param_map.insert("x-param-pkgn".into(), "com.netease.gameviewer".into());
         param_map.insert("x-param-chn".into(), "gwqd".into());
         param_map.insert("x-param-lang".into(), "zh-CN".into());
@@ -259,10 +273,10 @@ impl UUAuthClient {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         headers.insert("Accept", HeaderValue::from_static("application/json"));
-        headers.insert(
-            "User-Agent",
-            HeaderValue::from_static("UURemote/4.42.0 (Windows NT 10.0; Win64; x64)"),
-        );
+        let user_agent = client_user_agent(&vn).unwrap_or_else(|_| {
+            client_user_agent(crate::DEFAULT_CLIENT_VERSION).expect("default client version forms a valid User-Agent")
+        });
+        headers.insert("User-Agent", user_agent);
         if !self.creds.token.is_empty() {
             if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.creds.token)) { headers.insert("Authorization", v); }
             if self.guest_id.is_none() {
@@ -288,7 +302,7 @@ impl UUAuthClient {
     /// Signed JSON POST; returns (HTTP status, decoded body).
     pub async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
         let body_str = serde_json::to_string(body).map_err(|e| e.to_string())?;
-        let resp = self.http.post(format!("{}{}", BASE_URL, path))
+        let resp = self.http.post(format!("{}{}", self.creds.api_base(), path))
             .headers(self.build_headers("POST", path, &body_str)).body(body_str)
             .send().await.map_err(|e| format!("HTTP post {path} failed: {}", transport_error(&e)))?;
         let status = resp.status().as_u16();
@@ -302,7 +316,7 @@ impl UUAuthClient {
         let started = std::time::Instant::now();
         let body_str = body.map(serde_json::to_string).transpose()
             .map_err(|_| QrRequestError::new(QrRequestErrorKind::Request, "encode", started, None))?.unwrap_or_default();
-        let request = self.http.post(format!("{}{}", BASE_URL, path)).timeout(timeout)
+        let request = self.http.post(format!("{}{path}", self.creds.api_base())).timeout(timeout)
             .headers(self.build_headers("POST", path, &body_str)).body(body_str);
         send_qr_request(request, started).await
     }
@@ -324,7 +338,7 @@ impl UUAuthClient {
     }
     /// Account share info is a GET (POST answers 405, verified live).
     pub async fn assist_get(&self, path: &str) -> Result<(u16, serde_json::Value), String> {
-        let request = self.http.get(format!("{BASE_URL}{path}")).headers(self.build_headers("GET", path, "")).build()
+        let request = self.http.get(format!("{}{path}", self.creds.api_base())).headers(self.build_headers("GET", path, "")).build()
             .map_err(|_| "assist request construction failed")?;
         self.assist_send(request).await
     }
@@ -340,7 +354,7 @@ impl UUAuthClient {
 
     fn assist_request(&self, path: &str, body: Option<&serde_json::Value>) -> Result<reqwest::Request, String> {
         let body = body.map(serde_json::to_string).transpose().map_err(|_| "assist request encoding failed")?.unwrap_or_default();
-        self.http.post(format!("{BASE_URL}{path}"))
+        self.http.post(format!("{}{path}", self.creds.api_base()))
             .headers(self.build_headers("POST", path, &body)).body(body).build()
             .map_err(|_| "assist request construction failed".into())
     }
@@ -432,6 +446,16 @@ mod guest_tests {
     fn proxy_opt_in_accepts_only_explicit_truthy_values() {
         for value in ["1", "true", "TRUE", " yes ", "On"] { assert!(super::proxy_requested(value)); }
         for value in ["", "0", "false", "no", "off", "2"] { assert!(!super::proxy_requested(value)); }
+    }
+
+    #[test]
+    fn version_headers_report_binary_default() {
+        let client = UUAuthClient::new(Credentials::default());
+        let headers = client.build_headers("GET", "/api/v1/test", "");
+        let (short_version, version_code) = crate::DEFAULT_CLIENT_VERSION.rsplit_once('.').unwrap();
+        assert_eq!(headers["x-param-vn"], crate::DEFAULT_CLIENT_VERSION);
+        assert_eq!(headers["x-param-vc"], version_code);
+        assert_eq!(headers["user-agent"], format!("UURemote/{short_version} (Windows NT 10.0; Win64; x64)").as_str());
     }
 }
 

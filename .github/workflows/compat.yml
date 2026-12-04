@@ -1,0 +1,147 @@
+name: Build compat (old glibc)
+
+# The regular release packages are built on Ubuntu 22.04 and need glibc >= 2.35.
+# Older distributions that are still in use (Deepin/UOS V20, Debian 10, Kylin and
+# other domestic desktops derived from them) ship glibc 2.28, so this workflow
+# builds an X11-only tarball inside a Debian 10 container and asserts that the
+# binary asks for nothing newer than GLIBC_2.28.
+#
+# Scope: X11 host only (no Wayland/portal plugins, no experimental viewer). Those
+# sessions need libei/PipeWire/newer Wayland that these systems do not have anyway.
+#
+# Triggered by Release finishing, like loongarch64.yml, so the release already
+# exists when the tarball is attached. workflow_dispatch builds a branch by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (empty = version from Cargo.toml)"
+        required: false
+        default: ""
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compat-${{ github.event.workflow_run.head_sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: debian:10
+  GLIBC_MAX: "2.28"
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ github.event.inputs.version }}"
+          [ -n "$version" ] || version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          version="${version#v}"
+          [ -n "$version" ] || { echo "::error::no version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check the release exists
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.ver.outputs.version }}
+        run: gh release view "$TAG" >/dev/null
+
+      - name: Build inside Debian 10
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          cat > "$RUNNER_TEMP/container.sh" <<'CONTAINER'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive CARGO_TERM_COLOR=always
+          # Debian 10 is archived: point apt at archive.debian.org.
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian buster main
+          deb http://archive.debian.org/debian-security buster/updates main
+          EOF
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config ca-certificates curl git file clang \
+            libx11-dev libxext-dev libxtst-dev libxfixes-dev libgtk-3-dev
+          curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # Current rustc passes linker flags that binutils 2.31 does not know
+          # (e.g. --no-rosegment); link with the LLD bundled in the rustc sysroot,
+          # driven by clang so the library search paths stay intact.
+          sysroot=$(rustc --print sysroot)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p /usr/local/lib/rustc-lld
+          ln -sf "$sysroot/lib/rustlib/$host/bin/rust-lld" /usr/local/lib/rustc-lld/ld.lld
+          export PATH="/usr/local/lib/rustc-lld:$PATH"
+          printf '#!/bin/sh\nexec clang -fuse-ld=lld "$@"\n' > /usr/local/bin/uu-clang
+          chmod +x /usr/local/bin/uu-clang
+          triple_env=$(echo "$host" | tr 'a-z-' 'A-Z_')
+          export "CARGO_TARGET_${triple_env}_LINKER=uu-clang"
+
+          cargo build --release --locked --bin uuremote-server
+          bin=target/release/uuremote-server
+          file "$bin"
+          readelf -d "$bin" | grep -q libgtk-3 || { echo "::error::not linked against GTK3"; exit 1; }
+          highest=$(readelf --version-info "$bin" | grep -oE 'Name: GLIBC_2\.[0-9]+(\.[0-9]+)?' \
+            | sed 's/Name: GLIBC_//' | sort -V | tail -1)
+          echo "highest required glibc symbol version: $highest (allowed: <= $GLIBC_MAX)"
+          [ "$(printf '%s\n%s\n' "$GLIBC_MAX" "$highest" | sort -V | tail -1)" = "$GLIBC_MAX" ] \
+            || { echo "::error::needs GLIBC_$highest"; exit 1; }
+          "$bin" --help | head -1
+
+          name=uu-remote-linux-v${VERSION}-${ARCH}-linux-glibc2.28
+          stage=/work/out/$name
+          mkdir -p "$stage/packaging"
+          cp "$bin" LICENSE README.md README.en.md config.example.json packaging/tarball/install.sh "$stage/"
+          cp -r packaging/common "$stage/packaging/"
+          cp -r contrib "$stage/"
+          tar czf "/work/out/$name.tar.gz" -C /work/out "$name"
+          rm -rf "$stage"
+          (cd /work/out && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -l /work/out
+          CONTAINER
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work/src" -v "$RUNNER_TEMP/out:/work/out" \
+            -v "$RUNNER_TEMP/container.sh:/work/container.sh:ro" -w /work/src \
+            -e VERSION -e ARCH -e GLIBC_MAX \
+            "$IMAGE" bash /work/container.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*.tar.gz*
+          retention-days: 30
+
+      - name: Attach to the release
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.ver.outputs.version }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP"/out/*.tar.gz "$RUNNER_TEMP"/out/*.tar.gz.sha256 --clobber

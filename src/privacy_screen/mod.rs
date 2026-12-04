@@ -1,18 +1,22 @@
 //! Host privacy screen (防窥): the viewer's RPC 7 hides the local screen and blocks local input
 //! while it controls the desktop. This module is the desktop-independent controller: it counts
 //! desktop sessions, switches modes, rolls back failures, keeps the recovery record and the guard,
-//! and serves the protocol. Desktop work lives behind `backend::Backend` (only `kde` so far).
+//! and serves the protocol. Desktop work lives behind `backend::Backend` (kde, x11).
 mod backend;
 mod cover;
 mod guard;
+mod gnome;
 mod kde;
 mod mode;
 mod protocol;
 mod record;
 mod tool;
+mod x11;
 
 pub use mode::Mode;
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+/// Backend name of the X11 implementation, for callers that must know it does not use the portal.
+pub use x11::NAME as X11_BACKEND;
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex};
 
 struct Active { mode: Mode, record: Option<record::Record> }
 struct State { sessions: usize, active: Option<Active> }
@@ -25,6 +29,9 @@ static POINTER: Mutex<Option<[f64; 4]>> = Mutex::new(None);
 /// ends. An auto-enable never overrides it, including an RPC that arrives after the connection
 /// opens but before `session_started` bumps the counter.
 static VIEWER_OVERRIDE: AtomicBool = AtomicBool::new(false);
+/// Bumped when a new first desktop session spawns its auto-enable thread. A reconnect that beats
+/// the 500 ms poll would otherwise leave the old waiter running for up to five minutes.
+static AUTO_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// iOS viewers encode "screen off" as `enable=0, type=3`, and Windows viewers carry every request
 /// in `type` with `enable=0`; see `protocol::Request::normalize_ios_screen_off` and
 /// `protocol::Request::normalize_windows`.
@@ -38,6 +45,11 @@ pub fn set_viewer_controller(controller: crate::input::Controller) {
     VIEWER_WINDOWS.store(controller == crate::input::Controller::Windows, Ordering::Relaxed);
 }
 pub fn active() -> bool { ACTIVE.load(Ordering::Relaxed) }
+/// Whether the running privacy backend is the X11 gamma one: it only recolors outputs, owning
+/// neither a portal idle inhibitor nor an input block, so idle keep-alive must keep running.
+pub fn x11_gamma_active() -> bool {
+    active() && backend::detect().is_some_and(|backend| backend.name() == X11_BACKEND)
+}
 /// The viewer's privacy_type now in effect.
 pub fn current_type() -> u8 {
     if !active() { mode::TYPE_OFF } else if PICTURE.load(Ordering::Relaxed) { Mode::Picture.wire_type() } else { Mode::ScreenOff.wire_type() }
@@ -101,23 +113,30 @@ fn enter(state: &mut State, mode: Mode) -> Result<(), String> {
     log::info!("Privacy screen enabled: backend={} mode={mode:?}", backend.name());
     Ok(())
 }
-fn save_preference(mode: Mode) {
+/// The viewer's last choice (1 off, 2 picture, 3 screen off), replayed on the next desktop connect.
+fn save_preference(privacy_type: u8) {
     // Session lifecycle takes the settings lock before STATE; never take it while holding STATE.
-    if let Err(e) = crate::system_actions::merge_save(|s| s.privacy_type = Some(mode.wire_type())) { log::warn!("Privacy mode not saved: {e}"); }
+    if let Err(e) = crate::system_actions::merge_save(|s| s.privacy_type = Some(privacy_type)) { log::warn!("Privacy mode not saved: {e}"); }
 }
 /// RPC 7: `mode` is None for an unknown privacy_type.
 fn set(enable: bool, mode: Option<Mode>) -> Result<(), String> { set_inner(enable, mode, true) }
 /// `save` records the viewer's preference; the auto-enable path must not overwrite it.
 fn set_inner(enable: bool, mode: Option<Mode>, save: bool) -> Result<(), String> {
     let mut state = STATE.lock().map_err(|_| "privacy state poisoned")?;
-    if !enable { return leave(&mut state); }
+    if !enable {
+        let result = leave(&mut state);
+        drop(state);
+        // "Off" is remembered too, otherwise the next connect would replay the old mode.
+        if result.is_ok() && save { save_preference(mode::TYPE_OFF); }
+        return result;
+    }
     let mode = mode.ok_or("unsupported privacy type")?;
     if state.sessions == 0 { return Err("no active desktop session".into()); }
     let result = enter(&mut state, mode);
     // A failed rollback keeps the record and the guard: the next request, exit or start retries.
     if result.is_err() { if let Err(e) = leave(&mut state) { log::warn!("Privacy rollback failed: {e}"); } }
     drop(state);
-    if result.is_ok() && save { save_preference(mode); }
+    if result.is_ok() && save { save_preference(mode.wire_type()); }
     result
 }
 /// Why RPC 7 cannot be served at all; checked before answering.
@@ -172,6 +191,15 @@ fn parse_auto(value: &str) -> Option<Mode> {
     }
 }
 fn auto_mode() -> Option<Mode> { std::env::var("UU_PRIVACY_AUTO").ok().as_deref().and_then(parse_auto) }
+/// What to enable when a desktop controller connects: `UU_PRIVACY_AUTO` wins. Replaying the
+/// viewer's last choice stays off unless `UU_PRIVACY_REMEMBER=1`, so an upgrade never starts a
+/// privacy mode on connect without an explicit opt-in (1 off, or nothing saved, does nothing).
+fn startup_mode() -> Option<Mode> {
+    auto_mode().or_else(|| {
+        if std::env::var("UU_PRIVACY_REMEMBER").ok().as_deref() != Some("1") { return None; }
+        Mode::from_type(u64::from(crate::system_actions::load_settings().privacy_type?))
+    })
+}
 /// Enter the auto mode with the viewer-override check inside the STATE lock, so a request that
 /// lands between the caller's check and this lock still wins. Ok(false): the viewer overrode it.
 fn auto_set(mode: Mode) -> Result<bool, String> {
@@ -182,17 +210,60 @@ fn auto_set(mode: Mode) -> Result<bool, String> {
     if result.is_err() { if let Err(e) = leave(&mut state) { log::warn!("Privacy rollback failed: {e}"); } }
     result.map(|_| true)
 }
+/// The watch is authoritative while it has a value. A None (the logind monitor lost the session)
+/// must not fail open: ask logind directly before covering a possibly locked desktop.
+fn currently_locked() -> bool {
+    let locked = crate::session_lock::watch_locked();
+    let state = *locked.borrow();
+    match state {
+        Some(state) => state,
+        None => crate::session_lock::locked_now() == Some(true),
+    }
+}
 /// The capture session and the viewer's CONTROL state need a moment after the peer connects;
 /// retry while the portal session is still missing, and let the viewer's RPC 7 win if it arrives.
-fn auto_enable(mode: Mode) {
+/// Whether the desktop capture backing privacy is up: the portal answers, and the capture
+/// session that is running now has delivered at least one fresh frame.
+fn capture_ready_for_privacy(available: bool, fresh_frames: u64) -> bool { available && fresh_frames > 0 }
+
+fn auto_enable(mode: Mode, generation: u64) {
+    // A locked desktop is already covered. Switching the share to the virtual output would hide
+    // the lock screen the viewer needs to unlock, so wait for the local unlock first. Bounded:
+    // a viewer that never unlocks, or leaves, must not hold this thread forever.
+    let current = || AUTO_GENERATION.load(Ordering::Acquire) == generation;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while currently_locked() {
+        if !current() { return; }
+        if VIEWER_OVERRIDE.load(Ordering::Relaxed) {
+            log::info!("Privacy auto: skipped, the viewer already chose a mode");
+            return;
+        }
+        if STATE.try_lock().is_ok_and(|state| state.sessions == 0) {
+            log::info!("Privacy auto: skipped, the desktop session ended");
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::info!("Privacy auto: desktop stayed locked; not covering it");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Only portal backends ride the capture's portal session; the X11 backend dims outputs on
+    // its own, so waiting for a portal on an Xorg session would stall the auto-enable forever.
+    let portal_backend = backend::detect().is_some_and(|backend| backend.name() != X11_BACKEND);
     for attempt in 1..=5 {
+        if !current() { return; }
         if VIEWER_OVERRIDE.load(Ordering::Relaxed) {
             log::info!("Privacy auto: skipped, the viewer already chose a mode");
             return;
         }
         // Not a failure yet: the desktop capture opens its portal session a moment after the peer
-        // connects, and entering without it would roll back and log a restore for nothing.
-        if !crate::portal::available() {
+        // connects, and entering without it would roll back and log a restore for nothing. A live
+        // Session object alone is not proof either — a stale one from the previous peer still
+        // reads available — so require a fresh frame from the capture that is running now
+        // (counter reset when the installed handle changes). ScreenOff before the first real
+        // frame makes GNOME fail the pending restore (display-off deadlock).
+        if portal_backend && !capture_ready_for_privacy(crate::portal::available(), crate::portal::fresh_frames()) {
             log::info!("Privacy auto: waiting for the desktop capture (attempt {attempt})");
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;
@@ -211,13 +282,14 @@ fn auto_enable(mode: Mode) {
     log::warn!("Privacy auto: giving up; the viewer can still enable the privacy screen");
 }
 pub fn session_started() {
-    let auto = auto_mode();
+    let auto = startup_mode();
     let first = STATE.lock().ok().is_some_and(|mut s| { s.sessions += 1; s.sessions == 1 });
     let Some(mode) = auto else { return };
     if !first { return; }
+    let generation = AUTO_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        auto_enable(mode);
+        auto_enable(mode, generation);
     });
 }
 pub fn session_ended() {
@@ -253,7 +325,7 @@ pub fn probe(mode: Mode) -> Result<(), String> {
         state.sessions = 1;
         enter(&mut state, mode)
     };
-    if result.is_ok() { save_preference(mode); }
+    // The local diagnostic never changes what the next controller connection does.
     if result.is_ok() { std::thread::sleep(std::time::Duration::from_secs(5)); }
     let mut state = STATE.lock().map_err(|_| "privacy state poisoned")?;
     let restored = leave(&mut state);
@@ -261,11 +333,23 @@ pub fn probe(mode: Mode) -> Result<(), String> {
     result.and(restored)
 }
 pub use protocol::screensaver_response;
+/// The backend serving this desktop, for the probe's own requirements.
+pub fn backend_name() -> Option<&'static str> { backend::detect().map(backend::Backend::name) }
 pub fn guard_main() -> i32 { guard::main() }
 pub fn cover_main(args: &[String]) -> i32 { cover::main(args) }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn privacy_waits_until_the_running_capture_shows_a_fresh_frame() {
+        use super::capture_ready_for_privacy as ready;
+        // Portal not up yet, or up but no frame delivered by this capture: keep waiting.
+        assert!(!ready(false, 0));
+        assert!(!ready(true, 0), "a session object alone (possibly stale) must not enable");
+        // One fresh frame from the current capture is enough even if the desktop then stays
+        // static and the counter never moves again.
+        assert!(ready(true, 1));
+    }
     #[test]
     fn parses_auto_privacy_modes() {
         use super::{parse_auto, Mode};

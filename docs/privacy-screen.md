@@ -1,10 +1,23 @@
 # 实验性防窥 / Experimental privacy screen
 
-仅支持 KDE Plasma Wayland（portal 后端）。开启后，采集和输入切换到 KWin 虚拟输出
+KDE Plasma Wayland（portal 后端）支持壁纸和关屏模式。GNOME Wayland（portal 后端）另有
+实验性的关屏模式：通过 Mutter `DisplayConfig.PowerSaveMode` 关闭显示器，远程采集仍使用当前会话。
+GNOME 不支持隐私屏保/壁纸模式。关屏后本机或远程输入会让 Mutter 把 PowerSaveMode 改回 0（点亮屏幕），
+主机每 2 秒核验一次并重新关屏，控制端看到的仍是关屏状态；完整远控流程尚未实机验收。
+已在 GNOME 50.1 / Mutter 50.1（Intel HD 4600 + NVIDIA GTX 950M）上实测：PowerSaveMode=3 期间
+portal 采集持续出帧，画面不是黑屏。
+GNOME、其他 Wayland 桌面和 X11 不支持壁纸模式。
+
+KDE Plasma Wayland（portal 后端）开启后，采集和输入切换到 KWin 虚拟输出
 （portal ScreenCast 的 VIRTUAL 源），再用 `kscreen-doctor` 禁用物理屏；远程操作不会点亮
 本机屏幕。关闭、最后一个桌面连接断开或正常退出时，先重新启用物理屏，再结束虚拟输出、切回物理屏采集。
 顺序参考 KRdp 虚拟显示器的 replace 策略和 Sunshine 的 KDE 方案：创建虚拟输出前记录物理屏，
-从不禁用虚拟输出本身（KWin bug 527747）。GNOME、其他 Wayland 桌面和 X11 不支持。
+从不禁用虚拟输出本身（KWin bug 527747）。
+
+X11 会话（Xorg，或显式 `UU_DESKTOP_BACKEND=x11`）支持关屏：用 `xrandr --brightness 0` 把每个由 CRTC
+驱动的输出的 gamma/亮度归零，扫描输出变黑而帧缓冲不变，采集和远控画面不受影响。只支持关屏，不支持壁纸
+模式；会覆盖夜间模式等自定义 gamma；本地键鼠不会被禁用（这一点与 KDE 关屏不同）。进入前把各输出的
+gamma/亮度写进恢复记录，退出、服务停止或崩溃后由 guard 恢复（读到的亮度为 0 视为上次崩溃残留，恢复为 1.0）。
 
 壁纸模式：窗口随物理屏禁用迁到虚拟输出后，重新启用物理屏，把虚拟输出设为主屏、用 KWin 脚本把窗口
 留在虚拟输出上，再由 `privacy-wallpaper` 子进程在每块物理屏上全屏置顶显示 Plasma 当前桌面壁纸和
@@ -16,7 +29,23 @@ output (portal ScreenCast VIRTUAL source) and disables the physical outputs with
 so remote input cannot wake them. Disabling, the last desktop disconnect or a normal exit re-enables
 the physical outputs first, then ends the virtual share and returns to the monitor. Physical outputs
 are recorded before the virtual one exists; the virtual output itself is never disabled (KWin bug
-527747). GNOME, other Wayland desktops and X11 are unsupported.
+527747).
+
+GNOME Wayland (portal backend) has an experimental screen-off mode using Mutter's
+`DisplayConfig.PowerSaveMode`; capture stays on the current session. GNOME picture mode is not
+supported. Local or remote input makes Mutter set PowerSaveMode back to 0 (display on); the host
+checks every 2 s and turns it off again, so the viewer keeps seeing screen-off. The complete
+remote-control flow has not been hardware-accepted.
+Measured on GNOME 50.1 / Mutter 50.1 (Intel HD 4600 + NVIDIA GTX 950M): the portal stream keeps
+producing frames while PowerSaveMode=3, and the frames are the live desktop, not black.
+GNOME, other Wayland desktops and X11 do not support picture mode.
+
+X11 sessions (Xorg, or an explicit `UU_DESKTOP_BACKEND=x11`) support screen-off by zeroing the gamma and
+brightness of every CRTC-driven output with `xrandr --brightness 0`: scanout turns black while the
+framebuffer stays untouched, so capture and the remote picture are unaffected. Screen-off only, no picture
+mode; it overrides custom gamma such as night light; local input is not disabled (unlike KDE screen-off).
+Each output's gamma and brightness is written to the recovery record first, and the guard restores it on
+exit, service stop or after a crash (a brightness read as 0 is a crash left-over restored to 1.0).
 
 Wallpaper mode: after the windows have moved to the virtual output, the physical outputs are turned
 back on as secondary outputs, a KWin script keeps the windows on the virtual one, and the
@@ -52,19 +81,35 @@ is aimed at the virtual output's region. Needs GTK3.
   child restores devices and outputs from the record whenever the host ends, including SIGKILL; the
   next start retries too. Devices plugged in during privacy are not blocked.
 - 自动开启：`UU_PRIVACY_AUTO=picture`（或 `2`）在第一个桌面控制端连上后自动启用隐私屏保，
-  `UU_PRIVACY_AUTO=screen-off`（或 `3`）自动关屏；默认关闭。远程协助（访客）的桌面会话同样适用。
+  `UU_PRIVACY_AUTO=screen-off`（或 `3`）自动关屏；默认关闭。主机同时记住控制端上一次的选择
+  （`host_settings.json` 的 `privacy_type`，含「不启用」），但默认不自动套用：设
+  `UU_PRIVACY_REMEMBER=1` 才在下一个桌面控制端连上时回放记忆值，`UU_PRIVACY_AUTO` 优先于记忆值。
+  远程协助（访客）的桌面会话同样适用。
   控制端自己的请求优先：一次会话里只要客户端发过隐私请求（包括连接刚建立、会话计数还没开始的
   那一刻），待执行的自动开启就不再触发；断开后照常恢复。主机不支持或依赖缺失时只记日志，不影响连接。
   自动开启后主机会向控制端推送一次 SystemMetrics 和 SystemStateChange，控制端菜单随之更新。支持的主机上，
   每次桌面连接也会先推送一次当前状态（关闭时为关闭），这是新增的主动上报。
   Auto: `UU_PRIVACY_AUTO=picture` (or `2`) enables picture mode when the first desktop controller
-  connects; `screen-off` (or `3`) turns the physical screens off. Off by default. Remote-assistance
+  connects; `screen-off` (or `3`) turns the physical screens off. Off by default. The host also
+  remembers the controller's last choice (`privacy_type` in `host_settings.json`, including "off")
+  and replays it on the next desktop connect only with `UU_PRIVACY_REMEMBER=1`; `UU_PRIVACY_AUTO`
+  wins over the remembered value. Remote-assistance
   (guest) desktop sessions are covered too. The viewer's own request wins for that session, including
   one that arrives right after the connection opens and before the session counter starts: a pending
   auto-enable then does not run, and a disconnect restores as usual. Unsupported hosts or missing
   tools only log; the connection is unaffected. After an auto-enable the host pushes SystemMetrics
   and SystemStateChange once, so the viewer's menu follows; on supported hosts every desktop
   connection also pushes the current state first (off when it is off), which is new outbound traffic.
+- 空闲抑制：portal 桌面会话期间主机全程持有 `org.gnome.SessionManager` 空闲抑制。只观看不动手时，
+  GNOME 到 `idle-delay` 会空闲锁屏，gnome-shell 随即关闭 ScreenCast/RemoteDesktop 会话，画面停在最后
+  一帧且注入输入失效；抑制在会话建立时取得、会话结束时释放。健康与否看帧是否真的在送达，不只看
+  Portal 会话对象是否存活：帧中断且重开失败时抑制随之释放，不在查看端看不见的故障期空占主机。
+  The host holds an `org.gnome.SessionManager` idle inhibitor for the whole portal desktop session:
+  watching without touching the host lets GNOME lock at `idle-delay`, gnome-shell then ends the
+  ScreenCast/RemoteDesktop sessions, and the picture freezes with input dead. The inhibitor is taken
+  when the session opens and released when it ends. Health means frames actually arriving, not just
+  a live Portal session object: when frames stop and the reopen fails the inhibitor goes with them,
+  instead of holding the host awake through an outage the viewer cannot see through.
 - 这是尽力而为的遮挡，不是保密边界。/ This is best-effort obscuring, not a confidentiality boundary.
 - 恢复记录保存在配置文件旁的 `privacy-power.json`（0600）；崩溃后下次启动重新启用记录的物理屏。
   若主机无法启动，可在本机终端执行 `kscreen-doctor output.<name>.enable`。
@@ -164,6 +209,8 @@ The module has a desktop-independent controller with shared parts, and one backe
 | `cover.rs` | `privacy-wallpaper` 子进程：GTK 全屏遮挡窗口 / GTK cover window process |
 | `tool.rs` | 带超时的外部命令、gdbus、等待生效 / bounded tool calls, gdbus, wait-until |
 | `kde/` | KDE 后端：`outputs.rs` kscreen-doctor 布局，`input.rs` KWin 输入设备，`kwin.rs` KWin 脚本，`mod.rs` 编排 |
+| `gnome.rs` | GNOME 后端：Mutter PowerSaveMode 关屏，唤醒后重新关屏 / Mutter PowerSaveMode screen-off, re-off after a wake |
+| `x11.rs` | X11 后端：`xrandr` gamma/亮度归零关屏，崩溃后由 guard 恢复 / xrandr gamma screen-off, guard-restored after a crash |
 
 新增桌面（X11、GNOME…）只需实现 `Backend` 并在 `backend::detect` / `backend::named` 登记：
 `enter` 在每一步改动之前通过 `Journal::save` 写入足以撤销它的数据；`leave` 只依据这些数据撤销，

@@ -3,6 +3,10 @@
 // NetEase assets. GTK runs on its own thread; Rust pushes state through g_idle_add and polls the
 // user's commands. The code is only drawn in this local window and copied on explicit request.
 #include <gtk/gtk.h>
+/* g_memdup2 is GLib >= 2.68; the glibc 2.28 compat build (Debian 10) has GLib 2.58. The QR buffer is far below 4 GiB. */
+#if !GLIB_CHECK_VERSION(2, 68, 0)
+#define g_memdup2(p, n) g_memdup((p), (guint)(n))
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -371,7 +375,7 @@ static void build_tray(void) {
 static void build_window(void) {
     uu_theme_init();
 
-    gtk_window_set_default_icon_name("uu-remote-linux"); // contrib/desktop icon, when installed
+    gtk_window_set_default_icon_name("uu-remote-linux"); // packaging/common/desktop icon, when installed
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), L("UU 远程 Linux 主机（非官方）", "UU Remote Linux host (unofficial)"));
     gtk_window_set_default_size(GTK_WINDOW(window), 760, -1);

@@ -29,6 +29,22 @@ pub struct DmaFrame {
     pub modifier: u64,
 }
 pub enum DmaCapture<T> { Frame(T), Pending, Cpu, Blank, Unavailable(i32) }
+
+/// Fresh (changed) frames delivered by the current portal capture; reset only when a handle is
+/// installed and bumped by both capture paths (CPU `capture_changed` and the native DMA-BUF
+/// one) so every encoder — libx264, VAAPI, NVENC — publishes readiness. Discarded candidate
+/// opens leave the installed session's proof intact. Privacy auto waits for `> 0` as proof the
+/// capture produces content before hiding the screen.
+static FRESH_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fresh frames of the current portal capture; see `FRESH_FRAMES`.
+pub fn fresh_frames() -> u64 { FRESH_FRAMES.load(std::sync::atomic::Ordering::Relaxed) }
+/// Restart the proof only when a handle becomes the installed capture source. A candidate open
+/// that is later discarded must not erase the old session's evidence.
+fn mark_installed_capture() { FRESH_FRAMES.store(0, std::sync::atomic::Ordering::Relaxed); }
+/// A frame counts toward privacy only while its session is the installed capture source.
+fn note_capture_frame(installed: bool, frames: &std::sync::atomic::AtomicU64) {
+    if installed { frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+}
 #[cfg(unix)]
 #[path = "portal_permissions.rs"]
 mod permissions;
@@ -52,6 +68,7 @@ mod native {
         fn uu_portal_clipboard_poll(portal: *mut c_void, text: *mut u8, capacity: usize) -> i32;
         fn uu_portal_close(portal: *mut c_void);
         fn uu_portal_alive(portal: *mut c_void) -> i32;
+        fn uu_portal_restore_sent() -> i32;
         fn uu_portal_capture_alive(portal: *mut c_void) -> i32;
         fn uu_portal_wait_frame(portal: *mut c_void, timeout_us: i64) -> i32;
         fn uu_portal_input_dispatch(portal: *mut c_void);
@@ -136,8 +153,57 @@ mod native {
         clipboard_write: Mutex<()>,
         end_generation: Arc<std::sync::atomic::AtomicU64>,
         spare: Mutex<Vec<(String, Arc<Handle>, (u32, u32))>>,
+        installed: std::sync::atomic::AtomicBool,
+    }
+    /// Whether a failed open means the portal has already seen (and therefore spent) the
+    /// single-use restore token. Codes 1 (no bus), 2 (no interface) and 8 (allocation) fail
+    /// inside the engine before anything is sent, and 13 is this side giving up (screen locked,
+    /// viewer gone). In all of those the cached grant is still valid, while a token-less retry
+    /// would put a consent dialog on an unattended screen. Only a fallback for engines that
+    /// predate `uu_portal_restore_sent`: code 5 (timeout) and 3 (invalid reply) also happen at
+    /// CreateSession, before the token is ever submitted.
+    fn token_spent(code: i32) -> bool { !matches!(code, 1 | 2 | 8 | 13) }
+
+    /// Whether a failed open leaves the cached restore grant valid. `submitted` is the engine's
+    /// word on whether SelectDevices carried the token; `None` means an old engine that cannot
+    /// report it, falling back to the error code.
+    fn keep_restore_grant(submitted: Option<bool>, code: i32) -> bool {
+        match submitted { Some(sent) => !sent, None => !token_spent(code) }
+    }
+
+    #[cfg(test)]
+    mod restore_grant_tests {
+        use super::keep_restore_grant;
+        // The regression Codex measured: CreateSession (portal_engine.c) answers 5 (timeout)
+        // or 3 (invalid session handle) before SelectDevices ever carries the token, so the
+        // two-strike code rule discarded a grant the portal had never seen. The engine's
+        // submission flag keeps it.
+        #[test] fn create_session_timeout_keeps_the_cached_grant() {
+            for code in [3, 5, 13] { assert!(keep_restore_grant(Some(false), code), "code {code} before submission keeps the grant"); }
+        }
+        #[test] fn cancellation_before_dbus_submission_keeps_the_cached_grant() {
+            assert!(keep_restore_grant(Some(false), 13), "a cancel before request() submits the token must keep the grant");
+        }
+        // Once SelectDevices carried the token the portal may have consumed it: discard and
+        // retry without, regardless of code — including the cancels that land mid-dialog.
+        #[test] fn submitted_failures_discard_the_grant() {
+            for code in [0, 3, 4, 5, 9, 13, 15] { assert!(!keep_restore_grant(Some(true), code), "code {code} after submission spent the token"); }
+        }
+        // Engines without uu_portal_restore_sent keep the previous code-based rule:
+        // 1 bus, 2 interface, 8 allocation never reached the portal; the rest are treated as spent.
+        #[test] fn unknown_engines_fall_back_to_codes() {
+            for code in [1, 2, 8, 13] { assert!(keep_restore_grant(None, code), "code {code} never reached the portal"); }
+            for code in [0, 3, 4, 5, 9, 15] { assert!(!keep_restore_grant(None, code), "code {code} assumed at the portal"); }
+        }
     }
     impl Session {
+        fn install_capture_proof(&self) {
+            self.installed.store(true, std::sync::atomic::Ordering::Release);
+            super::mark_installed_capture();
+        }
+        fn note_frame(&self) {
+            super::note_capture_frame(self.installed.load(std::sync::atomic::Ordering::Acquire), &super::FRESH_FRAMES);
+        }
         fn take_lock_observation(&self) -> Result<bool, String> {
             // A recovery in progress must see the lock even if another capture
             // observes unlock and would otherwise reset only the old handle.
@@ -186,6 +252,9 @@ mod native {
             unsafe { uu_portal_set_active(next.0.as_ptr(), 1) };
             self.size.store(pack(size.0, size.1), std::sync::atomic::Ordering::Release);
             let previous = std::mem::replace(&mut *handle, Arc::clone(next));
+            // Under the handle mutex: a capture publishes its frame proof while holding that
+            // lock, so the reset cannot erase the first frame taken after the swap.
+            self.install_capture_proof();
             Self::publish_cursor_mode(next);
             installed();
             drop(handle);
@@ -224,6 +293,27 @@ mod native {
         pub fn is_alive(&self) -> bool {
             self.handle.lock().is_ok_and(|handle| unsafe { uu_portal_alive(handle.0.as_ptr()) != 0 })
         }
+        /// True only while frames actually flow. `uu_portal_alive` stays true after the PipeWire
+        /// stream has been interrupted past its deadline, and a failed reopen is held back for a
+        /// few seconds by `recovery`; both mean no picture, so a caller that keeps the host awake
+        /// or schedules a reopen must not read them as healthy.
+        pub fn capture_healthy(&self) -> bool {
+            let alive = self.handle.lock().is_ok_and(|handle| unsafe {
+                uu_portal_alive(handle.0.as_ptr()) != 0 && uu_portal_capture_alive(handle.0.as_ptr()) != 0
+            });
+            alive && !self.recovery_failed()
+        }
+        fn recovery_failed(&self) -> bool {
+            // Called from async health checks: a blocking lock here would stall the whole
+            // supervisor for as long as an in-progress consent dialog can wait (upgrade_touch
+            // holds this mutex across its open). A held lock means an open or recovery is
+            // running, not that recovery failed - the stream aliveness read beside it stays
+            // the judge of health until that operation reports its outcome.
+            match self.recovery.try_lock() {
+                Ok(recovery) => recovery.failed_until.is_some_and(|until| std::time::Instant::now() < until),
+                Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => false,
+            }
+        }
         /// Opens a session for `monitor` (a Mutter connector) with that monitor's saved consent;
         /// None means the screen currently selected, or the only monitor.
         /// `fresh` asks the host again instead of restoring the saved consent (which stays saved).
@@ -238,7 +328,6 @@ mod native {
             }
             // engine-plugins: libuu-portal.so (or one of its libraries) may be missing on this host.
             crate::engine_plugin::load(crate::engine_plugin::Engine::Portal).map_err(|_| super::PortalError { code: 15 })?;
-            let (mut error, mut width, mut height) = (0, 0, 0);
             let directory = super::permissions::directory();
             let key = super::permissions::desktop_key();
             let wanted = if virtual_output { None } else { monitor.map(str::to_owned).or_else(crate::wayland::portal_monitor) };
@@ -290,13 +379,6 @@ mod native {
             extern "C" fn save_token(token: *const libc::c_char, data: *mut c_void) {
                 save_detailed(token, data, 0, 0, 0);
             }
-            let restore = token.as_ref().map_or(std::ptr::null(), |value| value.as_ptr());
-            let failed = |code: i32, cache: &TokenCache| {
-                if let (Some(dir), Some((k, value)), false) = (directory.as_deref(), taken.as_ref(), cache.rotation.received()) {
-                    if super::permissions::save(dir, k, value).is_err() { log::warn!("Portal permission cache could not be restored"); }
-                }
-                super::PortalError { code }
-            };
             // Release packages can temporarily have an older libuu-portal.so than the host.
             #[cfg(feature = "engine-plugins")]
             let detailed = crate::engine_plugin::symbol(crate::engine_plugin::Engine::Portal, "uu_portal_open_detailed\0") != 0;
@@ -309,42 +391,96 @@ mod native {
                 && !std::env::var("UU_PORTAL_DMABUF").is_ok_and(|v| v == "0") {
                 prefer_dmabuf = true;
             }
-            let pointer = if detailed {
-                // Virtual shares can wait for consent too; cancel them like monitor opens.
-                let cancel = cancelled;
-                let callback = cancel.map(|_| is_cancelled as extern "C" fn(*mut c_void) -> i32);
-                let cancel_data = cancel.map_or(std::ptr::null_mut(), |value| value as *const _ as *mut c_void);
-                unsafe { uu_portal_open_detailed(
-                    restore, save_detailed, &mut cache as *mut _ as *mut c_void, callback, cancel_data,
-                    i32::from(prefer_dmabuf), if virtual_output { 4 } else { 1 },
-                    &mut error, &mut width, &mut height,
-                ) }
-            } else {
-                #[allow(unused_mut)]
-                let mut pointer: *mut c_void = std::ptr::null_mut();
-                #[cfg(feature = "inproc-av")]
-                if prefer_dmabuf {
-                    let callback = cancelled.map(|_| is_cancelled as extern "C" fn(*mut c_void) -> i32);
-                    let cancel_data = cancelled.map_or(std::ptr::null_mut(), |value| value as *const _ as *mut c_void);
-                    pointer = unsafe { uu_portal_open_persist_capture(
-                        restore, save_token, &mut cache as *mut _ as *mut c_void, callback, cancel_data, 1,
-                        &mut error, &mut width, &mut height,
-                    ) };
-                    if pointer.is_null() && error != 0 { return Err(failed(error, &cache)); }
-                    if pointer.is_null() { log::warn!("Portal engine lacks DMA-BUF initialization; falling back to legacy initialization"); }
-                }
-                if !pointer.is_null() { pointer } else { unsafe {
-                    if virtual_output {
-                        uu_portal_open_virtual(restore, save_token, &mut cache as *mut _ as *mut c_void, &mut error, &mut width, &mut height)
-                    } else if let Some(cancelled) = cancelled {
-                        uu_portal_open_persist_cancellable(restore, save_token, &mut cache as *mut _ as *mut c_void,
-                            is_cancelled, cancelled as *const _ as *mut c_void, &mut error, &mut width, &mut height)
+            // One engine attempt with a given restore token. Reusable because a rejected token
+            // needs an immediate second attempt without one.
+            macro_rules! engine_open {
+                ($restore:expr) => {{
+                    let (mut error, mut width, mut height) = (0, 0, 0);
+                    let pointer = if detailed {
+                        // Virtual shares can wait for consent too; cancel them like monitor opens.
+                        let cancel = cancelled;
+                        let callback = cancel.map(|_| is_cancelled as extern "C" fn(*mut c_void) -> i32);
+                        let cancel_data = cancel.map_or(std::ptr::null_mut(), |value| value as *const _ as *mut c_void);
+                        unsafe { uu_portal_open_detailed(
+                            $restore, save_detailed, &mut cache as *mut _ as *mut c_void, callback, cancel_data,
+                            i32::from(prefer_dmabuf), if virtual_output { 4 } else { 1 },
+                            &mut error, &mut width, &mut height,
+                        ) }
                     } else {
-                        uu_portal_open_persist(restore, save_token, &mut cache as *mut _ as *mut c_void, &mut error, &mut width, &mut height)
-                    }
-                } }
+                        #[allow(unused_mut)]
+                        let mut pointer: *mut c_void = std::ptr::null_mut();
+                        #[allow(unused_mut)]
+                        let mut dmabuf_failed = false;
+                        #[cfg(feature = "inproc-av")]
+                        if prefer_dmabuf {
+                            let callback = cancelled.map(|_| is_cancelled as extern "C" fn(*mut c_void) -> i32);
+                            let cancel_data = cancelled.map_or(std::ptr::null_mut(), |value| value as *const _ as *mut c_void);
+                            pointer = unsafe { uu_portal_open_persist_capture(
+                                $restore, save_token, &mut cache as *mut _ as *mut c_void, callback, cancel_data, 1,
+                                &mut error, &mut width, &mut height,
+                            ) };
+                            if pointer.is_null() && error != 0 { dmabuf_failed = true; }
+                            if pointer.is_null() && !dmabuf_failed { log::warn!("Portal engine lacks DMA-BUF initialization; falling back to legacy initialization"); }
+                        }
+                        if !dmabuf_failed && pointer.is_null() { unsafe {
+                            if virtual_output {
+                                uu_portal_open_virtual($restore, save_token, &mut cache as *mut _ as *mut c_void, &mut error, &mut width, &mut height)
+                            } else if let Some(cancelled) = cancelled {
+                                uu_portal_open_persist_cancellable($restore, save_token, &mut cache as *mut _ as *mut c_void,
+                                    is_cancelled, cancelled as *const _ as *mut c_void, &mut error, &mut width, &mut height)
+                            } else {
+                                uu_portal_open_persist($restore, save_token, &mut cache as *mut _ as *mut c_void, &mut error, &mut width, &mut height)
+                            }
+                        } } else { pointer }
+                    };
+                    (pointer, error, width, height)
+                }};
+            }
+            let mut restore = token.as_ref().map_or(std::ptr::null(), |value| value.as_ptr());
+            let failed = |code: i32, cache: &TokenCache, save_grant: bool| {
+                // A single-use restore token is consumed by the portal when it validates it, so a
+                // rejection (expiry, permission-store reset, rotation drift) leaves no valid grant.
+                // Writing the dead token back poisons every later attempt with an instant rejection
+                // and no dialog - no picture, nothing to click, an unattended host bricks itself
+                // (seen live on GNOME). But a portal that refuses every session outright is not the
+                // token's fault; only the caller knows which case this was.
+                if let (Some(dir), Some((k, value)), false, true) = (directory.as_deref(), taken.as_ref(), cache.rotation.received(), save_grant) {
+                    if super::permissions::save(dir, k, value).is_err() { log::warn!("Portal permission cache could not be restored"); }
+                }
+                super::PortalError { code }
             };
-            let Some(handle) = NonNull::new(pointer) else { return Err(failed(if error == 0 { 15 } else { error }, &cache)) };
+            // Release packages can ship an older libuu-portal.so without the submission flag;
+            // then the error code is all we have.
+            #[cfg(feature = "engine-plugins")]
+            let reports_submission = crate::engine_plugin::symbol(crate::engine_plugin::Engine::Portal, "uu_portal_restore_sent\0") != 0;
+            #[cfg(not(feature = "engine-plugins"))]
+            let reports_submission = true;
+            let (mut pointer, mut error, mut width, mut height) = engine_open!(restore);
+            // Self-heal a dead consent: retry once without the restore token so the portal pops
+            // its consent dialog and issues a fresh one. Failures after Start carry a returned
+            // token (rotation.received()), which excludes them from this retry.
+            if pointer.is_null() && !restore.is_null() && !cache.rotation.received() {
+                let submitted = reports_submission.then(|| unsafe { uu_portal_restore_sent() != 0 });
+                if !keep_restore_grant(submitted, error) {
+                    log::warn!("Portal request failed with a restore token; discarding it and retrying once without restore (a consent dialog may appear)");
+                    restore = std::ptr::null();
+                    (pointer, error, width, height) = engine_open!(restore);
+                } else {
+                    // Nothing was submitted, so the grant this attempt borrowed is still good.
+                    // Put it back rather than trading a valid consent for a dialog nobody can see.
+                    log::warn!("Portal request failed with code {error} before the restore token was submitted; keeping the cached consent");
+                    return Err(failed(error, &cache, true));
+                }
+            }
+            let Some(handle) = NonNull::new(pointer) else {
+                // The retry carried no token, so its outcome tells the two failure shapes apart:
+                // a fast code 3 means the portal refuses every session (seen wedged live on GNOME
+                // after heavy session churn) - keep the grant, a portal restart will then restore
+                // silently. A consent timeout (5) or cancel (13) means the dialog did open, i.e.
+                // the portal is healthy and the token was genuinely dead: leave it discarded.
+                let wedged = restore.is_null() && taken.is_some() && error == 3;
+                return Err(failed(if error == 0 { 15 } else { error }, &cache, wedged));
+            };
             let (mut x, mut y) = (0, 0);
             let granted = (!virtual_output && unsafe { uu_portal_stream_position(handle.as_ptr(), &mut x, &mut y) } == 0)
                 .then(|| crate::wayland::portal_monitor_at(x, y)).flatten();
@@ -367,8 +503,17 @@ mod native {
             if wanted.is_some() && granted != wanted { log::warn!("Portal granted a different monitor than requested"); }
             // Keep a freshly granted compositor frame regardless of lock state. Discarding it
             // before new damage can leave a static desktop permanently blank (#2).
+            let handle = Arc::new(Handle(handle));
+            if !virtual_output {
+                let clipboard_supported = unsafe { uu_portal_clipboard_supported(handle.0.as_ptr()) != 0 };
+                if let Some(dir) = directory.as_deref() {
+                    if super::permissions::save_clipboard_granted(dir, key, clipboard_supported).is_err() {
+                        log::warn!("Portal clipboard capability cache could not be saved");
+                    }
+                }
+            }
             Ok(Self {
-                handle: Mutex::new(Arc::new(Handle(handle))),
+                handle: Mutex::new(handle),
                 locked: crate::session_lock::watch_locked(),
                 was_locked: std::sync::atomic::AtomicBool::new(false),
                 recovery: Mutex::new(Recovery::default()),
@@ -378,6 +523,7 @@ mod native {
                 clipboard_write: Mutex::new(()),
                 end_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 spare: Mutex::new(Vec::new()),
+                installed: std::sync::atomic::AtomicBool::new(false),
             })
         }
         pub fn resume(&self) {
@@ -615,7 +761,9 @@ mod native {
             }
         }
         pub fn open() -> Result<Self, String> {
-            Self::open_inner(None, None, false, false).map_err(|error| error.to_string())
+            let session = Self::open_inner(None, None, false, false).map_err(|error| error.to_string())?;
+            session.install_capture_proof();
+            Ok(session)
         }
         #[cfg(test)]
         pub(crate) fn test_lock_watch(&mut self, locked: tokio::sync::watch::Receiver<Option<bool>>) {
@@ -643,7 +791,9 @@ mod native {
             Ok(true)
         }
         pub fn open_cancellable(cancelled: &std::sync::atomic::AtomicBool) -> Result<Self, super::PortalError> {
-            Self::open_inner(Some(cancelled), None, false, false)
+            let session = Self::open_inner(Some(cancelled), None, false, false)?;
+            session.install_capture_proof();
+            Ok(session)
         }
         fn restore_monitor(&self) -> Option<String> {
             self.monitor().map(|name| {
@@ -655,11 +805,19 @@ mod native {
             if cancelled.load(Ordering::Acquire) { return Err(super::PortalError { code: 13 }); }
             let generation = self.end_generation.load(Ordering::Acquire);
             // Serialize with the encoder's stream-loss recovery: two openers would ask for consent twice.
+            // The wait is bounded: another opener (encoder reopen, consent rebuild) can hold this lock
+            // for as long as a consent dialog waits, and an unbounded spin here would leave the desktop
+            // supervisor's attempt silently running with no log and no frames until the viewer times out.
+            let lock_wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut recovery = loop {
                 match self.recovery.try_lock() {
                     Ok(recovery) => break recovery,
                     Err(TryLockError::WouldBlock) => {
                         if cancelled.load(Ordering::Acquire) { return Err(super::PortalError { code: 13 }); }
+                        if std::time::Instant::now() >= lock_wait_deadline {
+                            log::warn!("Portal recovery lock held by another opener for 15s; retrying later");
+                            return Err(super::PortalError { code: 3 });
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                     Err(TryLockError::Poisoned(_)) => return Err(super::PortalError { code: 3 }),
@@ -690,6 +848,7 @@ mod native {
                 }
                 let previous_handle = std::mem::replace(&mut *handle, replacement_handle);
                 let installed = Arc::clone(&*handle);
+                self.install_capture_proof();
                 if !virtual_output { self.sync_monitor(granted); }
                 Self::publish_cursor_mode(&installed);
                 drop(handle);
@@ -753,6 +912,7 @@ mod native {
                         fn drop(&mut self) { unsafe { uu_portal_dmabuf_release(self.0) }; }
                     }
                     let _lease = Lease(handle.0.as_ptr());
+                    if code == 0 { self.note_frame(); }
                     let encoded = encode(&frame, code == 0)?;
                     *version = Some(super::FrameVersion(identity, revision));
                     Ok(super::DmaCapture::Frame(encoded))
@@ -829,7 +989,11 @@ mod native {
             let mut revision = version.filter(|v| v.0 == identity).map_or(0, |v| v.1);
             let code = unsafe { uu_portal_capture_since(handle.0.as_ptr(), frame.as_mut_ptr(), frame.len(), &mut revision) };
             match code {
-                0 | 12 => { *version = Some(super::FrameVersion(identity, revision)); Ok(code == 0) }
+                0 | 12 => {
+                    *version = Some(super::FrameVersion(identity, revision));
+                    if code == 0 { self.note_frame(); }
+                    Ok(code == 0)
+                }
                 9 | 10 => Ok(blank_changed(frame, version)),
                 _ => Err(super::error(code)),
             }
@@ -938,6 +1102,7 @@ mod native {
                     spare: Mutex::new(Vec::new()),
                     clipboard_write: Mutex::new(()),
                     end_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    installed: std::sync::atomic::AtomicBool::new(false),
                 }))
             }
 
@@ -963,6 +1128,44 @@ mod native {
             assert!(original.session().check_geometry(same.session()).is_ok());
             assert!(original.session().check_geometry(width_changed.session()).is_err());
             assert!(original.session().check_geometry(height_changed.session()).is_err());
+        }
+
+        #[test]
+        fn a_candidate_publishes_privacy_readiness_only_after_installation() {
+            let candidate = Fixture::new((1920, 1080));
+            let frames = std::sync::atomic::AtomicU64::new(1);
+
+            super::super::note_capture_frame(candidate.session().installed.load(std::sync::atomic::Ordering::Acquire), &frames);
+            assert_eq!(frames.load(std::sync::atomic::Ordering::Acquire), 1, "a discarded candidate must leave the installed session's proof intact");
+
+            candidate.session().install_capture_proof();
+            assert!(candidate.session().installed.load(std::sync::atomic::Ordering::Acquire));
+            super::super::note_capture_frame(candidate.session().installed.load(std::sync::atomic::Ordering::Acquire), &frames);
+            assert_eq!(frames.load(std::sync::atomic::Ordering::Acquire), 2, "the installed capture must publish its first fresh frame");
+        }
+
+        /// upgrade_touch() holds the recovery mutex for as long as its consent dialog can wait
+        /// (up to the consent timeout), and the desktop supervisor reads `capture_healthy()` from
+        /// an async task. The health check must read around the held lock instead of stalling the
+        /// whole supervisor; a held lock is an open in progress, not a failed recovery.
+        #[test]
+        fn health_check_reads_around_a_recovery_lock_held_by_an_open_in_progress() {
+            let fixture = Fixture::new((1920, 1080));
+            let session = fixture.session();
+            let held = session.recovery.lock().unwrap();
+            assert!(!session.recovery_failed(), "an in-progress open is not a failed recovery");
+            drop(held);
+            assert!(!session.recovery_failed());
+        }
+
+        #[test]
+        fn health_check_still_reports_a_recorded_recovery_backoff() {
+            let fixture = Fixture::new((1920, 1080));
+            let session = fixture.session();
+            session.recovery.lock().unwrap().failed(std::time::Instant::now(), 3);
+            assert!(session.recovery_failed());
+            session.recovery.lock().unwrap().succeeded();
+            assert!(!session.recovery_failed());
         }
 
         struct TestHandle {
@@ -1246,6 +1449,7 @@ impl PortalSession {
     pub fn clipboard_set(&self, _: &str) -> Result<(), String> { Err(error(15)) }
     pub fn clipboard_poll(&self) -> Option<String> { None }
     pub fn is_alive(&self) -> bool { false }
+    pub fn capture_healthy(&self) -> bool { false }
     pub fn open() -> Result<Self, String> { Err("Portal backend requires Linux and --features portal".into()) }
     pub fn open_cancellable(cancelled: &std::sync::atomic::AtomicBool) -> Result<Self, PortalError> {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) { Err(PortalError { code: 13 }) }
@@ -1278,6 +1482,12 @@ static ACTIVE: std::sync::Mutex<Option<std::sync::Weak<PortalSession>>> = std::s
 pub fn permissions_directory() -> Option<std::path::PathBuf> { permissions::directory() }
 pub fn monitor_key(connector: &str) -> String { permissions::monitor_key(connector) }
 pub fn permission_exists(dir: &std::path::Path, key: &str) -> bool { permissions::exists(dir, key) }
+#[cfg(unix)]
+pub fn remembered_clipboard_granted() -> bool {
+    permissions::existing_directory().is_some_and(|dir| permissions::clipboard_granted(&dir, permissions::desktop_key()))
+}
+#[cfg(not(unix))]
+pub fn remembered_clipboard_granted() -> bool { false }
 pub fn register(session: &Arc<PortalSession>) {
     let mut active = ACTIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if active.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|old| Arc::ptr_eq(&old, session)) { return; }

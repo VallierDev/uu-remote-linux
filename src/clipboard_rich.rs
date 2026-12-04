@@ -48,6 +48,28 @@ pub fn format_ids(rpc:&[u8])->Vec<u64>{
     fields.iter().filter(|f|f.number==1).filter_map(|f|match f.value{WireValue::Bytes(format)=>number(format,1).ok(),_=>None}).take(32).collect()
 }
 
+/// Structure-only dump of a clipboard RPC for diagnostics (#211): field numbers, varint values
+/// (ids, status codes, counts) and byte lengths, nested up to three levels. Never prints bytes,
+/// so clipboard text cannot reach the log.
+pub fn shape(data:&[u8])->String{
+    fn walk(data:&[u8],depth:u8,out:&mut String){
+        let Ok(fields)=decode_wire(data) else{out.push('?');return;};
+        for (i,f) in fields.iter().take(16).enumerate(){
+            if i>0{out.push(' ');}
+            match f.value{
+                WireValue::Varint(v)=>out.push_str(&format!("{}=v{}",f.number,v)),
+                WireValue::Bytes(b)=>{
+                    out.push_str(&format!("{}:{}b",f.number,b.len()));
+                    if depth<3&&!b.is_empty()&&decode_wire(b).is_ok_and(|x|!x.is_empty()){out.push('{');walk(b,depth+1,out);out.push('}');}
+                }
+                _=>out.push_str(&format!("{}:other",f.number)),
+            }
+        }
+        if fields.len()>16{out.push_str(" ...");}
+    }
+    let mut out=String::new();walk(data,0,&mut out);out
+}
+
 fn int(field:u32,value:u64,out:&mut Vec<u8>){varint(u64::from(field)<<3,out);varint(value,out);}
 fn string(field:u32,value:&str,out:&mut Vec<u8>){nested(field,value.as_bytes(),out);}
 fn number(data:&[u8],field:u32)->Result<u64,&'static str>{
@@ -120,6 +142,7 @@ impl State{
                     .take(8).map(|format|(number(format,1).unwrap_or(u64::MAX),decode_wire(format).ok().and_then(|x|x.into_iter().find_map(|y|match (y.number,y.value){(n,WireValue::Bytes(s)) if n!=1=>std::str::from_utf8(s).ok().map(|s|s.chars().take(48).collect()),_=>None})).unwrap_or_default())).collect();
                 log::info!("Clipboard offer without a supported text format: formats={formats:?}");
             }
+            log::info!("Clipboard format list acked: text supported={supports_text}");
             if let Some(format)=chosen{
                 let id=next();
                 let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as u32;
@@ -136,6 +159,7 @@ impl State{
             let mut confirm=Vec::new();int(1,if data.is_some(){1}else{2},&mut confirm);string(2,key,&mut confirm);
             if let Some(data)=&data{int(3,data.chunks(BLOCK_BYTES).len() as u64,&mut confirm);}
             out.messages.push((22,response(h,2,&confirm)));
+            log::info!("Clipboard data request: format id={} blocks={}",number(ask,1).unwrap_or(0),data.as_ref().map_or(0,|d|d.chunks(BLOCK_BYTES).len()));
             if let Some(data)=data{
                 for (index,part) in data.chunks(BLOCK_BYTES).enumerate(){
                     let mut block=Vec::new();string(1,key,&mut block);int(2,index as u64,&mut block);nested(3,part,&mut block);
@@ -191,6 +215,14 @@ impl State{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn shape_reports_structure_without_bytes(){
+        let mut confirm=Vec::new();int(1,2,&mut confirm);string(2,"secret-key",&mut confirm);
+        let rpc=response(&[8,7],2,&confirm);
+        let s=shape(&rpc);
+        assert!(s.starts_with("1:2b{1=v7} 5:"),"{s}");
+        assert!(s.contains("1=v2")&&!s.contains("secret"),"{s}");
+    }
     #[test]
     fn windows_format_offer_omits_name_field_entirely(){
         for offer in [State::default().offer(42,"hi".into()).unwrap(),State::default().offer_any_host(42,"hi".into()).unwrap()]{

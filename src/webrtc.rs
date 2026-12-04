@@ -37,6 +37,29 @@ fn is_capture_setting_message(data: &[u8]) -> bool {
     }).is_some_and(|rpc| rpc.iter().any(|field| matches!(field.number, 2 | 3 | 4 | 6)))
 }
 
+/// Raw official gpd_vibration object (RVA 0x5df5d0 builder order). Sent without a protobuf
+/// envelope: the viewer feeds CONTROL bytes straight to its native_rumble decoder.
+fn gamepad_vibration_json(index: u8, left_motor: u8, right_motor: u8) -> String {
+    format!(r#"{{"action":"gpd_vibration","index":{index},"left_motor":{left_motor},"right_motor":{right_motor}}}"#)
+}
+
+/// Binds this peer as the latest-wins rumble sink and returns the forwarder task. The caller
+/// picks when to spawn it: channel registration defers it to on_open, because webrtc-rs
+/// announces the channel before handle_open and send() returns ErrClosedPipe until Open —
+/// a drain started at announcement would fail once and drop the connection's only receiver.
+/// promote() spawns it immediately: CONTROL is already open there.
+fn rumble_forwarder(inp: &std::sync::Arc<crate::input::InputInjector>, chan: &std::sync::Arc<RTCDataChannel>)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u8, u8, u8)>();
+    inp.gamepad_rumble().bind(tx);
+    let chan = chan.clone();
+    Box::pin(async move {
+        while let Some((index, left, right)) = rx.recv().await {
+            if chan.send(&bytes::Bytes::from(gamepad_vibration_json(index, left, right))).await.is_err() { break; }
+        }
+    })
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SessionContext {
     pub client_id: Option<String>,
@@ -51,6 +74,9 @@ pub struct SessionContext {
 pub struct DesktopRole {
     active: tokio::sync::watch::Sender<bool>,
     input: std::sync::Mutex<Option<Arc<crate::input::DesktopInputSession>>>,
+    /// The peer's CONTROL channel: promote() binds the rumble sink through it, because a peer
+    /// offered as a tool never ran the desktop-time registration binding.
+    control: std::sync::Mutex<Option<Arc<RTCDataChannel>>>,
     stream: std::sync::Mutex<Option<DesktopStream>>,
     /// The running stream of a promoted peer; aborted on demotion so a quick re-promotion
     /// never leaves two encoders on one track.
@@ -63,7 +89,7 @@ pub struct DesktopRole {
 }
 impl DesktopRole {
     fn new(desktop: bool) -> Self {
-        Self { active: tokio::sync::watch::channel(desktop).0, input: Default::default(),
+        Self { active: tokio::sync::watch::channel(desktop).0, input: Default::default(), control: Default::default(),
             stream: Default::default(), stream_task: Default::default(), screen: Default::default(), tracking: Default::default(), request: Default::default() }
     }
     pub fn is_desktop(&self) -> bool { *self.active.borrow() }
@@ -149,8 +175,243 @@ fn track_session(end_pc: Arc<RTCPeerConnection>, actions: Arc<crate::system_acti
 
 type EchoReplay = (Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>);
 
+const MAC_PORTAL_ECHO_BRIDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const MAC_PORTAL_ECHO_TOTAL_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone)]
+enum PortalClipboardState {
+    Pending,
+    Ready(Arc<crate::portal::PortalSession>),
+    Unavailable,
+}
+
+type PortalClipboardBridge = tokio::sync::watch::Sender<PortalClipboardState>;
+
+struct PortalClipboardPendingGuard(Option<PortalClipboardBridge>);
+impl Drop for PortalClipboardPendingGuard {
+    fn drop(&mut self) {
+        if let Some(bridge) = &self.0 {
+            bridge.send_if_modified(|state| {
+                if matches!(state, PortalClipboardState::Pending) {
+                    *state = PortalClipboardState::Unavailable;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacPortalEchoDecision {
+    Wait,
+    Reply { clipboard: bool, reason: &'static str },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PortalClipboardSnapshot {
+    locked: Option<bool>,
+    waiting: bool,
+    init_error: bool,
+    has_portal: bool,
+    clipboard_supported: bool,
+    remembered_clipboard: bool,
+    bridge_unavailable: bool,
+    bridge_matches_current: bool,
+    clipboard_ready: bool,
+}
+
+fn decide_mac_portal_echo(snapshot: PortalClipboardSnapshot) -> MacPortalEchoDecision {
+    if snapshot.locked.is_none() {
+        return MacPortalEchoDecision::Reply { clipboard: false, reason: "lock_unknown" };
+    }
+    if snapshot.bridge_unavailable {
+        return MacPortalEchoDecision::Reply { clipboard: false, reason: "bridge_unavailable" };
+    }
+    if !snapshot.waiting && snapshot.init_error {
+        return MacPortalEchoDecision::Reply { clipboard: false, reason: "portal_unavailable" };
+    }
+    if !snapshot.waiting && !snapshot.init_error {
+        if !snapshot.has_portal {
+            return MacPortalEchoDecision::Reply { clipboard: false, reason: "no_portal_session" };
+        }
+        if !snapshot.clipboard_supported {
+            return MacPortalEchoDecision::Reply { clipboard: false, reason: "clipboard_unsupported" };
+        }
+        if snapshot.locked == Some(false) && snapshot.bridge_matches_current && snapshot.clipboard_ready {
+            return MacPortalEchoDecision::Reply { clipboard: true, reason: "bridge_ready" };
+        }
+    }
+    if snapshot.locked == Some(true) {
+        return if snapshot.remembered_clipboard {
+            MacPortalEchoDecision::Reply { clipboard: true, reason: "locked_remembered_clipboard" }
+        } else {
+            MacPortalEchoDecision::Reply { clipboard: false, reason: "lock_state" }
+        };
+    }
+    MacPortalEchoDecision::Wait
+}
+
+fn portal_clipboard_echo_decision(
+    locked: Option<bool>,
+    bridge: &PortalClipboardState,
+    state: &crate::desktop_session::State,
+    persisted_clipboard: bool,
+) -> MacPortalEchoDecision {
+    let current = state.screen.portal.as_ref();
+    let bridge_matches_current = match (bridge, current) {
+        (PortalClipboardState::Ready(installed), Some(current)) => Arc::ptr_eq(installed, current),
+        _ => false,
+    };
+    let clipboard_supported = current.is_some_and(|session| session.clipboard_supported());
+    let remembered_clipboard = if current.is_some() { clipboard_supported } else { persisted_clipboard };
+    decide_mac_portal_echo(PortalClipboardSnapshot {
+        locked,
+        waiting: state.waiting,
+        init_error: state.screen.init_error.is_some(),
+        has_portal: current.is_some(),
+        clipboard_supported,
+        remembered_clipboard,
+        bridge_unavailable: matches!(bridge, PortalClipboardState::Unavailable),
+        bridge_matches_current,
+        clipboard_ready: bridge_matches_current && current.is_some_and(|session| session.clipboard_ready()),
+    })
+}
+
+/// Mac UU 4.48.4 latches `ff_clipboard` from the first Echo reply only (#211), and
+/// blocks `SimpleAction 15` (auto-unlock) until that first Echo is answered.
+/// - Unlocked: hold the first Echo until TEXT installs a usable Portal bridge (up to
+///   60 s overall while Portal consent waits, and 8 s once Portal is ready).
+/// - Locked: reply immediately so auto-unlock runs without delay, advertising
+///   clipboard only when this desktop already has a confirmed Portal clipboard grant
+///   (in-memory session or persisted marker); TEXT keeps clipboard gated until unlock.
+/// - Unknown lock state, unavailability, or timeout: fall back immediately without
+///   clipboard. The decided capability is latched for all later Echoes on this peer.
+async fn reply_when_portal_clipboard_ready(
+    channel: Arc<RTCDataChannel>,
+    sequence: Arc<std::sync::atomic::AtomicU64>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    bridge: tokio::sync::watch::Receiver<PortalClipboardState>,
+    desktop: Arc<crate::desktop_session::PortalDesktop>,
+) {
+    let mut persisted: Option<bool> = None;
+    let hint = desktop.clone();
+    reply_when_portal_clipboard_ready_with(
+        channel, sequence, requests, bridge, desktop,
+        MAC_PORTAL_ECHO_BRIDGE_WAIT, MAC_PORTAL_ECHO_TOTAL_WAIT,
+        move |locked, bridge, state| {
+            let persisted_clipboard = if locked == Some(true) && state.screen.portal.is_none() {
+                *persisted.get_or_insert_with(|| hint.remembered_clipboard())
+            } else {
+                false
+            };
+            portal_clipboard_echo_decision(locked, bridge, state, persisted_clipboard)
+        },
+    ).await;
+}
+
+async fn recv_echo_while_open(
+    channel: &RTCDataChannel,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
+) -> Option<u64> {
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+    if channel.ready_state() != RTCDataChannelState::Open { return None; }
+    let period = std::time::Duration::from_millis(200);
+    let mut health = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            seq = requests.recv() => return seq,
+            _ = health.tick() => {
+                if channel.ready_state() != RTCDataChannelState::Open { return None; }
+            }
+        }
+    }
+}
+
+async fn reply_when_portal_clipboard_ready_with<F>(
+    channel: Arc<RTCDataChannel>,
+    sequence: Arc<std::sync::atomic::AtomicU64>,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    mut bridge: tokio::sync::watch::Receiver<PortalClipboardState>,
+    desktop: Arc<crate::desktop_session::PortalDesktop>,
+    bridge_wait: std::time::Duration,
+    total_wait: std::time::Duration,
+    mut decide: F,
+) where
+    F: FnMut(Option<bool>, &PortalClipboardState, &crate::desktop_session::State) -> MacPortalEchoDecision,
+{
+    use std::sync::atomic::Ordering;
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+    let mut locked = desktop.lock_state();
+    let mut portal = desktop.subscribe();
+    let Some(mut latest) = recv_echo_while_open(&channel, &mut requests).await else { return; };
+    let total_deadline = tokio::time::Instant::now() + total_wait;
+    let mut bridge_deadline: Option<tokio::time::Instant> = None;
+    let period = std::time::Duration::from_millis(100);
+    let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (clipboard, reason) = loop {
+        while let Ok(newer) = requests.try_recv() { latest = newer; }
+        if channel.ready_state() != RTCDataChannelState::Open { return; }
+        let state = portal.borrow_and_update().clone();
+        let decision = decide(*locked.borrow_and_update(), &bridge.borrow_and_update().clone(), &state);
+        if let MacPortalEchoDecision::Reply { clipboard, reason } = decision {
+            break (clipboard, reason);
+        }
+        let now = tokio::time::Instant::now();
+        if !state.waiting && bridge_deadline.is_none() {
+            bridge_deadline = Some((now + bridge_wait).min(total_deadline));
+        }
+        let (deadline, timeout_reason) = match bridge_deadline {
+            Some(until) if until < total_deadline => (until, "bridge_timeout"),
+            _ => (total_deadline, "timeout"),
+        };
+        if now >= deadline {
+            break (false, timeout_reason);
+        }
+        tokio::select! {
+            update = locked.changed() => if update.is_err() { break (false, "lock_closed"); },
+            update = bridge.changed() => if update.is_err() { break (false, "bridge_closed"); },
+            update = portal.changed() => if update.is_err() { break (false, "portal_closed"); },
+            newer = requests.recv() => match newer {
+                Some(seq) => latest = seq,
+                None => return,
+            },
+            _ = poll.tick() => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+        }
+    };
+    while let Ok(newer) = requests.try_recv() { latest = newer; }
+    if channel.ready_state() != RTCDataChannelState::Open { return; }
+    let send = |request_seq: u64| {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let message = crate::control_protocol::encode_echo_response_with_clipboard(
+            sequence.fetch_add(1, Ordering::Relaxed), timestamp, request_seq, clipboard);
+        let channel = channel.clone();
+        async move { channel.send(&bytes::Bytes::from(message)).await }
+    };
+    if let Err(error) = send(latest).await {
+        log::warn!("CONTROL Mac Portal Echo failed: {error}");
+        return;
+    }
+    log::info!("CONTROL Mac Portal Echo answered: request_seq={latest} clipboard={clipboard} reason={reason}");
+    // Mac UU 4.48.4 latches ff_clipboard from the first reply; answer later Echoes immediately.
+    while let Some(request_seq) = recv_echo_while_open(&channel, &mut requests).await {
+        if channel.ready_state() != RTCDataChannelState::Open { return; }
+        if let Err(error) = send(request_seq).await {
+            log::warn!("CONTROL Mac Portal Echo failed: {error}");
+            return;
+        }
+        log::info!("CONTROL Mac Portal Echo answered: request_seq={request_seq} clipboard={clipboard}");
+    }
+}
+
 /// A promoted tool peer starts its TEXT clipboard after the viewer's echo was answered without
-/// ff_clipboard; declare it again on CONTROL once the bridge is ready, as the Portal path does.
+/// ff_clipboard; declare it again on CONTROL once the bridge is ready (non-Mac Portal peers do
+/// the same; Mac UU 4.48.4 latches ff_clipboard from the first Echo reply only).
 fn replay_clipboard_echo(channel: Arc<RTCDataChannel>, sequence: Arc<std::sync::atomic::AtomicU64>,
     (echo_request, echo_seen, clipboard_ready): EchoReplay, role: Arc<DesktopRole>) {
     tokio::spawn(async move {
@@ -179,7 +440,10 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
     crate::wayland::select_for(id, expected, owner, || {
         let (source_id,source_generation)=crate::wayland::selection();
         settings.send_modify(|s| {
-            if let Some(previous)=restore {*s=previous;} else {s.output=None;}
+            // The feedback loop owns net_kbps/net_fps; a rollback of
+            // the switch must not replay its snapshot over them.
+            let (net_kbps,net_fps)=(s.net_kbps,s.net_fps);
+            if let Some(previous)=restore {*s=previous;s.net_kbps=net_kbps;s.net_fps=net_fps;} else {s.output=None;}
             s.source_id=source_id;s.source_generation=source_generation;
         });
         target=Some((source_id,source_generation));
@@ -243,6 +507,7 @@ impl WebRtcSession {
         desktop: bool,
         transport:crate::session_ice::SessionIce,
         portal_desktop: Option<Arc<crate::desktop_session::PortalDesktop>>,
+        controller: crate::input::Controller,
     ) -> Result<Self, String> {
         let mut m = MediaEngine::default();
         m.register_default_codecs()
@@ -405,6 +670,11 @@ impl WebRtcSession {
             })
         }));
 
+        // Per-connection 画质/帧率, changed by the viewer's capture-setting RPCs and lowered by the
+        // congestion governor below.
+        let (video_settings, video_settings_rx) = tokio::sync::watch::channel(crate::capture_setting::VideoSettings::default());
+        let video_settings = Arc::new(video_settings);
+
         // 注册视频轨
         let video_track = Arc::new(crate::video_track::VideoTrack::new());
 
@@ -413,10 +683,16 @@ impl WebRtcSession {
         let sender = pc.add_track(video_track.clone()).await
             .map_err(|e| format!("Add video track failed: {}", e))?;
         let idr_on_feedback = idr_request.clone();
+        let governor_settings = video_settings.clone();
         tokio::spawn(async move {
+            let video_ssrc = sender.get_parameters().await.encodings.first().map_or(0, |e| e.ssrc);
             let mut feedback = [0u8; 1500];
             let mut reports = 0usize;
             let mut feedback_counts = FeedbackCounts::default();
+            let mut governor = crate::video_governor::Governor::default();
+            let fps_adapt = crate::video_governor::FpsAdapt {
+                enabled: std::env::var("UU_VIDEO_FPS_ADAPT").map(|v| v.trim() == "1").unwrap_or(false),
+            };
             while let Ok((packets, _)) = sender.read(&mut feedback).await {
                 for packet in packets {
                     feedback_counts.observe(packet.as_any());
@@ -430,14 +706,38 @@ impl WebRtcSession {
                     }
                     if let Some(report) = packet.as_any().downcast_ref::<webrtc::rtcp::receiver_report::ReceiverReport>() {
                         reports += 1;
-                        if reports == 1 || reports % 10 == 0 {
-                            for r in &report.reports {
-                                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                                let ntp=(((now.as_secs()+2_208_988_800)&0xffff)<<16) as u32 | ((u64::from(now.subsec_nanos())*65536/1_000_000_000) as u32);
-                                let elapsed=ntp.wrapping_sub(r.last_sender_report).wrapping_sub(r.delay);
-                                let rtt=if r.last_sender_report!=0&&elapsed<65536*30 {Some(f64::from(elapsed)*1000./65536.)}else{None};
+                        let log_now = reports == 1 || reports % 10 == 0;
+                        for r in video_report_blocks(report, video_ssrc) {
+                            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            let ntp=(((now.as_secs()+2_208_988_800)&0xffff)<<16) as u32 | ((u64::from(now.subsec_nanos())*65536/1_000_000_000) as u32);
+                            let elapsed=ntp.wrapping_sub(r.last_sender_report).wrapping_sub(r.delay);
+                            let rtt=if r.last_sender_report!=0&&elapsed<65536*30 {Some(f64::from(elapsed)*1000./65536.)}else{None};
+                            if log_now {
                                 log::info!("Video receiver report: ssrc={} last_sequence={} lost={} fraction_lost={} rtcp_rtt_ms={:?}",r.ssrc,r.last_sequence_number,r.total_lost,r.fraction_lost,rtt);
                             }
+                            // The viewer's own 自动清晰度 preset stays the ceiling; a real loss burst
+                            // or a swollen round trip is the only thing that lowers it.
+                            let (ceiling,fps,nominal_fps)={let s=governor_settings.borrow();(s.ceiling_kbps(),s.effective_fps(),s.fps)};
+                            let loss=f32::from(r.fraction_lost)*100./256.;
+                            let decision=governor.observe(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,std::time::Instant::now());
+                            if decision.cap.is_some()||decision.fps.is_some() {
+                                if let Some(cap)=decision.cap {
+                                    log::info!("Video bitrate cap {}k: loss={:.1}% nack={} rtcp_rtt_ms={:?}",cap,loss,feedback_counts.nack_packets,rtt);
+                                }
+                                match decision.fps {
+                                    Some(Some(step))=>log::info!("Video frame rate step {}fps: loss={:.1}% nack={} rtcp_rtt_ms={:?}",step,loss,feedback_counts.nack_packets,rtt),
+                                    Some(None)=>log::info!("Video frame rate released back to the viewer's setting"),
+                                    None=>{},
+                                }
+                                // Restarts the encoder at the new values through the settings watch;
+                                // one write so a bitrate+frame step reopens the pipeline exactly once.
+                                governor_settings.send_modify(|value| {
+                                    if let Some(cap)=decision.cap { value.net_kbps=Some(cap); }
+                                    if let Some(fps)=decision.fps { value.net_fps=fps; }
+                                });
+                            }
+                        }
+                        if log_now {
                             log::info!("Video feedback totals: nack_packets={} pli={} fir={}",feedback_counts.nack_packets,feedback_counts.pli,feedback_counts.fir);
                         }
                     }
@@ -465,9 +765,6 @@ impl WebRtcSession {
         let streaming_pc = pc.clone();
         let capture_size = (capture.width, capture.height);
         let capture_display = capture.display.clone();
-        // Per-connection 画质/帧率, changed by the viewer's capture-setting RPCs.
-        let (video_settings, video_settings_rx) = tokio::sync::watch::channel(crate::capture_setting::VideoSettings::default());
-        let video_settings = Arc::new(video_settings);
         // Per-connection mute / lock-after-session settings (安全 menu).
         let peer_actions = Arc::new(crate::system_actions::PeerActions::default());
         let session_actions = peer_actions.clone();
@@ -503,6 +800,9 @@ impl WebRtcSession {
                     && state.screen.portal.as_ref().is_some_and(|session| session.clipboard_supported())
             });
         let text_clipboard_ready = Arc::new(std::sync::atomic::AtomicBool::new(portal_clipboard_supported));
+        let mac_portal_bridge: Option<PortalClipboardBridge> =
+            (desktop && controller == crate::input::Controller::Mac && portal_desktop.is_some())
+                .then(|| tokio::sync::watch::channel(PortalClipboardState::Pending).0);
         let last_echo_request = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let echo_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Same watcher the desktop session uses: the manager's when Portal owns the
@@ -566,6 +866,7 @@ impl WebRtcSession {
             let desktop_pc = desktop_pc.clone();
             let out_sequence = control_sequence.clone();
             let shared_clipboard_ready = text_clipboard_ready.clone();
+            let mac_portal_bridge = mac_portal_bridge.clone();
             let last_echo_request = last_echo_request.clone();
             let echo_seen = echo_seen.clone();
             let channel_lock_state = channel_lock_state.clone();
@@ -587,16 +888,37 @@ impl WebRtcSession {
                 let reply_sequence = out_sequence.clone();
                 let channel_video_settings = peer_video_settings.clone();
                 let channel_actions = peer_actions.clone();
-                let clipboard_input = Arc::new(std::sync::Mutex::new(None::<tokio::sync::watch::Sender<Option<String>>>));
+                // Bridge sink plus the text that arrived before it existed. One mutex for both, so
+                // publishing the sink and handing the held text over cannot be split by a newer copy.
+                let clipboard_input = Arc::new(std::sync::Mutex::new((None::<tokio::sync::watch::Sender<Option<String>>>, None::<String>)));
                 let clipboard_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
+                // Case-10 RPC text and the field-17 ClipboardChange stream each need their own
+                // reassembly window; one shared buffer would splice fragments across the two.
+                let clipboard_rpc_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
                 let rich_state=Arc::new(std::sync::Mutex::new(crate::clipboard_rich::State::default()));
                 let clipboard_enabled = shared_clipboard_ready.clone();
+                let (deferred_echo, deferred_requests) = if label == "CONTROL_DATA_CHANNEL" && mac_portal_bridge.is_some() {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    (Some(tx), Some(rx))
+                } else { (None, None) };
+                let control_closed = deferred_echo.as_ref().map(|_| Arc::new(tokio::sync::Notify::new()));
                 if label=="CONTROL_DATA_CHANNEL" {
+                    *channel_role.control.lock().unwrap() = Some(d.clone());
                     let closing=channel_role.clone();
+                    let control_closed = control_closed.clone();
                     d.on_close(Box::new(move || {
+                        if let Some(closed) = &control_closed { closed.notify_one(); }
                         let closing=closing.input();
                         Box::pin(async move {if let Some(session)=closing {session.disconnected();}})
                     }));
+                }
+                // Desktop rumble: bind at registration so the latest desktop peer wins, but the
+                // drain starts from the on_open below (announcement precedes handle_open and
+                // send() fails until Open). Raw gpd_vibration JSON, no protobuf envelope: the
+                // viewer's rtc.rs decodes message.data directly.
+                let mut rumble_open_drain: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>> = None;
+                if desktop && label == "CONTROL_DATA_CHANNEL" {
+                    rumble_open_drain = Some(rumble_forwarder(&inp, &d));
                 }
                 // Ordered outbound queue for protocol replies produced outside this callback.
                 // webrtc-rs announces the channel before handle_open (ready_state Connecting);
@@ -662,7 +984,16 @@ impl WebRtcSession {
                         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
                     };
                     if !matches!(label.as_str(), "CONTROL_DATA_CHANNEL" | "TEXT_DATA_CHANNEL") { tokio::spawn(start_drain()); }
-                    else { open_drain = Some(Box::new(start_drain)); }
+                    else {
+                        let rumble = rumble_open_drain;
+                        open_drain = Some(Box::new(move || {
+                            let rumble = rumble;
+                            Box::pin(async move {
+                                tokio::spawn(start_drain());
+                                if let Some(rumble) = rumble { tokio::spawn(rumble); }
+                            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                        }));
+                    }
                 }
                 let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
                 if matches!(label.as_str(),"CONTROL_DATA_CHANNEL"|"TEXT_DATA_CHANNEL") {
@@ -734,7 +1065,7 @@ impl WebRtcSession {
                                         }
                                         let live = state.screen.init_error.is_none()
                                             && (cfg!(test) || state.screen.portal.as_ref().is_some_and(|portal| portal.is_alive()))
-                                            && *manager.lock_state().borrow() == Some(false);
+                                            && manager.capture_allowed(*manager.lock_state().borrow());
                                         if live { break Some(state.screen); }
                                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                         if channel.upgrade().is_none_or(|channel| channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open) { return; }
@@ -851,6 +1182,8 @@ impl WebRtcSession {
                     let initial_sequence = out_sequence.clone();
                     let clipboard_sink = clipboard_input.clone();
                     let clipboard_ready = clipboard_enabled.clone();
+                    let mac_portal_bridge = mac_portal_bridge.clone();
+                    let clipboard_mobile = controller.is_mobile();
                     let last_echo_request = last_echo_request.clone();
                     let echo_seen = echo_seen.clone();
                     let rich_outgoing=rich_state.clone();
@@ -873,6 +1206,7 @@ impl WebRtcSession {
                         let screen = open_screen.clone();
                         let clipboard_sink = clipboard_sink.clone();
                         let clipboard_ready = clipboard_ready.clone();
+                        let mac_portal_bridge = mac_portal_bridge.clone();
                         let rich_outgoing=rich_outgoing.clone();
                         let portal_desktop = open_desktop.clone();
                         let owner = open_owner.clone();
@@ -880,10 +1214,23 @@ impl WebRtcSession {
                         let pc = desktop_pc.upgrade();
                         let text_out = open_text_out.clone();
                         Box::pin(async move {
+                          if let (Some(requests), Some(bridge), Some(desktop), Some(closed)) =
+                              (deferred_requests, &mac_portal_bridge, &portal_desktop, control_closed)
+                          {
+                              let reply = reply_when_portal_clipboard_ready(
+                                  channel.clone(), sequence.clone(), requests, bridge.subscribe(), desktop.clone());
+                              tokio::spawn(async move {
+                                  tokio::select! {
+                                      _ = closed.notified() => {},
+                                      _ = reply => {},
+                                  }
+                              });
+                          }
                           // Permission dialogs and first-frame waits must not occupy the
                           // channel-open callback or delay CONTROL message dispatch.
                           tokio::spawn(async move {
                           if channel.label() == "TEXT_DATA_CHANNEL" {
+                            let _mac_portal_pending = PortalClipboardPendingGuard(mac_portal_bridge.clone());
                             loop {
                               if !role.is_desktop() && !role.wait_desktop(&channel).await { return; }
                               let screen = if let Some(desktop) = &portal_desktop {
@@ -912,7 +1259,6 @@ impl WebRtcSession {
                                   }
                               } else { role.screen_or(&screen) };
                               let bridge = if let Some(session)=screen.portal.clone() { crate::clipboard::start_portal(session) } else { crate::clipboard::start(screen.display.clone()) };
-                              *clipboard_sink.lock().unwrap() = Some(bridge.incoming);
                               let clipboard_channel = channel.clone();
                               let clipboard_sequence = sequence.clone();
                               let clipboard_cleanup = clipboard_sink.clone();
@@ -920,11 +1266,26 @@ impl WebRtcSession {
                               let ready = bridge.ready.await.unwrap_or(false);
                               clipboard_ready.store(ready,std::sync::atomic::Ordering::Relaxed);
                               {
-                                  if !ready {
-                                      *clipboard_cleanup.lock().unwrap() = None;
-                                      log::warn!("Native text clipboard unavailable"); return;
-                                  }
+                                  if !ready { log::warn!("Native text clipboard unavailable"); return; }
                                   log::info!("Native text clipboard bridge ready");
+                                  // One locked transition: inbound text can reach the bridge as soon as
+                                  // the sink is visible, so the text held from before the bridge existed
+                                  // is handed over in the same step and can never beat a newer copy.
+                                  let (sink, held) = {
+                                      let mut state = clipboard_sink.lock().unwrap();
+                                      state.0 = Some(bridge.incoming);
+                                      (state.0.clone(), state.1.take())
+                                  };
+                                  if let (Some(sink), Some(text)) = (sink, held) {
+                                      log::info!("Held clipboard text applied: bytes={}",text.len());
+                                      sink.send_replace(Some(text));
+                                  }
+                                  if let Some(bridge) = &mac_portal_bridge {
+                                      bridge.send_replace(match screen.portal.clone() {
+                                          Some(session) => PortalClipboardState::Ready(session),
+                                          None => PortalClipboardState::Unavailable,
+                                      });
+                                  }
                                   let mut updates = bridge.outgoing;
                                   let mut health = tokio::time::interval(std::time::Duration::from_millis(200));
                                   let mut active = role.active.subscribe();
@@ -937,7 +1298,25 @@ impl WebRtcSession {
                                           changed = updates.changed() => {
                                               if changed.is_err() { break; }
                                               let text = updates.borrow_and_update().clone();
-                                              let Some(text) = text else { continue; };
+                                              // Reading an empty clipboard publishes Some(""); a zero-length offer means
+                                              // nothing to the viewer, so skip it rather than send one per connection.
+                                              let Some(text) = text.filter(|t| !t.is_empty()) else { continue; };
+                                              // Live-tested only against mobile viewers, which apply the case-10
+                                              // ClipboardChange form and ignore the rich format list. Desktop
+                                              // viewers take the rich offer below; sending both would write their
+                                              // clipboard twice, and the chunks below need a receiver that can
+                                              // reassemble one ClipboardChange split over several RPCs.
+                                              if clipboard_mobile {
+                                                let parts = crate::clipboard_protocol::chunks(&text).unwrap_or_default();
+                                                let mut delivered = true;
+                                                for (index,part) in parts.iter().enumerate() {
+                                                    let payload = crate::clipboard_protocol::text_chunk_request(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),part,index+1<parts.len());
+                                                    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                    let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,21,&payload);
+                                                    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),clipboard_channel.send(&bytes::Bytes::from(message))).await,Ok(Ok(_))) { delivered=false; break; }
+                                                }
+                                                if !delivered { log::warn!("Native clipboard RPC send failed"); break; }
+                                              }
                                               {
                                                   let request_id=clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                                                   let payload = match rich_outgoing.lock().unwrap().offer(request_id,text.clone()) {
@@ -953,7 +1332,10 @@ impl WebRtcSession {
                                           }
                                       }
                                   }
-                                  *clipboard_cleanup.lock().unwrap() = None;
+                                  clipboard_cleanup.lock().unwrap().0=None;
+                                  if let Some(bridge) = &mac_portal_bridge {
+                                      bridge.send_replace(PortalClipboardState::Unavailable);
+                                  }
                                   clipboard_ready.store(false,std::sync::atomic::Ordering::Relaxed);
                               }
                               if channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open { return; }
@@ -991,6 +1373,7 @@ impl WebRtcSession {
                                 let sequence = sequence.clone();
                                 let echo_request = last_echo_request.clone();
                                 let clipboard_ready = clipboard_ready.clone();
+                                let replay_echo = mac_portal_bridge.is_none();
                                 tokio::spawn(async move {
                                     let mut health = tokio::time::interval(std::time::Duration::from_millis(100));
                                     loop {
@@ -1007,7 +1390,7 @@ impl WebRtcSession {
                                         clipboard_ready.store(supported, std::sync::atomic::Ordering::Release);
                                         // echo_seen is published after the request seq, so reading it
                                         // first guarantees a non-stale sequence for the replay.
-                                        if supported && echo_seen.load(std::sync::atomic::Ordering::Acquire) {
+                                        if replay_echo && supported && echo_seen.load(std::sync::atomic::Ordering::Acquire) {
                                             let request_seq = echo_request.load(std::sync::atomic::Ordering::Acquire);
                                             let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                                             let response = crate::control_protocol::encode_echo_response_with_clipboard(
@@ -1201,6 +1584,7 @@ impl WebRtcSession {
                     let out_sequence = reply_sequence.clone();
                     let clipboard_sink = clipboard_input.clone();
                     let clipboard_assembly = clipboard_assembly.clone();
+                    let clipboard_rpc_assembly = clipboard_rpc_assembly.clone();
                     let clipboard_ready = clipboard_enabled.clone();
                     let rich_incoming=rich_state.clone();
                     let file_worker = file_session.clone();
@@ -1210,6 +1594,7 @@ impl WebRtcSession {
                     let lock_for_message = channel_lock_state.clone();
                     let echo_for_message = last_echo_request.clone();
                     let echo_seen_for_message = echo_seen.clone();
+                    let deferred_echo = deferred_echo.clone();
                     let capture_requests = capture_tx.clone();
 
                     Box::pin(async move {
@@ -1273,7 +1658,8 @@ impl WebRtcSession {
                                 let supported = policy <= 1 && crate::microphone::available() && message_role.is_desktop();
                                 let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                                 let next = || out_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let response = crate::system_actions::session_rpc_response_with_error(rpc_fields.as_deref().unwrap(), u8::from(!supported)).unwrap();
+                                let error = audio_probe_error(crate::microphone::requested(), crate::microphone::available());
+                                let response = crate::system_actions::session_rpc_response_with_error(rpc_fields.as_deref().unwrap(), error).unwrap();
                                 let response = crate::initialization::envelope(next(), ts, 22, &response);
                                 // Windows NevaudioHelper completes the request on TEXT; mirror CONTROL
                                 // for viewers that dispatch responses there, as for privacy RPCs.
@@ -1290,7 +1676,7 @@ impl WebRtcSession {
                                         enqueue(crate::initialization::envelope(next(), ts, 3, &[8, action as u8]));
                                     });
                                 } else { enqueue(response); }
-                                log::info!("Remote microphone policy: value={policy} supported={supported}");
+                                log::info!("Remote microphone policy: value={policy} supported={supported} error={error}");
                                 return;
                             }
                             if let Some(response) = rpc_fields.as_deref().and_then(|r| crate::system_actions::plugin_response(r).or_else(|| crate::system_actions::session_rpc_response(r))) {
@@ -1317,6 +1703,13 @@ impl WebRtcSession {
                                     return;
                                 }
                             }
+                        }
+                        // Protobuf RPC that routes nowhere: the 4.44.1 viewer opens file transfers
+                        // with such messages (its field 13 handshake and field 26 download dir,
+                        // #208). Field numbers only, and the clipboard budget below is spent by
+                        // ordinary input traffic long before a transfer is attempted.
+                        if let Some(fields) = proto_fields.as_deref() {
+                            crate::file_trans::note_shape(&format!("unhandled on {channel_name}"), fields);
                         }
                         // Temporary bounded clipboard routing diagnostics: schema only,
                         // never text values, payload bytes, key values or clipboard content.
@@ -1346,9 +1739,14 @@ impl WebRtcSession {
                                 use crate::protocol::WireValue;
                                 for field in fields {
                                     if let (22,WireValue::Bytes(payload))=(field.number,&field.value) {
+                                        static CLIP_22_SHAPES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                                        if CLIP_22_SHAPES.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<24 {
+                                            // Structure only (field numbers, status/id varints, lengths), never bytes.
+                                            log::info!("Clipboard 22 RPC shape: {}",crate::clipboard_rich::shape(payload));
+                                        }
                                         let update=rich_incoming.lock().unwrap().response(payload);
                                         match update {
-                                            Ok(Some(text))=>{if let Some(sink)=clipboard_sink.lock().unwrap().as_ref(){log::info!("Native desktop clipboard text received: bytes={}",text.len());sink.send_replace(Some(text));}},
+                                            Ok(Some(text))=>crate::clipboard::deliver_or_hold(&clipboard_sink,text),
                                             Err(reason)=>log::warn!("Clipboard desktop response rejected: {}",reason),
                                             _=>{},
                                         }
@@ -1362,6 +1760,12 @@ impl WebRtcSession {
                                         }
                                     }
                                     if let (21, WireValue::Bytes(payload)) = (field.number,&field.value) {
+                                        // One-shot inner schema dump: the field numbers tell which
+                                        // clipboard dialect the viewer speaks before any handler runs.
+                                        static CLIP_21_SHAPES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                                        if CLIP_21_SHAPES.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<24 {
+                                            log::info!("Clipboard 21 RPC shape: {}",crate::clipboard_rich::shape(payload));
+                                        }
                                         let ids=crate::clipboard_rich::format_ids(payload);
                                         if !ids.is_empty(){log::info!("Clipboard offered format IDs: {:?}",ids);}
                                         let rich_result={
@@ -1370,7 +1774,7 @@ impl WebRtcSession {
                                         };
                                         match rich_result {
                                             Ok(result)=>{
-                                                if let Some(text)=result.text {if let Some(sink)=clipboard_sink.lock().unwrap().as_ref(){log::info!("Native desktop clipboard text received: bytes={}",text.len());sink.send_replace(Some(text));}}
+                                                if let Some(text)=result.text {crate::clipboard::deliver_or_hold(&clipboard_sink,text);}
                                                 let count=result.messages.len();
                                                 for (kind,payload) in result.messages {
                                                     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -1381,18 +1785,14 @@ impl WebRtcSession {
                                             }
                                             Err(reason)=>log::warn!("Clipboard desktop request rejected: {}",reason),
                                         }
-                                        let received=crate::clipboard_protocol::read_text_request(payload);
+                                        let received={ let mut assembly=clipboard_rpc_assembly.lock().unwrap(); crate::clipboard_protocol::read_text_request(&mut assembly,payload) };
                                         match received {
                                             Ok(Some((header,text))) => {
-                                                let sink=clipboard_sink.lock().unwrap().clone();
-                                                if let Some(sink)=sink {
-                                                    log::info!("Native clipboard RPC text received: bytes={}",text.len());
-                                                    sink.send_replace(Some(text));
-                                                    let payload=crate::clipboard_protocol::text_response(&header);
-                                                    let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                                    let message=crate::initialization::envelope(out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,22,&payload);
-                                                    let _=reply_chan.send(&bytes::Bytes::from(message)).await;
-                                                }
+                                                crate::clipboard::deliver_or_hold(&clipboard_sink,text);
+                                                let payload=crate::clipboard_protocol::text_response(&header);
+                                                let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                let message=crate::initialization::envelope(out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,22,&payload);
+                                                let _=reply_chan.send(&bytes::Bytes::from(message)).await;
                                             }
                                             Ok(None)=> {if let Ok(nested)=crate::protocol::decode_wire(payload){log::info!("Clipboard RPC request schema: fields={:?}",nested.iter().map(|f|f.number).collect::<Vec<_>>());}},
                                             Err(reason)=>log::warn!("Clipboard RPC rejected: {}",reason),
@@ -1400,12 +1800,7 @@ impl WebRtcSession {
                                     }
                                     if let (17, WireValue::Bytes(payload)) = (field.number, &field.value) {
                                         match clipboard_assembly.lock().unwrap().accept(payload) {
-                                            Ok(Some(text)) => {
-                                                if let Some(sink) = clipboard_sink.lock().unwrap().as_ref() {
-                                                    log::info!("Native clipboard text received: bytes={}",text.len());
-                                                    sink.send_replace(Some(text));
-                                                }
-                                            }
+                                            Ok(Some(text)) => crate::clipboard::deliver_or_hold(&clipboard_sink,text),
                                             Ok(None) => {},
                                             Err(reason) => log::warn!("Native clipboard message rejected: {}",reason),
                                         }
@@ -1510,6 +1905,12 @@ impl WebRtcSession {
                                         if action == 0 {
                                             echo_for_message.store(seq, std::sync::atomic::Ordering::Release);
                                             echo_seen_for_message.store(true, std::sync::atomic::Ordering::Release);
+                                            if let Some(requests) = &deferred_echo {
+                                                if requests.send(seq).is_ok() {
+                                                    return;
+                                                }
+                                                log::warn!("CONTROL Mac Portal Echo worker closed; falling back to immediate reply");
+                                            }
                                             let response = crate::control_protocol::encode_echo_response_with_clipboard(
                                                 out_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                                                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(), seq,
@@ -1535,10 +1936,11 @@ impl WebRtcSession {
                                         if !crate::wayland::input_ready() {return;}
                                         use crate::control_protocol::ControlInput;
                                         // Separate receipt budgets keep motion floods from hiding clicks.
-                                        static RECEIPTS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+                                        static RECEIPTS: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
                                         let (slot, kind) = match &event {
                                             ControlInput::MouseButton {..} | ControlInput::MouseClick {..} => (0, "button"),
                                             ControlInput::Keyboard {..} | ControlInput::KeyboardClick {..} | ControlInput::TextInput {..} => (1, "keyboard"),
+                                            ControlInput::GamepadConnect {..} | ControlInput::GamepadDisconnect {..} | ControlInput::GamepadUpdate {..} => (3, "gamepad"),
                                             _ => (2, "motion"),
                                         };
                                         if RECEIPTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -1566,6 +1968,9 @@ impl WebRtcSession {
                                                         ControlInput::KeyboardClick {key} => {input_worker.windows_key_event(*key, true);input_worker.windows_key_event(*key, false);},
                                                         ControlInput::MouseButton {button,pressed} => input_worker.wire_mouse_button(*button,*pressed),
                                                         ControlInput::MouseClick {button} => {input_worker.wire_mouse_button(*button,true);input_worker.wire_mouse_button(*button,false);},
+                                                        ControlInput::GamepadConnect {index} => input_worker.wire_gamepad_connect(*index),
+                                                        ControlInput::GamepadDisconnect {index} => input_worker.wire_gamepad_disconnect(*index),
+                                                        ControlInput::GamepadUpdate {index,buttons,lt,rt,lx,ly,rx,ry} => input_worker.wire_gamepad_update(*index, crate::uinput::GamepadState { buttons:*buttons, lt:*lt, rt:*rt, lx:*lx, ly:*ly, rx:*rx, ry:*ry }),
                                                         _ => {}
                                                     }
                                                 });
@@ -1645,7 +2050,7 @@ impl WebRtcSession {
             input,
             desktop,
             role,
-            controller: crate::input::Controller::Other,
+            controller,
             context,
             actions: session_actions,
         })
@@ -1669,6 +2074,12 @@ impl WebRtcSession {
             if self.pc.connection_state() == RTCPeerConnectionState::Connected { session.connected(); }
             *self.role.input.lock().unwrap() = Some(session);
             self.role.active.send_replace(true);
+            // The registration-time rumble binding only ran for peers offered as desktops;
+            // follow the DesktopRole activation instead of the original offer type. CONTROL
+            // is already open here, so the forwarder starts immediately.
+            if let Some(channel) = self.role.control.lock().unwrap().clone() {
+                tokio::spawn(rumble_forwarder(&self.input, &channel));
+            }
         }
         let stream = self.role.stream.lock().unwrap().clone();
         let task = stream.and_then(|stream| stream.spawn(self.role.screen.lock().unwrap().clone(), self.role.input(), self.role.active.subscribe()));
@@ -1837,6 +2248,11 @@ fn with_max_message_size(sdp: &str) -> String {
     out
 }
 
+/// Error code for the viewer's audio probe. The probe arrives on every connect, so only a
+/// microphone the host was asked to expose and cannot is a fault: an opt-in microphone that is
+/// simply left off must not make a healthy host look broken.
+fn audio_probe_error(requested: bool, available: bool) -> u8 { u8::from(requested && !available) }
+
 fn negotiated_bundle_media(sdp: &str) -> Option<(String, u16)> {
     let preferred: Vec<&str> = sdp.lines().find_map(|l| l.strip_prefix("a=group:BUNDLE "))?
         .split_whitespace().collect();
@@ -1887,6 +2303,13 @@ async fn take_outbound_once<T>(slot: &tokio::sync::Mutex<Option<T>>) -> Option<T
 #[cfg(test)]
 mod tests {
     use super::negotiated_bundle_media;
+    #[test]
+    fn only_a_requested_but_missing_microphone_is_an_audio_fault() {
+        use super::audio_probe_error;
+        assert_eq!(audio_probe_error(false, false), 0, "leaving the opt-in microphone off is not a fault");
+        assert_eq!(audio_probe_error(true, false), 1, "a microphone that was asked for and is missing is a fault");
+        assert_eq!(audio_probe_error(true, true), 0, "a working microphone is not a fault");
+    }
     #[test]
     fn advertises_max_message_size_once_in_the_data_channel_section() {
         use super::with_max_message_size;
@@ -1944,6 +2367,13 @@ impl FeedbackCounts {
     }
 }
 
+/// A compound RTCP packet is delivered to every SSRC's stream (webrtc-srtp), so a video sender
+/// may read audio report blocks; only the video sender's SSRC may drive the governor.
+fn video_report_blocks(report: &webrtc::rtcp::receiver_report::ReceiverReport, video_ssrc: u32)
+    -> impl Iterator<Item = &webrtc::rtcp::reception_report::ReceptionReport> + '_ {
+    report.reports.iter().filter(move |r| video_ssrc != 0 && r.ssrc == video_ssrc)
+}
+
 #[cfg(test)]
 mod network_tests {
     use super::*;
@@ -1959,5 +2389,17 @@ mod network_tests {
         counts.observe(&TransportLayerNack { nacks: vec![NackPair { packet_id: 10, lost_packets: 0b101 }], ..Default::default() });
         counts.observe(&PictureLossIndication::default());
         assert_eq!((counts.nack_packets, counts.pli, counts.fir), (3, 1, 0));
+    }
+    #[test]
+    fn receiver_reports_only_drive_the_governor_for_the_video_ssrc() {
+        use webrtc::rtcp::{reception_report::ReceptionReport, receiver_report::ReceiverReport};
+        let report = ReceiverReport { reports: vec![
+            ReceptionReport { ssrc: 7, ..Default::default() },
+            ReceptionReport { ssrc: 9, fraction_lost: 51, ..Default::default() },
+        ], ..Default::default() };
+        let blocks: Vec<_> = video_report_blocks(&report, 9).collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].ssrc, blocks[0].fraction_lost), (9, 51));
+        assert!(video_report_blocks(&report, 0).next().is_none());
     }
 }

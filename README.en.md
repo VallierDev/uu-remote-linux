@@ -89,6 +89,7 @@ Protocol strings and messages that come from the UU servers are shown as the ser
 | Port mapping | The official "port mapping" tool: forwards a local port on the viewer to an address reachable from the Linux host (e.g. 127.0.0.1:22); `UU_PORT_MAPPING=0` disables it |
 | Reconnects | Every tool window has its own connection; they do not disturb each other |
 | Headless servers | Goes online without a monitor with terminal, file transfer and port mapping; an Xvfb virtual desktop gives a full remote desktop (see below) |
+| Virtual gamepads (experimental) | The official mobile clients' virtual gamepad and controllers forwarded by the SDL viewer are injected as kernel Xbox 360 pads (uinput, up to 4, works on X11 sessions too); in-game rumble returns via `gpd_vibration` (see below) |
 
 Desktop connection boundaries and host startup clear stale input; delayed events
 from an old desktop cannot affect its replacement. X11 clears pressed state on
@@ -116,6 +117,8 @@ plugins, permissions and encoders only, no account data, tokens or addresses) an
 Wayland limits: captures one screen by default; Hyprland can enable monitor switching as described below. Resolution is fixed. The native Hyprland backend now pipelines two shm screencopy buffers and passes the viewer's requested fps to both capture pacing and the encoder. Actual fps remains limited by the compositor, rendering and readback (the old serial path measured about 16–22 fps at 2560x1600; the pipeline is VM-measured only, not a hardware guarantee). The portal backend does not support dynamic resolution; see below for GNOME wake and lock recovery; the clipboard syncs while the viewer's remote window has focus. On the first connection the desktop asks for "Remote Desktop / Screen Sharing"
 permission; the permission is remembered once granted.
 
+When the official Mac UU viewer connects to an unlocked Portal desktop, the host holds the latest handshake request (up to about 60 s overall while waiting for Portal consent, and up to about 8 s once Portal is ready) until the native clipboard bridge can read and write so the viewer does not latch clipboard off. When the desktop is locked at connect, the host replies immediately so auto unlock is not delayed, advertising clipboard only if this desktop already has a confirmed Portal clipboard grant (from an in-process session or the capability marker in `~/.config/uuremote/portal-permissions/`; TEXT keeps clipboard gated until unlock). If no prior grant exists, clipboard is unavailable, lock state is unknown, or the wait times out, the host falls back to replying without clipboard so capture settings, auto unlock and other control features remain available (reconnect after unlocking and granting consent if clipboard sync is needed).
+
 **Touch from mobile viewers (GNOME)**: in touch mode the Android/iOS viewers send a finger as a left-button drag, which on a desktop selects text. On the portal backend the host decides per press: a finger that moves more than a few pixels within 0.45 s scrolls smoothly (`NotifyPointerAxis`; the content follows the finger, also in terminals, and the last event lets clients coast), one held still selects like a mouse drag, and a short press clicks. This needs no touchscreen consent. `UU_TOUCH_INPUT=touch` instead replays drags as one finger on the portal touchscreen, which the host requests where the portal offers it; a consent saved before touch support restores keyboard and pointer only, so the first drag then asks the host once more in the background (the GNOME share dialog, which the phone also sees; it closes after the consent timeout), and an approval for the same monitor switches to touch without reconnecting. The saved consent is never removed beforehand, and the host asks at most once per run. `UU_TOUCH_INPUT=0` keeps mouse drags.
 
 **GNOME PBP monitors**: When two inputs of the same panel report the same monitor identity, select the half that cannot restore its own permission in the host dialog the first time you switch to it. Its capture is paused for reuse across switches and reconnects while GNOME keeps the session alive. If locking closes that session, capture restores the other half using its saved permission; reconnect if the frame dimensions differ. The half that cannot restore permission keeps its original cursor mode to avoid another automatic prompt.
@@ -128,7 +131,13 @@ GNOME Portal CONTROL no longer waits for a consent dialog or the first video fra
 
 The host also accepts a desktop connection while GNOME is locked with no Portal session yet (a cold connection): it reports lock state and accepts auto unlock, then restores picture, input and clipboard after unlock. While Portal is pending, the host sends generated black video once per second on the negotiated track by default, allowing the official iPhone viewer to enter its auto-unlock flow without extra configuration. Verified on Ubuntu GNOME Wayland with the official Mac viewer; iPhone 4.42.0 with H.265 completed a same-executable control experiment: black video ON succeeded, OFF failed, and ON succeeded again ([#29](../../issues/29)). **Limitation**: this is synthetic black video, not the GNOME lock screen, and it does not enable native mouse/keyboard input while locked. Enable 「自动解锁被控端」 in the UU client under 控制中心 → 安全 and enter the password. Without saved Portal permission, local consent is still required after unlock before the real desktop can appear.
 
-Existing screen-off and lock settings remain unchanged. Only capture recovery in an unlocked session temporarily holds a GNOME idle inhibitor; the first frame, lock, disconnect or initialization failure releases it. An idle viewer still allows the normal screen-off and lock timeout, and manual lock remains effective. Desktop input is blocked and real video is hidden while locked or when lock state is unknown. Independent terminal, file-transfer and port-mapping peers do not wait for video initialization and survive desktop reconnection. Automated protocol and lifecycle regression tests cover this path; auto unlock and capture recovery after a cold locked connection are verified on GNOME hardware with the official Mac and iPhone 4.42.0 viewers, while screen-off and the other scenarios still need acceptance testing. Waking a fully suspended or hibernating machine is outside this CONTROL path.
+On KDE Plasma (KWin), the Portal screencast stays alive after the session locks. The host now opens capture while locked by default, so a cold connection shows the real lock screen and the password can be entered with the remote keyboard instead of receiving black video ([#227](../../issues/227), [#229](../../pull/229)). Set `UU_LOCKED_CAPTURE=0` to disable this and return to the black-video and auto-unlock path. Detection requires `XDG_CURRENT_DESKTOP` or `XDG_SESSION_DESKTOP` in the systemd user environment. Without either the host falls back to black video, and `UU_LOCKED_CAPTURE=1` forces the new behavior. Portal pointer input remains blocked while locked, and the keyboard uses uinput and can enter the password. This does not apply to GNOME: Mutter closes the Portal session on lock, so the black-video and auto-unlock behavior above is unchanged.
+
+**Prerequisite**: a cold connection while locked shows a picture only if a saved Portal grant is still valid or the caller is permanently authorized in KDE. Otherwise the Portal consent dialog opens behind the lock screen, nobody can click it, and the viewer gets black video ([#266](../../issues/266)). xdg-desktop-portal derives the caller app id only from `app-<id>.service` unit names, so the default `uuremote-native.service` gets an empty id. Verified workaround: run the host as `app-uu\x2dremote\x2dlinux.service` (app id `uu-remote-linux`) and run `flatpak permission-set kde-authorized remote-desktop uu-remote-linux yes`. Alternatively try `UU_PORTAL_APP_ID=uu-remote-linux`, which registers that id through the Portal Registry (xdg-desktop-portal ≥ 1.19); this path has not been tested on hardware yet. Changing the app id invalidates previously saved Portal grants, so consent is needed once more on the machine.
+
+Existing screen-off and lock settings remain unchanged. A live desktop session holds the GNOME idle inhibitor for its whole lifetime: an idle lock would end the Portal session and stop frames and input, so the inhibitor is released only on lock, disconnect, an initialization failure, or a capture interruption whose reopen fails (health is judged by whether frames actually arrive, not by whether the Portal session object is still alive). Without a desktop session the normal screen-off and lock timeouts still apply, and manual lock remains effective. Portal input is blocked while locked. KDE keeps sending the real lock screen, while GNOME hides real video and uses black video. Independent terminal, file-transfer and port-mapping peers do not wait for video initialization and survive desktop reconnection. Automated protocol and lifecycle regression tests cover this path; auto unlock and capture recovery after a cold locked connection are verified on GNOME hardware with the official Mac and iPhone 4.42.0 viewers, while screen-off and the other scenarios still need acceptance testing. Waking a fully suspended or hibernating machine is outside this CONTROL path.
+
+Lock monitoring reads logind `LockedHint` over the system D-Bus and subscribes to changes instead of spawning `loginctl` every second. Without a graphical session it stays subscribed with unknown state, so login signals trigger a fresh read. It reconciles the session over D-Bus every 30 seconds; if D-Bus fails, it retries with a bounded `loginctl` fallback every 30 seconds, resolving the executable path once. Notifications may be delayed during fallback; unreadable state remains unknown. The locker must still report its state to logind. Suspend, locking and remote connection policies are unchanged.
 
 Locked black video requires FFmpeg's libx264/libx265 encoder for the negotiated H.264/H.265 codec; hardware encoding support alone does not satisfy this dependency. Encoder failures are logged explicitly. Synthetic video does not change capture permissions or advertised monitor dimensions. It pauses on unlock or unknown lock state, ends when capture is ready/rejected or the connection closes, and then hands the same video track to real capture. See [#29](../../issues/29) and [#34](../../pull/34) for the controlled experiment and validation scope.
 
@@ -162,7 +171,7 @@ On niri, `niri msg --json outputs` enumerates enabled monitors. Normal and 90/18
 | True color (4:4:4) | Supported (v0.1.15): the default FFmpeg pipeline with NVENC / libx264 encodes H.264 High 4:4:4; `inproc-av` native NVENC encodes H.264 High 4:4:4 / HEVC FRExt; VAAPI stays 4:2:0 and reports that to the client |
 | HDR | Not implemented |
 | Super screen / virtual display | Not implemented |
-| Privacy screen on the host | Experimental, KDE Plasma Wayland (portal) only; off, picture and screen-off status labels verified with Mac 4.43.0; `UU_PRIVACY_AUTO=picture` / `screen-off` enables it automatically on desktop connect; see [docs/privacy-screen.md](docs/privacy-screen.md) |
+| Privacy screen on the host | Experimental: KDE Plasma Wayland (portal) supports picture and screen-off, and Mac 4.43.0 was verified for the off, picture and screen-off labels; `UU_PRIVACY_AUTO=picture` / `screen-off` enables it automatically on desktop connect. GNOME Wayland (portal) supports Mutter screen-off only and turns the display off again after local or remote input wakes it; full remote-control behavior is unverified. X11 sessions support screen-off (`xrandr` zeroes each output's gamma, the physical screens go black while the captured picture is unchanged), screen-off only with no picture mode, overriding custom gamma such as night light, without disabling local input. The host remembers the viewer's last mode and replays it on the next desktop connect only with `UU_PRIVACY_REMEMBER=1`; see [docs/privacy-screen.md](docs/privacy-screen.md) |
 | Microphone (viewer audio played on the host) | Experimental: Opus to a virtual input with `UU_MICROPHONE=1`; supports PulseAudio / PipeWire-pulse, see [notes](docs/remote-microphone.md) |
 | Plugins such as the WoW queue notifier | Not supported; the client is told that no plugins exist |
 | Linux login screen | The system login screen (before anyone logs in to the Linux desktop) cannot be controlled yet; use headless mode or a virtual desktop (see below). This is about the Linux login: **without a UU account** the host can now be used through remote assistance |
@@ -171,9 +180,9 @@ On niri, `niri msg --json outputs` enumerates enabled monitors. Normal and 90/18
 
 ## Installation
 
-### 0. Prebuilt release package (recommended, x86_64 / aarch64)
+### 0. Prebuilt release package (recommended, x86_64 / aarch64 / loongarch64)
 
-**Ubuntu / Debian (v0.2.18+)**: download `uu-remote-linux_<version>_amd64.deb` (ARM64: `arm64`), then:
+**Ubuntu / Debian (v0.2.18+)**: download `uu-remote-linux_<version>_amd64.deb` (ARM64: `arm64`, LoongArch: `loong64`), then:
 
 ```sh
 sudo apt install ./uu-remote-linux_<version>_amd64.deb
@@ -184,7 +193,7 @@ systemctl --user enable --now uuremote-native.service   # start with the graphic
 The deb installs the binaries, plugins, a systemd user unit and menu entries, and pulls in FFmpeg as a dependency; uinput access stays opt-in (step 5).
 GNOME and KDE pass the display environment to the unit; on desktops that don't (e.g. Xfce) add `DISPLAY` as in step 4.
 
-**Other distributions**: download `uu-remote-linux-<version>-x86_64-linux.tar.gz` (ARM64: `aarch64-linux`) from [Releases](../../releases/latest), extract it, then run as your desktop user (not root):
+**Other distributions**: download `uu-remote-linux-<version>-x86_64-linux.tar.gz` (ARM64: `aarch64-linux`, LoongArch: `loongarch64-linux`) from [Releases](../../releases/latest), extract it, then run as your desktop user (not root):
 
 ```sh
 cd uu-remote-linux-<version>-x86_64-linux
@@ -205,9 +214,72 @@ running session at startup, and the matching `libuu-*.so` is loaded only on Wayl
 | wlroots (Hyprland / Sway / niri) | the same, plus `libwayland-client` and `libxkbcommon` (present on Wayland desktops) |
 | GNOME / KDE Wayland | glibc >= 2.39 (Ubuntu 24.04, Fedora 40, Debian 13 and newer), libei >= 1.1 and PipeWire |
 
+**Compat package for older systems (glibc >= 2.28)**: on Deepin/UOS V20, Debian 10 and other systems with glibc older than 2.35,
+download `uu-remote-linux-<version>-<x86_64|aarch64>-linux-glibc2.28.tar.gz` and run `./install.sh` as usual. It is built on Debian 10 and
+contains the X11 host only (no Wayland plugins, no experimental viewer); it is attached to the release about half an hour after the tag.
+
+**LoongArch (LoongArch64)**: every release also publishes `uu-remote-linux_<version>_loong64.deb` and
+`uu-remote-linux-<version>-loongarch64-linux.tar.gz`, used exactly like the packages above. They are linked against
+glibc 2.38 and were verified on Deepin 23.1 on a 3A6000. Two caveats:
+
+- **The architecture name is not portable**: Debian derivatives use `loong64`, AOSC and others use `loongarch64`. The deb
+  here is always `loong64`; on non-Debian distributions use the tarball.
+- **The GNOME/KDE portal backend is unavailable**: `libuu-portal.so` is built (against Deepin 25's libei-dev), but Deepin 23's
+  repositories carry no `libei1`, so the plugin fails to load and GNOME/KDE Wayland sessions fall back to an X11 session on that
+  system. X11 and wlroots (Hyprland etc.) are fully supported.
+
 Plugins are found next to `uuremote-server`, in `../lib/uu-remote-linux/`, `~/.local/lib/uu-remote-linux/` or
 `/usr/lib/uu-remote-linux/` (`UU_ENGINE_DIR` overrides); a missing library or too old glibc is reported in the log.
 Continue with step 3 (login). Other architectures: build from source below.
+
+### NixOS / Nix (Flake)
+
+The repository includes a `flake.nix` providing the `uu-remote-linux` package and `nixosModules.default`. Both `uuremote-server` and `uuremote-viewer` are wrapped with a capture-capable `ffmpeg` on `PATH`.
+
+**NixOS (recommended)**: add this flake as an input and import `nixosModules.default` (the module applies the overlay automatically):
+
+```nix
+# flake.nix
+{
+  inputs.uu-remote-linux.url = "github:VallierDev/uu-remote-linux";
+
+  outputs = { nixpkgs, uu-remote-linux, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      modules = [
+        uu-remote-linux.nixosModules.default
+        {
+          services.uu-remote-linux = {
+            enable = true;
+            # Optional (recommended on most Wayland sessions): grant the active seat user access to /dev/uinput.
+            # Security note: this permission can inject input into the whole seat, including lock and greeter screens.
+            uinput.enable = true;
+            # Optional: enable inproc-av for in-process NVENC / VAAPI encoding
+            # package = pkgs.uu-remote-linux.override { withInprocAv = true; };
+            # Optional: environment variables passed to the uuremote-native user unit
+            # settings.UU_DESKTOP_BACKEND = "wayland";
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+After rebuilding, sign in inside your graphical session and check the user service:
+
+```sh
+uuremote-server login
+systemctl --user status uuremote-native.service
+uuremote-server doctor
+```
+
+**Standalone package (without the NixOS module)**: run with `nix run github:VallierDev/uu-remote-linux` or install with `nix profile install github:VallierDev/uu-remote-linux`. After installing, log in inside your graphical session and create `~/.config/systemd/user/uuremote-native.service` from step 4 with `ExecStart=%h/.nix-profile/bin/uuremote-server`:
+
+```sh
+uuremote-server login
+systemctl --user daemon-reload
+systemctl --user enable --now uuremote-native.service
+```
 
 ### 1. Dependencies (Ubuntu / Debian)
 
@@ -229,6 +301,7 @@ sudo apt install libpulse-dev libopus-dev
 - `libgtk-3-dev` is optional. Without GTK, login works with a QR code in the terminal (`UU_NO_GTK=1` disables
   the login window explicitly).
 - On NVIDIA GPUs use an FFmpeg build with `h264_nvenc`; otherwise the CPU encoder (libx264) is used.
+- The NVENC API version FFmpeg requires comes from the nv-codec-headers it was built against. For example, Arch's FFmpeg 9 is built against nv-codec-headers 13.1 and needs driver 610 or newer; Pascal (GTX 10 series) tops out at driver 580 with NVENC API 13.0, so the log shows `Driver does not support the required nvenc API version` and encoding falls back to the CPU. Build a separate FFmpeg against nv-codec-headers 13.0 into its own prefix and point `ffmpeg_root` in `config.json` at it (#230).
 
 ### 2. Build
 
@@ -310,6 +383,10 @@ X11 keeps XTest by default because it handles held keys correctly on high-latenc
 
 ASCII text mapping through uinput requires X11/XWayland XKB; unmappable text keeps the existing text/clipboard path.
 
+### Virtual gamepads (experimental)
+
+The official mobile clients' virtual gamepad, and physical controllers forwarded by the SDL viewer (`UU_VIEWER_NATIVE_GAMEPAD=1`), arrive as `gpd_*` messages on the existing desktop CONTROL channel; the host injects them as kernel Xbox 360 pads (udev shows "Microsoft X-Box 360 pad"; SDL2/Steam recognize the built-in xpad mapping). Up to 4 pads, and it works on X11 sessions too — the keyboard/mouse backend stays as-is, gamepads go through the kernel independently. Two-motor in-game rumble returns to the client as official `gpd_vibration`. Requires the /dev/uinput access from step 5; `UU_GAMEPAD=0` disables the feature entirely, `UU_GAMEPAD_RUMBLE=0` disables rumble only. See [docs/deckpad-native-gamepad.md](docs/deckpad-native-gamepad.md) for protocol evidence.
+
 ## Remote assistance and the main window (experimental)
 
 As in the official client, this host shows a **device ID** and a **verification code**; whoever you give them to can
@@ -333,9 +410,9 @@ connect from 开始协助 (remote assistance) in UU Remote.
 Optional launcher icon:
 
 ```sh
-install -Dm644 contrib/desktop/uu-remote-linux.svg ~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg
-install -Dm644 contrib/desktop/uu-remote-linux.desktop ~/.local/share/applications/uu-remote-linux.desktop
-install -Dm644 contrib/desktop/uu-remote-linux-viewer.desktop ~/.local/share/applications/uu-remote-linux-viewer.desktop
+install -Dm644 packaging/common/desktop/uu-remote-linux.svg ~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg
+install -Dm644 packaging/common/desktop/uu-remote-linux.desktop ~/.local/share/applications/uu-remote-linux.desktop
+install -Dm644 packaging/common/desktop/uu-remote-linux-viewer.desktop ~/.local/share/applications/uu-remote-linux-viewer.desktop
 ```
 
 Verified with the official Mac viewer: guest connections, wrong-code rejection, code rotation, switching assistance off,
@@ -387,6 +464,9 @@ Common environment variables:
 | Variable | Purpose |
 |---|---|
 | `UU_CONFIG` | Config file path (default `~/.config/uuremote/config.json`) |
+| `UU_BASE_URL` | Cloud API base URL (default `https://api.nrd.nie.163.com`); corresponds to `base_url` in config file, environment variable takes precedence; a set but invalid value (e.g. missing `https://`) is an error; a successful QR login saves the address it used as `base_url` in the config file, so a host service started without the variable sends the credentials to the same server. For a lasting setup use only the config file `base_url` and do not set this variable in the systemd unit: it overrides the config file, and if it differs from the address used at login the credentials go to the other server |
+| `UU_CLIENT_VERSION` | Reported UU client version (`x-param-vn` and User-Agent). Default `4.45.0.4318` for the host and `4.49.0.6162` for the viewer. Corresponds to `client_version` in the config file. The environment variable takes precedence. |
+| `UU_VERSION_CODE` | Reported UU client version code (`x-param-vc`). Default `4318` for the host and `6162` for the viewer. Corresponds to `version_code` in the config file. The environment variable takes precedence. |
 | `UU_DESKTOP_BACKEND` | `auto` / `x11` / `wayland` / `portal` / `kms` (experimental feature) / `none` (headless) |
 | `UU_DESKTOP_RESIZE=0` | on X11, keep the desktop resolution and only scale the encoded stream when the viewer picks a resolution |
 | `UU_NVENC_RGB=0` / `=1` | NVENC encodes BGRA directly (saves CPU). Off by default when a monitor is connected to the NVIDIA card (slower when the desktop is composited on the same GPU); `0` forces off, `1` forces on |
@@ -396,11 +476,16 @@ Common environment variables:
 | `UU_X11_OUTPUT` | Initial X11 monitor name (`xrandr --listmonitors`); default: the primary |
 | `UU_WAYLAND_NO_VIRTUAL_KEYBOARD=1` | Native Wayland skips the virtual keyboard (e.g. Denial reserves it for its input method); keys go through uinput. Without wlr-virtual-pointer the pointer also uses uinput (#72) |
 | `UU_INPUT_BACKEND` | `auto` (default: uinput on Wayland when accessible) / `uinput` / `native` |
+| `UU_GAMEPAD` | Host virtual gamepads: default ON; `=0` drops `gpd_*` input. Needs /dev/uinput access (the uaccess rule above); works on X11 sessions too |
+| `UU_GAMEPAD_RUMBLE` | Gamepad rumble forwarding: default ON; `=0` registers no force feedback on the virtual pads (games see no rumble) |
 | `UU_PORTAL_CURSOR_MODE` | Startup cursor mode: `embedded` draws the compositor pointer into the stream; hidden by default. The host switches at runtime as the viewer sends relative or absolute motion. A switch rebuilds the portal session and interrupts picture and input for a moment |
 | `UU_TERMINAL_SHORTCUTS=0` | Disable the Ctrl+V paste rewrite in terminal windows |
+| `UU_MAC_SHORTCUTS=0` | Mac controller: pass Command through as Super immediately, no hold-back and no Cmd+C/V/A/F/X/Z → Ctrl rewrite (for Super-based window managers such as niri/Hyprland/Sway) |
 | `UU_VIDEO_ENCODER` | `cpu`: libx264; `vaapi`: opt-in Intel/AMD; `nvenc`: force NVENC; unset or `auto`: a background probe (one synthetic IDR per candidate, 3 s each). With an NVIDIA driver the order is NVENC then CPU; without one the only candidate is CPU and the probe is skipped. A session that starts before the probe finishes uses the previous rule (NVENC if NVIDIA is present, else CPU). On a self-built `--features inproc-av` binary, a process-only failure of NVENC when the in-process engine would try it first on X11 is logged `native_unprobed` and keeps the previous NVENC choice (Wayland, portal, and KMS fall back to CPU). The skipped CPU-only probe is logged `not probed (only candidate)`. A successful probe and that CPU-only skip stay cached while NVIDIA presence matches the report. A later desktop connection whose presence differs starts one background re-probe and still uses the cached encoder until the new result is stored. A hardware-candidate failure (NVENC failed, CPU chosen) is kept for 10 minutes; the next desktop connection after that starts the same re-probe and still uses the cached encoder until the new result is stored. Explicit `cpu` / `vaapi` / `nvenc` does not start the probe. Another failure restarts the 10 minutes. `native_unprobed` is not a temporary failure. A non-`auto` `video_encoder` in `host_settings.json` wins. VAAPI stays out of auto until #33 |
 | `UU_VAAPI_BUFFER_MS` | VAAPI VBV buffer in ms (10-1000, VAAPI only); raise it when keyframes are squeezed into a blur at high resolution |
 | `UU_NVENC_BUFFER_MS` | NVENC VBV buffer in ms (10-1000, NVENC only, including the in-process engine); the default matches libx264, one second of the bitrate cap within 500-8000 kbit, so high-resolution keyframes no longer blur and flicker once per GOP (#103). Set a small value (e.g. `50`) for a smaller low-latency buffer on a weak link |
+| `UU_VIDEO_FPS_ADAPT=1` | Adaptive frame rate on weak links (default OFF): once the bitrate cap has dropped to 800k and congestion persists, steps the frame rate down (60→45→30…) and back up after recovery. Recommended on lossy / cross-border links that still smear or blur after upgrading (#259) |
+| `UU_PORTAL_APP_ID=uu-remote-linux` | Register the caller app id through the Portal Registry (default: not registered, empty id), so KDE can authorize it permanently and a cold connection while locked no longer waits for a consent dialog. Changing it needs one more local consent (#266, experimental) |
 | `UU_FFMPEG_ROOT` | Use FFmpeg from this prefix |
 | `UU_AUDIO=0` | Disable sound; `UU_AUDIO_SOURCE` picks the PulseAudio source |
 | `UU_REMOTE_ASSIST=0` | Disable remote assistance (no guest assistance before sign-in either) |
@@ -437,6 +522,8 @@ connection starts; the running host only logs it. Explicit `vaapi` with 真彩 s
 encodes 4:2:0, and reports chroma 4:2:0 in CaptureSettingSync field 3. If the chosen encoder
 cannot start, the stream falls back to CPU and logs a warning. VAAPI is not an auto candidate
 until #33.
+
+The environment variables above can also live in one file: `~/.config/uuremote/env.conf` (next to `config.json`), one `KEY=VALUE` per line, a leading `#` comments the whole line (values may contain `#`), only uppercase `UU_` setting names are accepted — except `UU_CONFIG`, refused here because it would point the config file somewhere else than this file (real environment only). A variable already set in the real environment wins (the unit's `Environment=` stays the override layer); the file is read once at startup, so a restart is needed after an edit. Account credentials (`UU_TOKEN` / `UU_CSRF` / `UU_USER_ID` / `UU_SIGN_KEY` / `UU_SYSTEM_ID`) are refused there — they belong to `config.json` or the real environment. Rejected lines are logged by line number and key only, never by value. It is the durable home for tuning knobs (`UU_FT_BLOCK`, `UU_DESKTOP_BACKEND`, …) that a systemd unit reinstall would wipe.
 
 Custom bitrate follows the Mbps value selected in the client; for example, 1 Mbps sets an encoder cap of 1000 kbit/s.
 
@@ -619,6 +706,11 @@ terminal emulator (`TERMINAL` selects one). From source: `sudo apt install libsd
 
 Key combinations use the left/right modifier state attached to each SDL key event. Focus loss releases remote keys; after focus returns, the next non-modifier key restores any still-held Shift/Ctrl/Alt/Win (Command on Mac). This is built in, with no adapter or setting required.
 
+Control-center text uses actual font em sizes, with 16 px menu labels so CJK fonts remain readable. To enlarge the controls further, launch with `UU_VIEWER_UI_SCALE=1.5 uuremote-viewer ui`; menu geometry and hit targets scale together.
+
+If touchpad natural scrolling feels reversed remotely, enable **Control center → Peripherals → Follow local natural scrolling** in the remote window.
+Normal mouse wheel direction stays unchanged; the option takes effect immediately for both axes and precise natural scrolling. The `follow_natural_scroll` preference is saved in `~/.config/uuremote/viewer.json` (default `false`) and restored on the next connection.
+
 The viewer mirrors remote PNG pointer shapes (including text and window-resize cursors) with their hotspots. Leaving the remote picture or opening local controls restores the local arrow.
 
 SDL clipboard access reuses the desktop window to avoid temporary-window Dock churn on GNOME Wayland (#37).
@@ -649,8 +741,13 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
   **Layout**: characters are mapped for **US QWERTY** only (non-US layouts may mistype symbols/letters).
   **Windows numeric PIN**: Windows often submits automatically once enough digits are entered — usually no `{Enter}` needed. Use `--omit-last N` to omit the last N characters when you want to fill without signing in.
   Logs and `--dry-run` report lengths/event counts only. When reusing a session, about one second after sending, a PNG frame is saved (default under `$XDG_RUNTIME_DIR/uu-viewer-type/`, mode 0600); the path is logged and printed as `snapshot=…`.
-- Ctrl+Alt+F in the desktop window opens the files window on the same connection. `UU_VIEWER_AUDIO=0` disables sound,
+- In the desktop window: Ctrl+Alt+F opens the files window on the same connection, Ctrl+Alt+M toggles the control center, Ctrl+Alt+G toggles the network-status HUD, and Ctrl+Alt+K toggles sending system shortcuts to the remote host (keyboard grab). `UU_VIEWER_AUDIO=0` disables sound,
   `UU_VIEWER_CLIPBOARD=0` the clipboard, `UU_VIEWER_VIEW_ONLY=1` input; `UU_VIEWER_FFMPEG` selects the ffmpeg binary.
+- **Relay or direct** (`UU_VIEWER_FORCE_RELAY`): the default follows the `force_relay` the cloud sent. Set it to
+  `1` to use only the cloud's TURN relay instead of letting a direct candidate compete — with both peers behind
+  NAT the direct path can be far slower than the relay. Measured against the official macOS host, the direct
+  round trip was 350–1570 ms while the relay gave 18–24 ms. The request has no effect when the cloud lists no
+  TURN server: the cloud's ICE policy is kept and a warning is logged.
 - Desktop offers H.264 / H.265; the host chooses the codec. `UU_VIEWER_CODEC=h264` limits both SDP and decoder capabilities to H.264.
   The default request stays 4:2:0; `UU_VIEWER_CHROMA=444` requests true color (4:4:4) after CONTROL opens. The host may fall back to
   4:2:0, as reported by CaptureSettingSync. FFmpeg converts either chroma format to RGB24 for display.
@@ -686,7 +783,7 @@ numbers, sizes and states only, never keystrokes, clipboard or file contents, co
 
 ### Native gamepad and rumble (experimental)
 
-The SDL viewer forwards one mapped controller and ordinary two-motor rumble through the existing desktop CONTROL channel to a Windows host.
+The SDL viewer forwards one mapped controller and ordinary two-motor rumble through the existing desktop CONTROL channel to a Windows host or to this project's Linux host.
 Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE_RUMBLE=0` disables feedback independently.
 Guide forwarding, multiple controllers and adaptive triggers are unsupported; suspend, forced exit and network recovery are not comprehensively verified.
 One reporting user tested input, phone-hotspot WAN, reconnect and rumble on one Windows/Steam Deck pair.
