@@ -212,6 +212,10 @@ running session at startup, and the matching `libuu-*.so` is loaded only on Wayl
 | wlroots (Hyprland / Sway / niri) | the same, plus `libwayland-client` and `libxkbcommon` (present on Wayland desktops) |
 | GNOME / KDE Wayland | glibc >= 2.39 (Ubuntu 24.04, Fedora 40, Debian 13 and newer), libei >= 1.1 and PipeWire |
 
+**Compat package for older systems (glibc >= 2.28)**: on Deepin/UOS V20, Debian 10 and other systems with glibc older than 2.35,
+download `uu-remote-linux-<version>-<x86_64|aarch64>-linux-glibc2.28.tar.gz` and run `./install.sh` as usual. It is built on Debian 10 and
+contains the X11 host only (no Wayland plugins, no experimental viewer); it is attached to the release about half an hour after the tag.
+
 **LoongArch (LoongArch64)**: every release also publishes `uu-remote-linux_<version>_loong64.deb` and
 `uu-remote-linux-<version>-loongarch64-linux.tar.gz`, used exactly like the packages above. They are linked against
 glibc 2.38 and were verified on Deepin 23.1 on a 3A6000. Two caveats:

@@ -192,6 +192,9 @@ cd uu-remote-linux-<版本>-x86_64-linux
 | Hyprland / Sway / niri 等 wlroots | 同上，另需 `libwayland-client`、`libxkbcommon`（Wayland 桌面自带） |
 | GNOME / KDE Wayland | glibc ≥ 2.39（Ubuntu 24.04、Fedora 40、Debian 13 及更新），以及 libei ≥ 1.1、PipeWire |
 
+**老系统兼容包（glibc ≥ 2.28）**：深度/UOS V20、Debian 10 等 glibc 低于 2.35 的系统，请下载 `uu-remote-linux-<版本>-<x86_64|aarch64>-linux-glibc2.28.tar.gz`，
+解压后同样运行 `./install.sh`。它在 Debian 10 上构建，只含 X11 被控端（无 Wayland 插件和实验控制端），发版后约半小时附到 Release。
+
 **龙芯（LoongArch64）**：每次发版都会构建 `uu-remote-linux_<版本>_loong64.deb` 和 `uu-remote-linux-<版本>-loongarch64-linux.tar.gz`，
 用法和上面完全一样。产物按 glibc 2.38 链接，已在 Deepin 23.1 的 3A6000 上实测可用。
 注意两点：

@@ -76,6 +76,9 @@ cargo build --release --features native-viewer,viewer-sdl --bin uuremote-viewer 
   inside a `linuxdeepin/deepin:crimson-loong64@sha256:995e1233...` container under qemu-user (there is no
   loongarch64 runner), because its glibc 2.38 matches the Deepin 23 target; pin the digest, not the tag. Nothing in
   the tree is cross-compiled, so the only loongarch64-specific code is the vendored `nix`/`rcgen` patches.
+- `.github/workflows/compat.yml` runs after Release: builds an X11-only `uuremote-server` in a `debian:10` container
+  (glibc 2.28, GLib 2.58; links with rustc's bundled LLD via clang) and attaches `*-linux-glibc2.28.tar.gz`. C code must
+  keep compiling against GLib 2.58 / GTK 3.24.5 (e.g. `g_memdup2` is shimmed in `assist_window.c`).
 - Nix flake (`flake.nix`, `packaging/nix/`): `nix build` builds the package, `nix develop` opens a dev shell,
   and `nix flake check --no-build` verifies evaluation. Periodically refresh `flake.lock` with `nix flake update`
   (there is no automated lockfile-update workflow).
