@@ -600,19 +600,24 @@ mod native {
                 }
             };
             let previous_size = self.size();
-            let clipboard = self.clipboard_write.lock().map_err(|_| "Portal clipboard lock poisoned")?;
             let mut result = Err(crate::i18n::s("切屏时桌面来源已变更", "Desktop source changed during the switch").into());
             owner.with_input(|| {
                 if crate::wayland::selection() != expected || *self.locked.borrow() != Some(false) { return; }
                 owner.release_input();
+                // Keep lock order uniform with input dispatch (owner -> clipboard_write).
+                let Ok(_clipboard) = self.clipboard_write.lock() else {
+                    result = Err("Portal clipboard lock poisoned".into());
+                    return;
+                };
                 result = self.swap_handle(&next, size, Some(generation), false, || {
                     self.sync_monitor(Some(connector.to_owned()));
                     publish();
                 });
+                if let Ok(previous) = &result {
+                    Self::carry_clipboard(previous, &next);
+                }
             });
             let previous = result?;
-            Self::carry_clipboard(&previous, &next);
-            drop(clipboard);
             let mut spare = self.spare.lock().map_err(|_| "Portal session lock poisoned")?;
             spare.retain(|(name, _, _)| name != connector);
             if let Some(name) = previous_monitor {
