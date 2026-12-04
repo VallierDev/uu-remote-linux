@@ -3,6 +3,10 @@
 // NetEase assets. GTK runs on its own thread; Rust pushes state through g_idle_add and polls the
 // user's commands. The code is only drawn in this local window and copied on explicit request.
 #include <gtk/gtk.h>
+/* g_memdup2 is GLib >= 2.68; the glibc 2.28 compat build (Debian 10) has GLib 2.58. The QR buffer is far below 4 GiB. */
+#if !GLIB_CHECK_VERSION(2, 68, 0)
+#define g_memdup2(p, n) g_memdup((p), (guint)(n))
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
