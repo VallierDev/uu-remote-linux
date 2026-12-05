@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::sync::mpsc::{Receiver,TryRecvError};
 
-pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<(u32,u32,Vec<u8>)>, fixed:Option<(u32,u32)>, source:Arc<AtomicU64>, resized:Arc<AtomicBool> }
+pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<(u32,u32,Vec<u8>)>, fixed:Option<(u32,u32)>, source:Arc<AtomicU64>, resized:Arc<AtomicBool>, missing_parameters:Arc<AtomicBool>, produced:Arc<AtomicBool> }
 
 impl Cli {
     /// `UU_VIEWER_SIZE=WxH` scales into a fixed canvas (default: native size); `UU_VIEWER_FFMPEG` the binary.
@@ -39,13 +39,18 @@ impl Cli {
         let mut output=child.stdout.take().ok_or("ffmpeg stdout missing")?;
         // Source picture size from the one-time stream line; 0 until parsed. Only the numbers are kept.
         let source=Arc::new(AtomicU64::new(0));let resized=Arc::new(AtomicBool::new(false));
+        let missing_parameters=Arc::new(AtomicBool::new(false));let produced=Arc::new(AtomicBool::new(false));
         let (size_tx,size_rx)=std::sync::mpsc::sync_channel::<(u32,u32)>(1);
         if let Some((w,h))=fixed {let _=size_tx.send((w,h));}
         if let Some(stderr)=child.stderr.take() {
             let (source,resized)=(source.clone(),resized.clone());
+            let missing=missing_parameters.clone();
             let _=std::thread::Builder::new().name("uu-viewer-ffmpeg-info".into()).spawn(move||{
                 let mut native=None;
                 for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if is_missing_parameter_error(&line) && !missing.swap(true,Ordering::AcqRel) {
+                        log::warn!("Viewer decoder: missing video parameter sets; waiting for a decodable startup picture");
+                    }
                     if fixed.is_some() {
                         if source.load(Ordering::Relaxed)!=0 {continue}
                         if let Some((w,h))=parse_video_size(&line) {source.store((u64::from(w)<<32)|u64::from(h),Ordering::Relaxed);}
@@ -64,18 +69,21 @@ impl Cli {
         }
         // Bounded: a slow window drops decoded frames instead of growing memory.
         let (tx,frames)=std::sync::mpsc::sync_channel(2);
+        let output_ready=produced.clone();
         std::thread::Builder::new().name("uu-viewer-decode".into()).spawn(move||{
             let Ok((width,height))=size_rx.recv() else {return};
             let size=width as usize*height as usize*3;
             loop {
                 let mut frame=vec![0;size];
                 if output.read_exact(&mut frame).is_err() {break;}
+                output_ready.store(true,Ordering::Release);
                 match tx.try_send((width,height,frame)) { Ok(())|Err(std::sync::mpsc::TrySendError::Full(_))=>{}, Err(_)=>break }
             }
         }).map_err(|e|format!("Decoder reader: {e}"))?;
-        Ok(Self{child,input:Some(input),codec,frames,fixed,source,resized})
+        Ok(Self{child,input:Some(input),codec,frames,fixed,source,resized,missing_parameters,produced})
     }
 }
+fn is_missing_parameter_error(line:&str)->bool {line.contains("non-existing PPS") || line.contains("SPS unavailable") || line.contains("PPS id out of range")}
 
 /// Verbose swscale setup line: `[auto_scale_0 @ 0x..] w:3024 h:1964 fmt:yuv420p ... -> w:3024 h:1964 fmt:rgb24 ...`.
 fn parse_scaler_sizes(line:&str)->Option<((u32,u32),(u32,u32))> {
@@ -121,6 +129,7 @@ fn passthrough_args(ffmpeg:&str)->(&'static str,&'static str) {
 }
 
 impl Decoder for Cli {
+    fn missing_startup_parameters(&self)->bool {self.missing_parameters.load(Ordering::Acquire)&&!self.produced.load(Ordering::Acquire)}
     fn set_codec(&mut self,codec:Codec)->Result<(),String>{
         if self.codec!=codec {*self=Self::with_codec(codec,self.fixed)?;}Ok(())
     }
@@ -162,6 +171,26 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn startup_parameter_errors_are_classified_without_exposing_stderr(){
+        assert!(is_missing_parameter_error("[h264 @ 0x00] non-existing PPS 0 referenced"));
+        assert!(!is_missing_parameter_error("not enough frames to estimate rate; consider increasing probesize"));
+        assert!(!is_missing_parameter_error("concealing 2 DC errors in P frame"));
+    }
+    #[test] fn missing_parameters_clear_when_decoder_produces_a_picture(){
+        let mut cli=Cli::new().unwrap();
+        assert!(!cli.missing_startup_parameters());
+        let mut broken=Vec::new();
+        for _ in 0..20 {broken.extend_from_slice(&[0,0,0,1,0x41,0x9a,0x20,0,0,0,1,9,0xf0]);}
+        let _=cli.decode(&broken);
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while !cli.missing_startup_parameters() && std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(cli.missing_startup_parameters());
+        let _=cli.decode(include_bytes!("../../tests/fixtures/viewer/red-420.h264"));
+        drop(cli.input.take());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while cli.missing_startup_parameters() && std::time::Instant::now()<until {let _=cli.poll();std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(!cli.missing_startup_parameters());
+    }
     // Six synthetic red IDRs per fixture; no captured desktop or external encoder dependency.
     #[cfg(unix)] #[test] fn passthrough_follows_ffmpeg_option_support(){
         use std::os::unix::fs::PermissionsExt;

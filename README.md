@@ -616,6 +616,9 @@ xfce4-session xfce4-panel xfdesktop xfwm4 gnome-terminal`。
 
 [SDL 控制端视频调度说明](docs/viewer-video-scheduling.md)。
 
+本地修复版：控制端为 UDP 媒体套接字申请 4 MiB 接收缓冲（受系统上限限制），减少大关键帧突发时的内核丢包；视频丢包等待窗口也与 WebRTC 补包周期配合，避免 Mac 首个关键帧的 SPS/PPS 在补包前被清空。补包释放的多帧缓存同时限制帧数和字节数。正常按序视频立即处理，真实丢包时最多等待约 250 毫秒再跳过。`UU_VIEWER_DIAGNOSTICS=1` 可在直接运行 `connect` 时记录各阶段的视频类型计数和丢帧原因，不记录画面内容，详见上面的调度说明。
+同账号连接 Mac 时，如果 FFmpeg 明确报告缺少初始化参数，控制握手和视频收包已正常但 8 秒仍未产生画面，会自动重建连接，最多重试 3 次。已显示过画面的会话、普通首帧等待和远程协助不触发此恢复。
+
 `uuremote-viewer` 是 Linux 上的**控制端**：用你的 UU 账号连接并控制其他设备（官方 Windows / Mac 被控端，或本项目的 Linux 主机），
 也可以凭对方的设备 ID 和验证码发起远程协助。它是实验性功能，与主机 `uuremote-server` 相互独立，默认主机构建和行为不变。
 

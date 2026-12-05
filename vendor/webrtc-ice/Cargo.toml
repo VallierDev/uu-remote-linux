@@ -58,6 +58,9 @@ version = "1"
 [dependencies.stun]
 version = "0.5.1"
 
+[dependencies.socket2]
+version = "0.5.10"
+
 [dependencies.thiserror]
 version = "1"
 

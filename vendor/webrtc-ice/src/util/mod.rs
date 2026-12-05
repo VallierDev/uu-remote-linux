@@ -19,6 +19,17 @@ use crate::agent::agent_config::{InterfaceFilterFn, IpFilterFn};
 use crate::error::*;
 use crate::network_type::*;
 
+static UDP_RECEIVE_BUFFER:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+/// Application opt-in. Zero preserves the host/upstream socket defaults.
+pub fn set_udp_receive_buffer(bytes:usize){UDP_RECEIVE_BUFFER.store(bytes.min(16*1024*1024),std::sync::atomic::Ordering::Relaxed);}
+pub async fn bind_udp(vnet:&Arc<Net>,addr:SocketAddr)->Result<Arc<dyn Conn+Send+Sync>> {
+    let bytes=UDP_RECEIVE_BUFFER.load(std::sync::atomic::Ordering::Relaxed);
+    if bytes==0||vnet.is_virtual(){return Ok(vnet.bind(addr).await?)}
+    let socket=tokio::net::UdpSocket::bind(addr).await?;
+    if socket2::SockRef::from(&socket).set_recv_buffer_size(bytes).is_err(){log::warn!("Could not enlarge ICE UDP receive buffer");}
+    Ok(Arc::new(socket))
+}
+
 pub fn create_addr(_network: NetworkType, ip: IpAddr, port: u16) -> SocketAddr {
     /*if network.is_tcp(){
         return &net.TCPAddr{IP: ip, Port: port}
@@ -145,7 +156,7 @@ pub async fn listen_udp_in_port_range(
     laddr: SocketAddr,
 ) -> Result<Arc<dyn Conn + Send + Sync>> {
     if laddr.port() != 0 || (port_min == 0 && port_max == 0) {
-        return Ok(vnet.bind(laddr).await?);
+        return bind_udp(vnet,laddr).await;
     }
     let i = if port_min == 0 { 1 } else { port_min };
     let j = if port_max == 0 { 0xFFFF } else { port_max };
@@ -157,7 +168,7 @@ pub async fn listen_udp_in_port_range(
     let mut port_current = port_start;
     loop {
         let laddr = SocketAddr::new(laddr.ip(), port_current);
-        match vnet.bind(laddr).await {
+        match bind_udp(vnet,laddr).await {
             Ok(c) => return Ok(c),
             Err(err) => log::debug!("failed to listen {}: {}", laddr, err),
         };

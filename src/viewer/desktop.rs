@@ -1,17 +1,62 @@
 use super::media::Latest;
 use std::sync::{Arc, atomic::{AtomicBool,AtomicU32,Ordering}};
+// Local diagnostic build: numeric metadata only, never retain media payloads.
+static DIAG_NALS:[std::sync::atomic::AtomicU64;24]=[const {std::sync::atomic::AtomicU64::new(0)};24];
+static DIAG_EVENTS:[std::sync::atomic::AtomicU64;3]=[const {std::sync::atomic::AtomicU64::new(0)};3];
+fn diag_enabled()->bool {static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();*ON.get_or_init(||std::env::var("UU_VIEWER_DIAGNOSTICS").as_deref()==Ok("1"))}
+fn diag_kind(stage:usize,kind:u8){let index=match kind {1=>0,5=>1,6=>2,7=>3,8=>4,_=>5};DIAG_NALS[stage*6+index].fetch_add(1,Ordering::Relaxed);}
+pub fn diagnose_rtp(codec:super::media::Codec,p:&[u8]){
+    if !diag_enabled()||codec!=super::media::Codec::H264||p.is_empty(){return}
+    match p[0]&31 {
+        24=>{let mut rest=&p[1..];while rest.len()>=2 {let n=u16::from_be_bytes([rest[0],rest[1]]) as usize;rest=&rest[2..];if n==0||n>rest.len(){break}diag_kind(0,rest[0]&31);rest=&rest[n..];}},
+        28=>{if p.len()>1&&p[1]&128!=0 {diag_kind(0,p[1]&31);}},
+        kind=>diag_kind(0,kind),
+    }
+}
+pub fn diagnose_au(stage:usize,codec:super::media::Codec,au:&[u8]){
+    if !diag_enabled()||codec!=super::media::Codec::H264{return}
+    for w in au.windows(4){if w[..3]==[0,0,1]{diag_kind(stage,w[3]&31);}}
+}
+pub fn diagnose_event(index:usize){if diag_enabled(){DIAG_EVENTS[index].fetch_add(1,Ordering::Relaxed);}}
+pub fn diagnose_receiver_drop(reason:&str,au:&[u8],pending:usize,wait_ms:u128){
+    if !diag_enabled(){return}
+    static COUNT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    if COUNT.fetch_add(1,Ordering::Relaxed)>=32{return}
+    let mut nals=[0u32;3];
+    for w in au.windows(4){if w[..3]==[0,0,1]{match w[3]&31{5=>nals[0]+=1,7=>nals[1]+=1,8=>nals[2]+=1,_=>{}}}}
+    log::info!("DIAG receiver drop reason={} buffered_bytes={} pending_packets={} wait_ms={} buffered_idr_sps_pps={:?}",reason,au.len(),pending,wait_ms,nals);
+}
+pub fn diagnose_report(){
+    if !diag_enabled(){return}
+    let read=|stage:usize|std::array::from_fn::<_,6,_>(|i|DIAG_NALS[stage*6+i].load(Ordering::Relaxed));
+    log::info!("DIAG H264 counts order=[non_idr,idr,sei,sps,pps,other] rtp={:?} assembled={:?} gated={:?} decoder={:?} assembly_resets={} queue_overflows={} gated_units={}",read(0),read(1),read(2),read(3),DIAG_EVENTS[0].load(Ordering::Relaxed),DIAG_EVENTS[1].load(Ordering::Relaxed),DIAG_EVENTS[2].load(Ordering::Relaxed));
+}
 #[derive(Clone)]
 pub struct Desktop { pub units:Latest<super::media::AccessUnit>, pub pli:Arc<AtomicBool>, pub reset:Arc<AtomicBool>, pub ssrc:Arc<AtomicU32> }
 impl Default for Desktop {
-    fn default()->Self {Self{units:Latest::new(8),pli:Arc::new(AtomicBool::new(false)),reset:Arc::new(AtomicBool::new(false)),ssrc:Arc::new(AtomicU32::new(0))}}
+    // A repaired 250-ms packet gap can release 36 pictures at 144 FPS at once.
+    // Retain that reference chain, bounded by both unit count and compressed bytes.
+    fn default()->Self {Self{units:Latest::with_bytes(64,16*1024*1024,|au:&super::media::AccessUnit|au.data.len()),pli:Arc::new(AtomicBool::new(false)),reset:Arc::new(AtomicBool::new(false)),ssrc:Arc::new(AtomicU32::new(0))}}
 }
 /// `content` is the source picture size inside the (possibly padded) RGB canvas; None = full frame.
 pub struct Frame { pub width:u32, pub height:u32, pub rgb:Vec<u8>, pub content:Option<(u32,u32)> }
 pub trait Decoder { fn set_codec(&mut self,codec:super::media::Codec)->Result<(),String>; fn decode(&mut self, au:&[u8])->Result<Vec<Frame>,String>; fn reset(&mut self);
+    /// Explicit decoder evidence that startup parameters are missing, not merely slow output.
+    fn missing_startup_parameters(&self)->bool {false}
     /// Frames finished since the last call, without new input; an asynchronous decoder
     /// returns a picture here instead of holding it until the next access unit arrives.
     fn poll(&mut self)->Vec<Frame> {Vec::new()} }
 pub trait FrameSink { fn present(&mut self,frame:&Frame)->Result<(),String>; }
+pub const STARTUP_PARAMETERS_MISSING:&str="viewer startup video parameters missing";
+#[derive(Default)]
+pub struct StartupRecovery { since:Option<std::time::Instant>, presented:bool }
+impl StartupRecovery {
+    pub fn stalled(&mut self,now:std::time::Instant,ready:bool,video_packets:u64,missing:bool,presented:bool)->bool {
+        self.presented|=presented;
+        if self.presented||!ready||video_packets==0||!missing {self.since=None;return false}
+        now.saturating_duration_since(*self.since.get_or_insert(now))>=std::time::Duration::from_secs(8)
+    }
+}
 /// Counts only (access units, presented frames, decode errors) for the periodic stats line.
 pub static STATS:[std::sync::atomic::AtomicU64;3]=[std::sync::atomic::AtomicU64::new(0),std::sync::atomic::AtomicU64::new(0),std::sync::atomic::AtomicU64::new(0)];
 fn wants_key_frame(units:u64,presented:u64)->bool {presented==0 && units%30==0}
@@ -60,6 +105,7 @@ fn present(sink:&mut dyn FrameSink,frame:&Frame)->Result<(),String> {
     Ok(())
 }
 fn decode(decoder:&mut dyn Decoder,au:&[u8],codec:super::media::Codec,pli:&AtomicBool)->Vec<Frame> {
+    diagnose_au(3,codec,au);
     let units=STATS[0].fetch_add(1,Ordering::Relaxed)+1;
     // A later session can join a clean stream with no IDR in flight (#124): keep asking until a frame shows.
     if wants_key_frame(units,STATS[1].load(Ordering::Relaxed)) {
@@ -85,7 +131,7 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
     for _ in 0..8 {
         let Some(au)=desktop.units.pop() else {break};
         if desktop.reset.swap(false,Ordering::AcqRel) {decoder.reset();gate.arm();}
-        if !gate.admit(au.codec,&au.data) {desktop.pli.store(true,Ordering::Release);}
+        if !gate.admit(au.codec,&au.data) {diagnose_au(2,au.codec,&au.data);diagnose_event(2);desktop.pli.store(true,Ordering::Release);}
         else {
             decoder.set_codec(au.codec)?;codec=Some(au.codec);
             if let Some(frame)=decode(decoder,&au.data,au.codec,&desktop.pli).pop() {newest=Some(frame);}
@@ -99,6 +145,20 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
     Ok(codec)
 }
 #[cfg(test)] mod tests {
+    #[test] fn startup_recovery_requires_persistent_decoder_evidence_and_stops_after_picture(){
+        let start=std::time::Instant::now();let mut r=super::StartupRecovery::default();
+        assert!(!r.stalled(start,true,200,false,false));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(60),true,200,false,false));
+        assert!(!r.stalled(start,true,0,true,false));
+        assert!(!r.stalled(start,false,200,true,false));
+        assert!(!r.stalled(start,true,200,true,false));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(7),true,200,true,false));
+        assert!(r.stalled(start+std::time::Duration::from_secs(8),true,200,true,false));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(9),true,200,false,false));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(10),true,200,true,false));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(11),true,200,true,true));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(99),true,200,true,false));
+    }
     #[test] fn key_frames_by_nal_type(){
         use crate::viewer::media::Codec;
         assert!(super::is_key_frame(Codec::H264,&[0,0,0,1,0x67,1,0,0,0,1,0x68,2,0,0,0,1,0x65,3]));
@@ -200,7 +260,7 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();assert_eq!(s.0,vec![102,104,206]);
     }
     #[test] fn actual_queue_loss_still_resets_and_waits_for_a_key_frame(){
-        let desktop=Desktop::default();let mut d=BatchDecoder::default();let mut s=Pictures::default();let mut gate=KeyGate::new();
+        let desktop=Desktop{units:Latest::new(8),..Default::default()};let mut d=BatchDecoder::default();let mut s=Pictures::default();let mut gate=KeyGate::new();
         for id in 0..8 {assert!(!enqueue(&desktop,unit(id,false)));}
         assert!(enqueue(&desktop,unit(8,false)));
         pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
@@ -208,6 +268,12 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         enqueue(&desktop,unit(9,false));enqueue(&desktop,unit(10,true));enqueue(&desktop,unit(11,false));
         pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
         assert_eq!(d.resets,1);assert_eq!(d.seen,vec![10,11]);assert_eq!(s.0,vec![11]);
+    }
+    #[test] fn repaired_rtp_burst_keeps_the_first_keyframe_and_reference_chain(){
+        let desktop=Desktop::default();let mut d=BatchDecoder::default();let mut s=Pictures::default();let mut gate=KeyGate::new();
+        for id in 0..40 {assert!(!enqueue(&desktop,unit(id,id==0)));}
+        for _ in 0..5 {pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();}
+        assert_eq!(d.seen,(0..40).collect::<Vec<_>>());assert_eq!(d.resets,0);assert_eq!(s.0.last(),Some(&39));
     }
     #[test] fn batch_count_limit_leaves_remaining_units_for_the_next_tick(){
         let desktop=Desktop{units:Latest::new(12),..Default::default()};let mut d=BatchDecoder::default();let mut s=Pictures::default();let mut gate=KeyGate::new();

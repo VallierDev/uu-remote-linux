@@ -459,6 +459,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     // After a local drop the decoder has no reference picture; P-frames would only smear blocks.
     let mut key_gate=super::desktop::KeyGate::new();
     let mut next_thumb=std::time::Instant::now()+std::time::Duration::from_secs(5);
+    let mut startup=super::desktop::StartupRecovery::default();
     let result=async {
         loop {tokio::select!{
             command=commands.recv(),if command_open=>{
@@ -496,11 +497,15 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 let o=&session.peer.observed;let s=&super::desktop::STATS;let r=std::sync::atomic::Ordering::Relaxed;
                 log::info!("Viewer desktop stats: control_open={} echo={} media_packets={} access_units={} presented={} decode_errors={}",
                     o.control_open.load(r),o.echo_received.load(r),o.media_packets.load(r),s[0].load(r),s[1].load(r),s[2].load(r));
+                if startup.stalled(std::time::Instant::now(),o.control_open.load(r)&&o.echo_received.load(r),o.video_received.load(r),decoder.missing_startup_parameters(),window.has_picture()) {
+                    return Err(super::desktop::STARTUP_PARAMETERS_MISSING.into());
+                }
                 // Network-status panel: per-second deltas of local counters plus the selected ICE pair.
                 let now=(s[1].load(r),o.media_bytes.load(r),o.video_received.load(r),o.video_expected.load(r),std::time::Instant::now());
                 let secs=now.4.duration_since(last.4).as_secs_f64().max(0.2);
                 let expected=now.3.saturating_sub(last.3);let lost=expected.saturating_sub(now.2.saturating_sub(last.2));
                 let (rtt_ms,route)=session.peer.route().await;
+                if std::env::var("UU_VIEWER_DIAGNOSTICS").as_deref()==Ok("1") {super::desktop::diagnose_report();log::info!("DIAG network route={} rtt_ms={:?} video_received={} video_expected={}",route,rtt_ms,now.2,now.3);}
                 window.sync_chroma(o.chroma.load(r));
                 let size=window.last_frame.as_ref().map_or((0,0),|f|f.content.unwrap_or((f.width,f.height)));
                 window.set_net(hud::NetStats{elapsed:started.elapsed().as_secs(),route,fps:((now.0-last.0) as f64/secs).round() as u32,
