@@ -110,6 +110,7 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
         None=>api.join(&args[1],force,true).await,
     }}).map_err(|e|e.to_string())?;
     let target_mac=if shape.capture_type==1 {wait!(contacting,api.target_is_mac(&room,account_connection.then_some(args[1].as_str())))} else {Err(viewer::api::Error::UnknownKeyboardPlatform)};
+    let retry_mac_startup=account_connection&&shape.capture_type==1&&target_mac.as_ref().is_ok_and(|mac|*mac);
     #[cfg(feature="viewer-sdl")]
     if let Some((window,_))=desktop.as_mut().filter(|_|!view_only){
         window.set_mac(*target_mac.as_ref().map_err(|e|e.to_string())?);
@@ -125,7 +126,26 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
     let result=if let Some((window,decoder))=desktop.as_mut(){viewer::sdl::run(&mut session,window,decoder.as_mut(),view_only,&args[1]).await}else{session.run().await};
     #[cfg(not(feature="viewer-sdl"))]
     let result=session.run().await;
-    session.close().await;result
+    session.close().await;
+    #[cfg(feature="viewer-sdl")]
+    if result.as_ref().is_err_and(|e|e==viewer::desktop::STARTUP_PARAMETERS_MISSING) {
+        let attempt=std::env::var("_UU_VIEWER_STARTUP_ATTEMPT").ok().and_then(|v|v.parse::<u8>().ok()).unwrap_or(0);
+        if retry_mac_startup&&attempt<3 {
+            log::warn!("Viewer startup recovery: missing video parameters for 8 seconds; reopening session attempt={}/3",attempt+1);
+            // Exec preserves the GTK parent's session process and pipes, while replacing all
+            // decoder/audio/clipboard tasks and the stdin reader. A new join obtains a fresh stream.
+            // Do not reconnect assistance: its one-time code was consumed from stdin.
+            drop(desktop);drop(session);
+            use std::os::unix::process::CommandExt;
+            let exe=std::env::current_exe().map_err(|_|i18n::s("无法定位用于启动恢复的控制端程序","Cannot locate viewer for startup recovery"))?;
+            log::logger().flush();
+            let error=std::process::Command::new(exe).args(args)
+                .env("_UU_VIEWER_STARTUP_ATTEMPT",(attempt+1).to_string()).exec();
+            return Err(crate::tr!("重新连接启动失败：{error}","Could not restart the viewer: {error}"));
+        }
+        return Err(i18n::s("未收到可解码的视频参数，请重新连接或检查被控端。","No decodable video parameters received; reconnect or check the remote host.").into());
+    }
+    result
 }
 async fn type_command(args:&[String])->Result<(),String>{
     // type DEVICE [--delay-ms MS] [--omit-last N] [--snapshot PATH] [--dry-run] [--new-session]

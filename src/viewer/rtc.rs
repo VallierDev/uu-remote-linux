@@ -79,6 +79,9 @@ fn media_engine(shape:&Shape)->Result<MediaEngine,String>{
 impl Peer {
     pub async fn new(config:RTCConfiguration, shape:&Shape, app_id:&str, ice_id:&str, remote_client:&str, outbound:mpsc::Sender<Value>, settings:SettingEngine, mut clipboard:super::clipboard::Bridge)->Result<Self,String> {
         shape.validate_session()?;
+        // Linux's ~208 KiB default dropped hundreds of packets in a Mac IDR burst
+        // before the RTP reader could see them. Apply only to this viewer process.
+        webrtc::ice::util::set_udp_receive_buffer(4*1024*1024);
         let mut engine=media_engine(shape)?;
         // UU RTP metadata the official Mac viewer offers (src/rtp_metadata.rs on the host side).
         for uri in ["http://www.webrtc.org/experiments/rtp-hdrext/video-capture-index","http://www.webrtc.org/experiments/rtp-hdrext/video-frame-is-new-frame"] {
@@ -150,9 +153,10 @@ impl Peer {
                                 if !video {if opus {audio.push(p.header.sequence_number,&p.payload);}continue}
                                 // TrackRemote updates codec from the negotiated payload type on each read.
                                 let Some(codec)=super::media::Codec::from_mime(&track.codec().capability.mime_type) else{continue};
+                                super::desktop::diagnose_rtp(codec,&p.payload);
                                 if receiver.codec()!=codec {
                                     receiver=super::media::Receiver::new(codec);
-                                    desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);
+                                    receiver.reset_before_next_unit();desktop.pli.store(true,Ordering::Release);
                                 }
                                 receiver.push(super::media::Packet{seq:p.header.sequence_number,timestamp:p.header.timestamp,marker:p.header.marker,payload:p.payload.to_vec()})
                             },
@@ -160,8 +164,7 @@ impl Peer {
                         },
                         _=tick.tick()=>{if !video {continue} receiver.expire()},
                     };
-                    if output.pli {desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);}
-                    for au in output.units {if desktop.units.push(super::media::AccessUnit{codec:receiver.codec(),data:au}) {desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);}}
+                    desktop.receive(output);
                     if desktop.pli.load(Ordering::Acquire) && last_pli.elapsed()>=std::time::Duration::from_millis(250) {
                         desktop.pli.swap(false,Ordering::AcqRel);
                         if let Some(pc)=weak_pc.upgrade() {
@@ -344,6 +347,7 @@ impl Peer {
         (rtt,format!("{} · {}",if tcp{"TCP"}else{"UDP"},if relay{"relay"}else{"direct"}))
     }
     pub async fn close(&self) {self.rumble.set_active(false);self.clipboard.stop();self.tools.lock().unwrap().take();let _=self.pc.close().await;}
+    pub async fn wait_clipboard_stopped(&mut self){self.clipboard.stop_and_wait().await;}
 }
 fn answer_sdp(body:&Value)->Result<String,String> {
     if let Some(s)=body.get("sdp").and_then(Value::as_str) {if s.len()<=1024*1024{return Ok(s.into())}}

@@ -85,5 +85,5 @@ impl Session {
             }
         }
     }
-    pub async fn close(&mut self) {self.peer.close().await;self.signal.close().await;}
+    pub async fn close(&mut self) {self.peer.close().await;self.peer.wait_clipboard_stopped().await;self.signal.close().await;}
 }

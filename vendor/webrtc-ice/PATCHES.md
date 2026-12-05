@@ -10,7 +10,17 @@ the TURN servers but whose TCP goes through an HTTP proxy.
 `src/agent/turn_tcp.rs` opens TCP (directly, or through an HTTP CONNECT proxy set by the
 application with `set_relay_transport`), adds TLS for `turns:`, and exposes the stream to the
 unchanged `turn` client as datagrams: one STUN message or ChannelData frame (with its 4-byte TCP
-padding) per read. `agent_gather.rs` uses it for `ProtoType::Tcp` URLs. UDP gathering is unchanged.
+padding) per read. `agent_gather.rs` uses it for `ProtoType::Tcp` URLs.
+
+## Viewer UDP receive buffer
+
+`util::set_udp_receive_buffer` opts native UDP candidate/relay sockets into a larger
+receive buffer. The Linux viewer requests 4 MiB before gathering: the default
+212,992-byte socket buffer dropped hundreds of packets during Mac H.264 startup
+bursts (`ss -m` socket drop counter). This setting stays local to the viewer
+process, never changes sysctl, and leaves virtual networks and the host's default
+behavior unchanged. The OS may cap the request. `socket2` 0.5.10 was already in
+Cargo.lock; it is now a direct dependency of this vendored crate.
 
 TLS trusts the system certificate store (`rustls-native-certs`, as OpenSSL does) plus the bundled
 Mozilla roots. A name mismatch is accepted only when the TURN URL is an IP literal.

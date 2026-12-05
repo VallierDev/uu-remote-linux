@@ -252,11 +252,25 @@ impl Bridge {
     }
     pub fn sender(&self)->Option<mpsc::Sender<Vec<u8>>>{self.tx.clone()}
     pub fn stop(&self){if let Some(task)=&self.task{task.abort();}}
+    pub async fn stop_and_wait(&mut self){
+        self.tx.take();
+        if let Some(task)=self.task.take(){task.abort();let _=task.await;}
+    }
 }
 impl Drop for Bridge{fn drop(&mut self){self.stop();}}
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[tokio::test] async fn explicit_stop_waits_for_clipboard_task_resources_to_drop(){
+        let(done_tx,mut done_rx)=tokio::sync::oneshot::channel();
+        struct Released(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Released {fn drop(&mut self){if let Some(tx)=self.0.take(){let _=tx.send(());}}}
+        let guard=Released(Some(done_tx));let mut bridge=Bridge::new(false);
+        bridge.task=Some(tokio::spawn(async move{let _guard=guard;std::future::pending::<()>().await;}));
+        bridge.stop_and_wait().await;
+        assert!(bridge.task.is_none());assert_eq!(done_rx.try_recv(),Ok(()));
+        bridge.stop_and_wait().await;
+    }
     #[cfg(feature="viewer-sdl")]
     #[tokio::test] async fn sdl_backend_requests_and_invalid_text(){
         let(tx,mut rx)=mpsc::channel(8);let backend=Backend::Sdl(tx);
