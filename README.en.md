@@ -695,6 +695,10 @@ No official "no desktop" error code was found for headless desktop offers, so th
 
 See [SDL viewer video scheduling](docs/viewer-video-scheduling.md).
 
+The viewer sends input heartbeats every 30 ms, matching the official controller,
+so the Mac host's 200-ms input watchdog does not release held keys or mouse drags.
+See [input heartbeat evidence](docs/viewer-input-heartbeat.md).
+
 Viewer media sockets request a 4 MiB UDP receive buffer, subject to OS limits, to reduce kernel drops during large keyframe bursts. Video reordering allows time for WebRTC retransmissions before dropping the initial Mac keyframe and its SPS/PPS. The compressed-video queue accommodates repair bursts with both count and byte limits. Ordered video is processed immediately; actual packet gaps wait up to about 250 ms before being skipped. `UU_VIEWER_DIAGNOSTICS=1` adds stage-by-stage video-type counts and drop reasons to a direct `connect` command, without logging picture content; see the scheduling notes above.
 For account-connected Mac desktops, explicit FFmpeg errors about missing startup parameters trigger a fresh connection after eight seconds without a picture, provided CONTROL/echo and video reception are working. At most three retries are allowed. Sessions that have displayed a picture, ordinary slow startup and remote assistance do not trigger this recovery.
 
@@ -754,8 +758,9 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
 - Desktop offers H.264 / H.265; the host chooses the codec. `UU_VIEWER_CODEC=h264` limits both SDP and decoder capabilities to H.264.
   The default request stays 4:2:0; `UU_VIEWER_CHROMA=444` requests true color (4:4:4) after CONTROL opens. The host may fall back to
   4:2:0, as reported by CaptureSettingSync. FFmpeg converts either chroma format to RGB24 for display.
-- Frames are decoded at the host's native resolution and scaled to the window with linear filtering; a host resolution
-  change restarts the decoder. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
+- Frames are decoded at the host's native resolution and scaled to the window with linear filtering. Each frame carries
+  its actual dimensions, so resolution changes preserve decoder parameters and reference pictures instead of freezing
+  after the first picture. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
 
 The SDL remote desktop window disables local IME text composition and forwards physical keys; use the remote host’s input method and its language toggle (for example, Shift) to enter Chinese.
 

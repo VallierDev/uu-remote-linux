@@ -46,6 +46,43 @@ to capture stderr: the GTK launcher consumes session stderr, and `RUST_LOG` is
 intentionally ignored. FFmpeg stderr is consumed separately for size detection.
 There are no new settings or protocol fields.
 
+## Resolution changes
+
+A real Mac session on 2026-12-06 switched from 3840x2160 to 1920x1080 after
+its first picture. The previous CLI decoder noticed the changed scaler input,
+restarted FFmpeg on the next access unit and discarded that unit. The replacement
+process had neither the new SPS/PPS nor the recovery picture, which had already
+gone to the old process. Video reception continued (3,381 input units), but only
+one picture was presented. Startup-only reconnect did not apply after that picture.
+
+The CLI now keeps one decoder across size changes. `-noautoscale` preserves each
+picture's native RGB dimensions; the named final `showinfo` filter supplies one
+FIFO size record per output picture. The reader pairs those records with exact
+RGB byte counts, including across filter reinitialization. Passthrough timing
+and a single rawvideo encoder thread keep the metadata and pixel order aligned.
+Both metadata and decoded-picture queues are bounded; a full picture queue still
+drains and discards complete pictures rather than blocking FFmpeg's stdout.
+Only dimensions and missing-parameter booleans are retained from stderr; frame
+checksums are disabled and FFmpeg's other metadata is not copied into viewer logs.
+A fixed canvas uses a preceding size record to retain the current source aspect.
+
+The small startup probe retains its consumed packets: `-fflags nobuffer` could
+discard the only initial IDR even with `-probesize 32 -analyzeduration 0`.
+Existing missing-parameter recovery remains for actual startup loss.
+
+Synthetic H.264 and H.265 regressions change 32x32 → 64x48 → 32x32, supplying each
+phase's headers and IDR only once, followed by dependent pictures. They check
+continued correctly colored output, actual dimensions, fixed-canvas content
+aspect and an unchanged decoder process. The previous implementation fails at
+the first size change with `remote resolution changed`; the updated decoder
+passes in both native and fixed-canvas modes on local FFmpeg n9.1.
+
+Local Mac acceptance (2026-12-06): a 20-second view-only connection began at
+3840x2160 and changed to 1920x1080 one second later. The same FFmpeg video process
+continued throughout, presenting 233 pictures with zero decode errors,
+missing-parameter warnings or reconnects. Full feature tests passed (460 host,
+252 viewer); the no-SDL viewer check and release build also passed.
+
 ## Verification
 
 The desktop regression tests simulate 8 seconds of 144 units/s input and 125

@@ -1,6 +1,14 @@
 //! SDL scancodes are USB HID usages; translate physical keys, not typed text.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap,BTreeSet};
+/// Official Mac 4.48.4 sends every 30 ms; its host releases held input after
+/// 200 ms without one. Keep this independent of the one-second stats timer.
+/// Binary evidence and addresses: docs/viewer-input-heartbeat.md.
+pub fn heartbeat_interval()->tokio::time::Interval {
+    let mut tick=tokio::time::interval(std::time::Duration::from_millis(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
 pub fn windows_vk(scan: i32) -> Option<i32> {
     Some(match scan {
         4..=29 => 0x41 + scan - 4, 30..=38 => 0x31 + scan - 30, 39 => 0x30,
@@ -107,6 +115,26 @@ impl Input {
 }
 #[cfg(test)] mod tests {
     use super::*;
+    // Model the official Mac's 100-ms check and 200-ms expiry. A 100-ms local
+    // scheduling pause must not turn a continuous press into a remote release.
+    #[tokio::test(start_paused=true)]
+    async fn heartbeat_keeps_mac_drag_alive_with_short_scheduling_pause(){
+        use std::time::Duration;
+        use tokio::time::{advance,Instant};
+        async fn survives(mut heartbeat:tokio::time::Interval)->bool {
+            let start=Instant::now();let mut last=start;let mut held=true;
+            for step in 0..500 {
+                advance(Duration::from_millis(10)).await;
+                // The receiver's watchdog keeps running while the sender is busy.
+                if step%10==0 && Instant::now().duration_since(last)>=Duration::from_millis(200){held=false;}
+                if (100..110).contains(&step){continue}
+                tokio::select!{biased;_=heartbeat.tick()=>last=Instant::now(),_=tokio::task::yield_now()=>{}}
+            }
+            held
+        }
+        assert!(!survives(tokio::time::interval(Duration::from_secs(1))).await);
+        assert!(survives(heartbeat_interval()).await);
+    }
     #[test] fn mac_target_uses_native_codes_and_releases_same_keys(){
         let mut input=Input::default();input.set_mac(true);
         for (scan,code) in [(30,18),(39,29),(42,51),(44,49),(6,8),(4,0),(40,36),(43,48),

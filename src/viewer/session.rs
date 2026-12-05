@@ -70,6 +70,7 @@ impl Session {
     }
     pub async fn run(&mut self)->Result<(),String> {
         let mut interval=tokio::time::interval(Duration::from_secs(1));
+        let mut heartbeat=super::input::heartbeat_interval();
         let mut reported=(false,false,false);
         let deadline=tokio::time::sleep(Duration::from_secs(30));tokio::pin!(deadline);
         loop {
@@ -77,8 +78,10 @@ impl Session {
                 _=tokio::signal::ctrl_c()=>return Ok(()),
                 result=self.step()=>result?,
                 _=&mut deadline,if !self.peer.observed.echo_received.load(Ordering::Acquire)=>return Err("CONTROL echo timed out".into()),
-                _=interval.tick()=> {
+                _=heartbeat.tick()=> {
                     if self.peer.observed.control_open.load(Ordering::Acquire) {self.peer.send_input(&super::input::Input::heartbeat()).await?;}
+                },
+                _=interval.tick()=> {
                     let state=(self.peer.observed.control_open.load(Ordering::Acquire),self.peer.observed.echo_received.load(Ordering::Acquire),self.peer.ready(self.policy,false));
                     if state!=reported {log::info!("Viewer session: control_open={} echo_received={} configured_ready={} control_messages={} media_packets={}",state.0,state.1,state.2,self.peer.observed.control_messages.load(Ordering::Relaxed),self.peer.observed.media_packets.load(Ordering::Relaxed));reported=state;}
                 }
