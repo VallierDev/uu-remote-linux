@@ -695,6 +695,10 @@ No official "no desktop" error code was found for headless desktop offers, so th
 
 See [SDL viewer video scheduling](docs/viewer-video-scheduling.md).
 
+The viewer sends input heartbeats every 30 ms, matching the official controller,
+so the Mac host's 200-ms input watchdog does not release held keys or mouse drags.
+See [input heartbeat evidence](docs/viewer-input-heartbeat.md).
+
 Viewer media sockets request a 4 MiB UDP receive buffer, subject to OS limits, to reduce kernel drops during large keyframe bursts. Video reordering allows time for WebRTC retransmissions before dropping the initial Mac keyframe and its SPS/PPS. The compressed-video queue accommodates repair bursts with both count and byte limits. Ordered video is processed immediately; actual packet gaps wait up to about 250 ms before being skipped. `UU_VIEWER_DIAGNOSTICS=1` adds stage-by-stage video-type counts and drop reasons to a direct `connect` command, without logging picture content; see the scheduling notes above.
 For account-connected Mac desktops, explicit FFmpeg errors about missing startup parameters trigger a fresh connection after eight seconds without a picture, provided CONTROL/echo and video reception are working. At most three retries are allowed. Sessions that have displayed a picture, ordinary slow startup and remote assistance do not trigger this recovery.
 

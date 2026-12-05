@@ -448,7 +448,8 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let mut audio=super::audio::Playback::new(&window._sdl,session.peer.audio.clone());
     let mut input=Input::new(view_only);input.set_mac(window.mac);input.set_follow_natural_scroll(window.state().follow_natural_scroll);
     let mut tick=tokio::time::interval(std::time::Duration::from_millis(8));
-    let mut heartbeat=tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut heartbeat=super::input::heartbeat_interval();
+    let mut stats_tick=tokio::time::interval(std::time::Duration::from_secs(1));
     let deadline=tokio::time::sleep(std::time::Duration::from_secs(30));tokio::pin!(deadline);
     window.set_stage(crate::i18n::s("正在传输画面…","Waiting for the remote picture…"));
     if let Some(playback)=audio.as_mut(){playback.volume=window.state().volume;}
@@ -494,6 +495,8 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
             _=&mut deadline,if !session.peer.observed.echo_received.load(std::sync::atomic::Ordering::Acquire)=>return Err("CONTROL echo timed out".into()),
             _=heartbeat.tick()=>{
                 if input.enabled() && session.peer.ready(super::rtc::ReadyPolicy::EchoOnly,false){session.peer.send_input(&Input::heartbeat()).await?;}
+            },
+            _=stats_tick.tick()=>{
                 let o=&session.peer.observed;let s=&super::desktop::STATS;let r=std::sync::atomic::Ordering::Relaxed;
                 log::info!("Viewer desktop stats: control_open={} echo={} media_packets={} access_units={} presented={} decode_errors={}",
                     o.control_open.load(r),o.echo_received.load(r),o.media_packets.load(r),s[0].load(r),s[1].load(r),s[2].load(r));
