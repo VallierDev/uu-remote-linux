@@ -171,12 +171,20 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
 
 #[cfg(test)] mod tests {
     use super::*;
+    fn ffmpeg_available()->bool {
+        let ffmpeg=std::env::var("UU_VIEWER_FFMPEG").unwrap_or_else(|_|"ffmpeg".into());
+        match Command::new(ffmpeg).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status(){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{eprintln!("skip: ffmpeg executable is unavailable");false},
+            result=>{assert!(result.expect("ffmpeg availability").success());true},
+        }
+    }
     #[test] fn startup_parameter_errors_are_classified_without_exposing_stderr(){
         assert!(is_missing_parameter_error("[h264 @ 0x00] non-existing PPS 0 referenced"));
         assert!(!is_missing_parameter_error("not enough frames to estimate rate; consider increasing probesize"));
         assert!(!is_missing_parameter_error("concealing 2 DC errors in P frame"));
     }
     #[test] fn missing_parameters_clear_when_decoder_produces_a_picture(){
+        if !ffmpeg_available(){return}
         let mut cli=Cli::new().unwrap();
         assert!(!cli.missing_startup_parameters());
         let mut broken=Vec::new();
@@ -203,10 +211,7 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn ffmpeg_decodes_h264_and_hevc_420_and_444_to_rgb24(){
-        match Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status(){
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{eprintln!("skip: ffmpeg is not on PATH");return},
-            result=>assert!(result.expect("ffmpeg availability").success()),
-        }
+        if !ffmpeg_available(){return}
         // Native size and the fixed UU_VIEWER_SIZE canvas.
         for fixed in [None,Some((32,32))] {
         let mut cli=Cli::with_codec(Codec::H265,fixed).unwrap();

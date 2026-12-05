@@ -33,6 +33,11 @@ discard the first IDR and its SPS/PPS before the default WebRTC NACK generator's
 Each buffered packet retains its arrival time, so several missing ranges do not
 each restart the timeout and build up seconds of delay. Truly missing fragments
 still invalidate their picture; partial frames are not passed to the decoder.
+Every emitted access unit carries a FIFO-ordered reset marker when its reference
+chain was interrupted. If one expiry call crosses two gaps with an IDR between
+them, the second segment re-arms keyframe gating even after that IDR. A gap that
+emits no complete unit retains its marker for the next unit. PLI feedback remains
+immediate, separate from the decoder's reset position.
 
 `UU_VIEWER_DIAGNOSTICS=1` adds H.264 NAL-type counts at RTP reception, assembly,
 keyframe gating and decoder input, plus bounded receiver-drop and address-free
@@ -78,8 +83,13 @@ without copying FFmpeg stderr into the viewer log.
 
 Recovery uses exec after closing the old session and its decoder/window: the GTK
 launcher keeps the same child PID and pipes while media, clipboard and stdin
-reader state are replaced. Retry exhaustion reports a localized error. A real
-Mac fault-injection run reconnected once and displayed 841 frames within 45 seconds;
+reader state are replaced. Retry exhaustion reports a localized error.
+Session teardown awaits the audio tasks, reaps their FFmpeg child and awaits the
+clipboard task before replacing the process; the logger is flushed before exec.
+The video decoder's synchronous Drop kills and waits for its own child.
+The startup-parameter integration tests skip when the selected FFmpeg executable
+is absent, including builds that enable only `native-viewer`.
+A real Mac fault-injection run reconnected once and displayed 841 frames within 45 seconds;
 the fault-injection switch is excluded from the installed build. These are
 short-session startup checks, not a long-duration or all-network guarantee.
 

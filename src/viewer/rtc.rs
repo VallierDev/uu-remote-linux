@@ -156,7 +156,7 @@ impl Peer {
                                 super::desktop::diagnose_rtp(codec,&p.payload);
                                 if receiver.codec()!=codec {
                                     receiver=super::media::Receiver::new(codec);
-                                    desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);
+                                    receiver.reset_before_next_unit();desktop.pli.store(true,Ordering::Release);
                                 }
                                 receiver.push(super::media::Packet{seq:p.header.sequence_number,timestamp:p.header.timestamp,marker:p.header.marker,payload:p.payload.to_vec()})
                             },
@@ -164,8 +164,7 @@ impl Peer {
                         },
                         _=tick.tick()=>{if !video {continue} receiver.expire()},
                     };
-                    if output.pli {super::desktop::diagnose_event(0);desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);}
-                    for au in output.units {super::desktop::diagnose_au(1,receiver.codec(),&au);if desktop.units.push(super::media::AccessUnit{codec:receiver.codec(),data:au}) {super::desktop::diagnose_event(1);desktop.reset.store(true,Ordering::Release);desktop.pli.store(true,Ordering::Release);}}
+                    desktop.receive(output);
                     if desktop.pli.load(Ordering::Acquire) && last_pli.elapsed()>=std::time::Duration::from_millis(250) {
                         desktop.pli.swap(false,Ordering::AcqRel);
                         if let Some(pc)=weak_pc.upgrade() {
@@ -348,6 +347,7 @@ impl Peer {
         (rtt,format!("{} · {}",if tcp{"TCP"}else{"UDP"},if relay{"relay"}else{"direct"}))
     }
     pub async fn close(&self) {self.rumble.set_active(false);self.clipboard.stop();self.tools.lock().unwrap().take();let _=self.pc.close().await;}
+    pub async fn wait_clipboard_stopped(&mut self){self.clipboard.stop_and_wait().await;}
 }
 fn answer_sdp(body:&Value)->Result<String,String> {
     if let Some(s)=body.get("sdp").and_then(Value::as_str) {if s.len()<=1024*1024{return Ok(s.into())}}

@@ -38,6 +38,17 @@ impl Default for Desktop {
     // Retain that reference chain, bounded by both unit count and compressed bytes.
     fn default()->Self {Self{units:Latest::with_bytes(64,16*1024*1024,|au:&super::media::AccessUnit|au.data.len()),pli:Arc::new(AtomicBool::new(false)),reset:Arc::new(AtomicBool::new(false)),ssrc:Arc::new(AtomicU32::new(0))}}
 }
+impl Desktop {
+    pub fn receive(&self,output:super::media::Output){
+        // PLI is feedback; reset positions travel with their access units. A single
+        // output can contain several discontinuous segments separated by keyframes.
+        if output.pli {diagnose_event(0);self.pli.store(true,Ordering::Release);}
+        for au in output.units {
+            diagnose_au(1,au.codec,&au.data);
+            if self.units.push(au) {diagnose_event(1);self.reset.store(true,Ordering::Release);self.pli.store(true,Ordering::Release);}
+        }
+    }
+}
 /// `content` is the source picture size inside the (possibly padded) RGB canvas; None = full frame.
 pub struct Frame { pub width:u32, pub height:u32, pub rgb:Vec<u8>, pub content:Option<(u32,u32)> }
 pub trait Decoder { fn set_codec(&mut self,codec:super::media::Codec)->Result<(),String>; fn decode(&mut self, au:&[u8])->Result<Vec<Frame>,String>; fn reset(&mut self);
@@ -130,7 +141,7 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
     let mut newest=None;let mut codec=None;
     for _ in 0..8 {
         let Some(au)=desktop.units.pop() else {break};
-        if desktop.reset.swap(false,Ordering::AcqRel) {decoder.reset();gate.arm();}
+        if desktop.reset.swap(false,Ordering::AcqRel) || au.reset_before {decoder.reset();gate.arm();}
         if !gate.admit(au.codec,&au.data) {diagnose_au(2,au.codec,&au.data);diagnose_event(2);desktop.pli.store(true,Ordering::Release);}
         else {
             decoder.set_codec(au.codec)?;codec=Some(au.codec);
@@ -198,7 +209,7 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
     use std::time::Duration;
     fn unit(id:u32,key:bool)->AccessUnit {
         let mut data=vec![0,0,0,1,if key {0x65}else{0x41},0b1001_1000];
-        data.extend_from_slice(&id.to_le_bytes());AccessUnit{codec:Codec::H264,data}
+        data.extend_from_slice(&id.to_le_bytes());AccessUnit{codec:Codec::H264,data,reset_before:false}
     }
     fn picture(id:u32)->Frame {Frame{width:1,height:1,rgb:id.to_le_bytes()[..3].to_vec(),content:None}}
     #[derive(Default)]

@@ -137,7 +137,8 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
             // Do not reconnect assistance: its one-time code was consumed from stdin.
             drop(desktop);drop(session);
             use std::os::unix::process::CommandExt;
-            let exe=std::env::current_exe().map_err(|_|"Cannot locate viewer for startup recovery")?;
+            let exe=std::env::current_exe().map_err(|_|i18n::s("无法定位用于启动恢复的控制端程序","Cannot locate viewer for startup recovery"))?;
+            log::logger().flush();
             let error=std::process::Command::new(exe).args(args)
                 .env("_UU_VIEWER_STARTUP_ATTEMPT",(attempt+1).to_string()).exec();
             return Err(crate::tr!("重新连接启动失败：{error}","Could not restart the viewer: {error}"));

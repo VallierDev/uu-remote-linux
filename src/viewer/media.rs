@@ -10,7 +10,7 @@ impl Codec {
     }
     pub fn demuxer(self)->&'static str {match self {Self::H264=>"h264",Self::H265=>"hevc"}}
 }
-pub struct AccessUnit {pub codec:Codec,pub data:Vec<u8>}
+pub struct AccessUnit {pub codec:Codec,pub data:Vec<u8>,pub reset_before:bool}
 const MAX_AU: usize = 8 * 1024 * 1024;
 // The default WebRTC NACK generator runs every 100 ms. A 32-packet/40-ms window
 // discarded the initial Mac IDR (including SPS/PPS) before its retransmission.
@@ -21,22 +21,25 @@ const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Packet { pub seq: u16, pub timestamp: u32, pub marker: bool, pub payload: Vec<u8> }
 #[derive(Default)]
-pub struct Output { pub units: Vec<Vec<u8>>, pub pli: bool }
+pub struct Output { pub units: Vec<AccessUnit>, pub pli: bool }
 struct PendingPacket { packet:Packet, arrived:Instant }
 pub struct Receiver {
     codec: Codec,
     next: Option<u16>, pending: Vec<PendingPacket>, pending_bytes:usize, timestamp: Option<u32>,
-    au: Vec<u8>, fragment: Option<u16>, damaged: bool, gap_since:Option<Instant>, last_packet:Instant,
+    au: Vec<u8>, fragment: Option<u16>, damaged: bool, reset_pending:bool, gap_since:Option<Instant>, last_packet:Instant,
 }
 impl Default for Receiver {
-    fn default() -> Self { Self { codec: Codec::H264, next: None, pending: Vec::new(), pending_bytes:0, timestamp: None, au: Vec::new(), fragment: None, damaged: false, gap_since:None,last_packet:Instant::now() } }
+    fn default() -> Self { Self { codec: Codec::H264, next: None, pending: Vec::new(), pending_bytes:0, timestamp: None, au: Vec::new(), fragment: None, damaged: false, reset_pending:false, gap_since:None,last_packet:Instant::now() } }
 }
 impl Receiver {
     pub fn new(codec:Codec)->Self {Self{codec,..Self::default()}}
     pub fn codec(&self)->Codec {self.codec}
+    /// Keep the discontinuity in FIFO order, including when this call emits no picture.
+    pub fn reset_before_next_unit(&mut self){self.reset_pending=true;}
+    fn discontinuity(&mut self,out:&mut Output){self.reset_before_next_unit();out.pli=true;}
     pub fn push(&mut self, p: Packet) -> Output {self.push_at(p,Instant::now())}
     fn push_at(&mut self,p:Packet,now:Instant)->Output {
-        if p.payload.len()>65536 {return Output{units:Vec::new(),pli:true}}
+        if p.payload.len()>65536 {self.reset_before_next_unit();return Output{units:Vec::new(),pli:true}}
         let next = *self.next.get_or_insert(p.seq);
         if p.seq.wrapping_sub(next) >= 32768 || self.pending.iter().any(|q| q.packet.seq == p.seq) { return Output::default() }
         self.last_packet=now;
@@ -61,7 +64,7 @@ impl Receiver {
         }
         if !self.au.is_empty() && now.duration_since(self.last_packet)>=REORDER_WAIT {
             super::desktop::diagnose_receiver_drop("incomplete_au_idle_250ms",&self.au,self.pending.len(),now.duration_since(self.last_packet).as_millis());
-            self.au.clear();self.fragment=None;self.damaged=true;out.pli=true;
+            self.au.clear();self.fragment=None;self.damaged=true;self.discontinuity(&mut out);
         }
         out
     }
@@ -69,7 +72,7 @@ impl Receiver {
     fn skip_gap(&mut self, out: &mut Output) {
         let next = self.next.unwrap();
         self.next = self.pending.iter().min_by_key(|p| p.packet.seq.wrapping_sub(next)).map(|p| p.packet.seq);
-        self.au.clear(); self.fragment = None; self.damaged = true; out.pli = true;
+        self.au.clear(); self.fragment = None; self.damaged = true; self.discontinuity(out);
         self.drain(out);
     }
     fn drain(&mut self, out: &mut Output) {
@@ -77,13 +80,13 @@ impl Receiver {
             let p = self.pending.remove(i).packet;self.pending_bytes-=p.payload.len(); self.next = Some(p.seq.wrapping_add(1));
             if self.timestamp != Some(p.timestamp) {
                 // A timestamp transition without marker is an incomplete AU.
-                if !self.au.is_empty() || self.fragment.is_some() { super::desktop::diagnose_receiver_drop("timestamp_without_marker",&self.au,self.pending.len(),0);out.pli = true; }
+                if !self.au.is_empty() || self.fragment.is_some() { super::desktop::diagnose_receiver_drop("timestamp_without_marker",&self.au,self.pending.len(),0);self.discontinuity(out); }
                 self.au.clear(); self.fragment = None; self.damaged = false; self.timestamp = Some(p.timestamp);
             }
-            if !self.damaged && self.nal(&p.payload).is_err() { super::desktop::diagnose_receiver_drop("invalid_nal_or_fragment",&self.au,self.pending.len(),0);self.damaged = true; self.au.clear(); self.fragment = None; out.pli = true; }
+            if !self.damaged && self.nal(&p.payload).is_err() { super::desktop::diagnose_receiver_drop("invalid_nal_or_fragment",&self.au,self.pending.len(),0);self.damaged = true; self.au.clear(); self.fragment = None; self.discontinuity(out); }
             if p.marker {
-                if self.fragment.is_some() { super::desktop::diagnose_receiver_drop("marker_before_fragment_end",&self.au,self.pending.len(),0);out.pli = true; self.damaged = true; }
-                if !self.damaged && !self.au.is_empty() { out.units.push(std::mem::take(&mut self.au)); }
+                if self.fragment.is_some() { super::desktop::diagnose_receiver_drop("marker_before_fragment_end",&self.au,self.pending.len(),0);self.discontinuity(out);self.damaged = true; }
+                if !self.damaged && !self.au.is_empty() { out.units.push(AccessUnit{codec:self.codec,data:std::mem::take(&mut self.au),reset_before:std::mem::take(&mut self.reset_pending)}); }
                 self.au.clear(); self.fragment = None;
             }
         }
@@ -180,14 +183,14 @@ mod tests {
     #[test] fn single_stap_and_boundary() {
         let mut r=Receiver::default();
         assert!(r.push(p(1,1,false,&[0x67,1])).units.is_empty());
-        assert_eq!(r.push(p(2,1,true,&[24,0,2,0x68,2,0,2,0x65,3])).units[0],vec![0,0,0,1,0x67,1,0,0,0,1,0x68,2,0,0,0,1,0x65,3]);
+        assert_eq!(r.push(p(2,1,true,&[24,0,2,0x68,2,0,2,0x65,3])).units[0].data,vec![0,0,0,1,0x67,1,0,0,0,1,0x68,2,0,0,0,1,0x65,3]);
         r.push(p(3,2,false,&[0x61,1]));
         let o=r.push(p(4,3,true,&[0x65,4])); assert!(o.pli); assert_eq!(o.units.len(),1);
     }
     #[test] fn fu_reorder_wrap_duplicate_and_loss() {
         let mut r=Receiver::default(); r.push(p(65535,1,false,&[0x7c,0x85,1]));
         assert!(r.push(p(1,1,true,&[0x7c,0x45,3])).units.is_empty());
-        let o=r.push(p(0,1,false,&[0x7c,5,2])); assert_eq!(o.units[0],vec![0,0,0,1,0x65,1,2,3]);
+        let o=r.push(p(0,1,false,&[0x7c,5,2])); assert_eq!(o.units[0].data,vec![0,0,0,1,0x65,1,2,3]);
         assert!(r.push(p(0,1,false,&[0x61])).units.is_empty());
         r.push(p(2,2,false,&[0x7c,0x85,1]));r.push(p(4,2,true,&[0x7c,0x45,3]));
         let o=r.expire_at(Instant::now()+REORDER_WAIT);assert!(o.pli);assert!(o.units.is_empty());
@@ -216,7 +219,7 @@ mod tests {
         assert!(!out.pli);assert_eq!(out.units.len(),1);
         let mut expected=vec![0,0,0,1,0x67,1,0,0,0,1,0x68,2,0,0,0,1,0x65,3,5];
         expected.extend(std::iter::repeat_n(4,128));
-        assert_eq!(out.units[0],expected);assert!(r.pending.is_empty());assert_eq!(r.pending_bytes,0);
+        assert_eq!(out.units[0].data,expected);assert!(r.pending.is_empty());assert_eq!(r.pending_bytes,0);
     }
     #[test] fn reorder_byte_limit_bounds_large_packets() {
         let mut r=Receiver::default();r.push(p(0,1,true,&[0x65,1]));
@@ -233,6 +236,54 @@ mod tests {
         let out=r.expire_at(now+REORDER_WAIT);
         assert!(out.pli);assert_eq!(out.units.len(),2);
         assert!(r.pending.is_empty());assert_eq!(r.pending_bytes,0);assert!(r.gap_since.is_none());
+    }
+    #[test] fn each_expired_gap_resets_the_decoder_at_its_own_fifo_position() {
+        use super::super::desktop::{Decoder,Desktop,Frame,FrameSink,KeyGate,pump};
+        #[derive(Default)] struct Decode { seen:Vec<u8>, resets:usize }
+        impl Decoder for Decode {
+            fn set_codec(&mut self,_:Codec)->Result<(),String>{Ok(())}
+            fn reset(&mut self){self.resets+=1;}
+            fn decode(&mut self,data:&[u8])->Result<Vec<Frame>,String>{
+                let id=*data.last().unwrap();self.seen.push(id);
+                Ok(vec![Frame{width:1,height:1,rgb:vec![id;3],content:None}])
+            }
+        }
+        struct Sink;impl FrameSink for Sink {fn present(&mut self,_:&Frame)->Result<(),String>{Ok(())}}
+        for codec in [Codec::H264,Codec::H265] {
+            let picture=|id:u16,key:bool|p(id,u32::from(id),true,&match codec {
+                Codec::H264=>vec![if key{0x65}else{0x41},0x98,id as u8],
+                Codec::H265=>vec![if key{0x26}else{0x02},1,id as u8],
+            });
+            let now=Instant::now();let mut receiver=Receiver::new(codec);let desktop=Desktop::default();
+            let mut decoder=Decode::default();let mut gate=KeyGate::new();let mut sink=Sink;
+            desktop.receive(receiver.push_at(picture(0,true),now));
+            pump(&desktop,&mut decoder,&mut sink,&mut gate).unwrap();
+            // The real receiver releases IDR 2 and P 4 in one expiry call, after losing 1 and 3.
+            desktop.receive(receiver.push_at(picture(2,true),now));
+            desktop.receive(receiver.push_at(picture(4,false),now));
+            let output=receiver.expire_at(now+REORDER_WAIT);
+            assert_eq!(output.units.len(),2);assert!(output.units.iter().all(|au|au.reset_before));
+            desktop.receive(output);
+            pump(&desktop,&mut decoder,&mut sink,&mut gate).unwrap();
+            assert_eq!(decoder.seen,vec![0,2]);assert_eq!(decoder.resets,2);
+            // A new output batch must retain the second gap's gate until an actual restart point.
+            desktop.receive(receiver.push_at(picture(5,false),now+REORDER_WAIT));
+            pump(&desktop,&mut decoder,&mut sink,&mut gate).unwrap();assert_eq!(decoder.seen,vec![0,2]);
+            desktop.receive(receiver.push_at(picture(6,true),now+REORDER_WAIT));
+            pump(&desktop,&mut decoder,&mut sink,&mut gate).unwrap();assert_eq!(decoder.seen,vec![0,2,6]);
+        }
+    }
+    #[test] fn a_gap_without_output_marks_the_next_unit_not_already_queued_pictures() {
+        let now=Instant::now();let mut receiver=Receiver::default();
+        let first=receiver.push_at(p(0,0,true,&[0x65,0x98,0]),now);
+        assert!(!first.units[0].reset_before);
+        receiver.push_at(p(2,1,false,&[0x7c,0x85,2]),now);
+        let lost=receiver.expire_at(now+REORDER_WAIT);
+        assert!(lost.pli);assert!(lost.units.is_empty());
+        let next=receiver.push_at(p(3,2,true,&[0x41,0x98,3]),now+REORDER_WAIT);
+        assert_eq!(next.units.len(),1);assert!(next.units[0].reset_before);
+        let after=receiver.push_at(p(4,3,true,&[0x65,0x98,4]),now+REORDER_WAIT);
+        assert!(!after.units[0].reset_before);
     }
     #[test] fn a_new_gap_gets_its_own_arrival_deadline() {
         let now=Instant::now();let mut r=Receiver::default();
@@ -272,14 +323,14 @@ mod tests {
             // Start at the first sequence, then reorder adjacent packets across wraparound.
             for i in (1..n.saturating_sub(1)).step_by(2){packets.swap(i,i+1);}
             let mut r=Receiver::new(Codec::H265);let mut units=Vec::new();
-            for p in packets {let o=r.push(p);assert!(!o.pli);units.extend(o.units);}
+            for p in packets {let o=r.push(p);assert!(!o.pli);units.extend(o.units.into_iter().map(|unit|unit.data));}
             assert_eq!(units,vec![au]);
         }
     }
     #[test] fn aggregation_and_malformed_packets(){
         let ap=vec![96,1,0,3,64,1,9,0,3,38,1,7];
         let mut r=Receiver::new(Codec::H265);
-        assert_eq!(r.push(packet(0,0,true,ap)).units,vec![vec![0,0,0,1,64,1,9,0,0,0,1,38,1,7]]);
+        assert_eq!(r.push(packet(0,0,true,ap)).units.into_iter().map(|unit|unit.data).collect::<Vec<_>>(),vec![vec![0,0,0,1,64,1,9,0,0,0,1,38,1,7]]);
         for payload in [vec![],vec![64],vec![128,1],vec![64,0],vec![96,1],vec![96,1,0,4,38,1,7],
             vec![96,1,0,2,96,1],vec![98,1,0xc1,3],vec![98,1,0x41,3],vec![98,1,0xb0,3],vec![100,1,7]] {
             let o=Receiver::new(Codec::H265).push(packet(1,1,true,payload));assert!(o.pli);assert!(o.units.is_empty());

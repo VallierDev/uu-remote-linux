@@ -518,7 +518,9 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 }}
             },
             _=tick.tick()=>{
-                if let Some(playback)=audio.as_mut(){if playback.pump().is_err(){log::warn!("Viewer audio playback stopped");audio=None;}}
+                if audio.as_mut().is_some_and(|playback|playback.pump().is_err()) {
+                    log::warn!("Viewer audio playback stopped");if let Some(playback)=audio.take(){playback.close().await;}
+                }
                 let (quit,mut messages)=window.poll(&mut input);
                 window.sync_cursor(&session.peer.cursor);
                 if !window.has_picture() {window.loading_frame(false);}
@@ -604,6 +606,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
             }
         }}
     }.await;
+    if let Some(playback)=audio.take(){playback.close().await;}
     if let Some(frame)=window.last_frame.as_ref() {if let Err(e)=super::thumbs::save(device,frame){log::debug!("Viewer thumbnail not saved: {e}");}}
     #[cfg(uu_gtk)] if let Some(f)=files {f.abort();let _=f.await;super::tools_ui::hide();session.peer.tools.lock().unwrap().take();}
     if let Some(t)=type_ipc {t.abort();let _=t.await;}

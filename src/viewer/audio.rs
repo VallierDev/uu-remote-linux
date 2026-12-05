@@ -86,6 +86,11 @@ mod playback {
             Ok(Self{child:Some(child),tasks:vec![writer,reader],pcm})
         }
         fn alive(&mut self)->bool {self.child.as_mut().is_some_and(|child|matches!(child.try_wait(),Ok(None))) && self.tasks.iter().all(|t|!t.is_finished())}
+        async fn close(&mut self) {
+            for task in &self.tasks {task.abort();}
+            for task in self.tasks.drain(..) {let _=task.await;}
+            if let Some(mut child)=self.child.take(){let _=child.kill().await;let _=child.wait().await;}
+        }
     }
     impl Drop for Decoder {
         fn drop(&mut self) {
@@ -95,6 +100,7 @@ mod playback {
     }
     pub struct Playback { queue:sdl2::audio::AudioQueue<i16>, decoder:Decoder, pub volume:u8 }
     impl Playback {
+        pub async fn close(mut self){self.queue.pause();self.queue.clear();self.decoder.close().await;}
         pub fn new(sdl:&sdl2::Sdl,audio:Audio)->Option<Self> {
             if !audio.enabled {return None}
             let result=(|| {
@@ -138,6 +144,15 @@ mod playback {
             }).await.unwrap();
             drop(decoder);
             tokio::time::timeout(Duration::from_secs(2),async {while unsafe{libc::kill(id as i32,0)}==0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        }
+        #[tokio::test] async fn explicit_close_finishes_audio_tasks_and_reaps_decoder_before_returning(){
+            let mut decoder=Decoder::new(Audio{packets:Latest::new(PACKETS),enabled:true}).unwrap();
+            let id=decoder.child.as_ref().unwrap().id().unwrap();
+            decoder.close().await;
+            assert!(decoder.tasks.is_empty());assert!(decoder.child.is_none());
+            assert_eq!(unsafe{libc::kill(id as i32,0)},-1);
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(),Some(libc::ESRCH));
+            decoder.close().await;
         }
     }
 }
