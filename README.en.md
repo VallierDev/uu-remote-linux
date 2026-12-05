@@ -758,8 +758,9 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
 - Desktop offers H.264 / H.265; the host chooses the codec. `UU_VIEWER_CODEC=h264` limits both SDP and decoder capabilities to H.264.
   The default request stays 4:2:0; `UU_VIEWER_CHROMA=444` requests true color (4:4:4) after CONTROL opens. The host may fall back to
   4:2:0, as reported by CaptureSettingSync. FFmpeg converts either chroma format to RGB24 for display.
-- Frames are decoded at the host's native resolution and scaled to the window with linear filtering; a host resolution
-  change restarts the decoder. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
+- Frames are decoded at the host's native resolution and scaled to the window with linear filtering. Each frame carries
+  its actual dimensions, so resolution changes preserve decoder parameters and reference pictures instead of freezing
+  after the first picture. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
 
 The SDL remote desktop window disables local IME text composition and forwards physical keys; use the remote host’s input method and its language toggle (for example, Shift) to enter Chinese.
 
