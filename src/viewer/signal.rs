@@ -48,9 +48,7 @@ impl Signal {
             loop {
                 match self.packet().await? {
                     Packet::Ack(ack,value) if ack==id=> {
-                        let a=value.as_array().ok_or("Invalid control acknowledgement")?;
-                        if a.len()!=2 || a[0].as_str()!=Some("success") || !a[1].is_object() {return Err("Control refused or malformed acknowledgement".into())}
-                        return Ok(a[1].clone());
+                        return control_ack(&value);
                     }
                     Packet::Event(value)=> {
                         if self.pending.len()>=64 {return Err("Too many pre-control signaling events".into())}
@@ -134,3 +132,42 @@ impl Signal {
     pub async fn close(&mut self) {let _=self.ws.close(None).await;}
 }
 enum Packet { Ack(u64,Value), Event(Value) }
+
+// Control acknowledgement: ["success", {...}] or a structured refusal ["fail", {"code": N, "msg": "..."}]
+// (reported: 900005 / multi_channel_denied when the account already has another active remote session).
+fn control_ack(value:&Value)->Result<Value,String> {
+    let a=value.as_array().ok_or("Invalid control acknowledgement")?;
+    if a.len()==2 && a[0].as_str()==Some("success") && a[1].is_object() {return Ok(a[1].clone())}
+    if a.len()==2 && a[0].as_str()==Some("fail") {
+        if let Some(code)=a[1].get("code").and_then(Value::as_i64) {
+            if code==900005 {
+                return Err(format!("{} (900005)",crate::i18n::s("当前账号已有其他远控会话进行中，免费账号不支持多路同时远控；请先断开其他会话或升级会员",
+                    "This account already has another active remote session; free accounts allow only one at a time. Disconnect it or upgrade")));
+            }
+            // Keep only a short identifier-like msg; anything else is dropped.
+            let msg=a[1].get("msg").and_then(Value::as_str)
+                .filter(|m| !m.is_empty() && m.len()<=64 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'_'));
+            return Err(match msg {
+                Some(m)=>format!("{} (code {code}, {m})",crate::i18n::s("信令服务器拒绝了控制请求","Control refused by signaling server")),
+                None=>format!("{} (code {code})",crate::i18n::s("信令服务器拒绝了控制请求","Control refused by signaling server")),
+            });
+        }
+    }
+    Err("Control refused or malformed acknowledgement".into())
+}
+
+#[cfg(test)]
+mod control_ack_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn success_and_refusals() {
+        assert_eq!(control_ack(&json!(["success",{"a":1}])).unwrap(),json!({"a":1}));
+        assert!(control_ack(&json!(["fail",{"code":900005,"msg":"multi_channel_denied"}])).unwrap_err().contains("900005"));
+        let e=control_ack(&json!(["fail",{"code":123,"msg":"some_reason"}])).unwrap_err();
+        assert!(e.contains("code 123") && e.contains("some_reason"));
+        assert!(!control_ack(&json!(["fail",{"code":7,"msg":"has space/secret"}])).unwrap_err().contains("secret"));
+        assert_eq!(control_ack(&json!(["fail",{}])).unwrap_err(),"Control refused or malformed acknowledgement");
+        assert!(control_ack(&json!({})).is_err());
+    }
+}
