@@ -79,7 +79,7 @@ static gboolean snapshot(GtkWidget *w, const char *path) {
 }
 
 static const char *output;
-static int expected_mode, stage;
+static int original_mode, expected_mode, stage;
 #if defined(UI_VIEWER)
 static void verify_badge(void) {
     for (int i = 0; i < 2; i++) {
@@ -94,6 +94,91 @@ static void verify_badge(void) {
         g_assert_cmpfloat_with_epsilon(actual.blue, expected.blue, 0.005);
     }
 }
+static void find_visible_close_button(GtkWidget *widget, gpointer data) {
+    gboolean *found = data;
+    if (GTK_IS_BUTTON(widget) && gtk_widget_get_mapped(widget)
+            && gtk_style_context_has_class(gtk_widget_get_style_context(widget), "close"))
+        *found = TRUE;
+    else if (!*found && GTK_IS_CONTAINER(widget))
+        gtk_container_forall(GTK_CONTAINER(widget), find_visible_close_button, found);
+}
+static void verify_settings_titlebar(void) {
+    GtkWidget *bar = gtk_window_get_titlebar(GTK_WINDOW(settings_window));
+    g_assert_true(GTK_IS_HEADER_BAR(bar));
+    g_assert_true(gtk_widget_get_mapped(bar));
+    gboolean close_button_mapped = FALSE;
+    gtk_container_forall(GTK_CONTAINER(bar), find_visible_close_button, &close_button_mapped);
+    g_assert_true(close_button_mapped);
+}
+static void verify_local_cards(void) {
+    char command[200];
+
+    show_page("all", L("全部设备", "All devices"));
+    uu_viewer_ui_set_devices("");
+    apply_devices(NULL);
+    g_assert_true(gtk_widget_get_parent(all_nav) == device_list);
+    g_assert_true(gtk_list_box_get_selected_row(GTK_LIST_BOX(device_list)) == GTK_LIST_BOX_ROW(all_nav));
+    g_assert_true(gtk_widget_get_visible(all_local.box));
+    g_assert_false(gtk_widget_is_ancestor(all_local.box, all_box));
+    g_assert_false(gtk_widget_get_visible(all_local.info));
+    g_assert_null(gtk_container_get_children(GTK_CONTAINER(all_box)));
+
+    uu_viewer_ui_set_devices("local\tLocal workstation\t1\t1\t1\n"
+        "remote\tRemote workstation\t1\t1\t0\n");
+    apply_devices(NULL);
+    GList *cards = gtk_container_get_children(GTK_CONTAINER(all_box));
+    g_assert_cmpuint(g_list_length(cards), ==, 2); // Group heading and one remote device.
+    g_list_free(cards);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(all_local.alias)), ==, "Local workstation");
+    g_assert_true(gtk_widget_get_visible(all_local.info));
+
+    uu_viewer_ui_set_local_host(1);
+    local_host_idle(NULL);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(all_local.action)), ==,
+        L("打开主机窗口", "Open host window"));
+    while (uu_viewer_ui_take_command(command, sizeof command))
+        g_assert_cmpstr(command, ==, "host-status");
+    gtk_button_clicked(GTK_BUTTON(all_local.action));
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "host-open");
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    logged_in = 0;
+    show_page("assist", L("远程协助", "Remote assistance"));
+    g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(stack)), ==, "assist");
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "host-status");
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(assist_local.action)), ==,
+        L("打开主机窗口", "Open host window"));
+    g_assert_true(gtk_widget_get_visible(assist_local.help));
+
+    uu_viewer_ui_set_local_host(0);
+    local_host_idle(NULL);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(assist_local.action)), ==,
+        L("前往设置", "Open settings"));
+    g_assert_false(gtk_widget_get_visible(assist_local.help));
+    gtk_widget_hide(settings_window);
+    gtk_button_clicked(GTK_BUTTON(assist_local.action));
+    g_assert_true(gtk_widget_get_visible(settings_window));
+    g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
+    verify_settings_titlebar();
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_local_host(2);
+    local_host_idle(NULL);
+    g_assert_false(gtk_widget_get_visible(assist_local.action));
+
+    uu_viewer_ui_set_local_host(3);
+    local_host_idle(NULL);
+    g_assert_false(gtk_widget_get_visible(assist_local.action));
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_host(1);
+    host_idle(NULL);
+    g_assert_true(gtk_switch_get_active(GTK_SWITCH(host_switch)));
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+}
+
 #endif
 static gboolean verify(gpointer unused) {
     (void)unused;
@@ -101,7 +186,10 @@ static gboolean verify(gpointer unused) {
         g_assert_null(appearance_combo(window)); // Appearance belongs in Settings.
         if (!snapshot(window, output)) return G_SOURCE_CONTINUE;
 #if defined(UI_VIEWER)
-        open_settings();
+        open_settings_at("security");
+        g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
+        verify_settings_titlebar();
+        gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), "general");
 #else
         GtkWidget *button = settings_button(window);
         g_assert_nonnull(button);
@@ -110,6 +198,16 @@ static gboolean verify(gpointer unused) {
         stage++;
         return G_SOURCE_CONTINUE;
     }
+#if defined(UI_VIEWER)
+    if (stage == 3) {
+        char *path = g_strconcat(output, ".assist.png", NULL);
+        gboolean painted = snapshot(window, path);
+        g_free(path);
+        if (!painted) return G_SOURCE_CONTINUE;
+        gtk_main_quit();
+        return G_SOURCE_REMOVE;
+    }
+#endif
     GList *windows = gtk_window_list_toplevels();
     GtkWidget *combo = NULL, *settings = NULL;
     for (GList *w = windows; w && !combo; w = w->next) {
@@ -126,7 +224,7 @@ static gboolean verify(gpointer unused) {
 #if defined(UI_VIEWER)
         verify_badge();
 #endif
-        expected_mode = expected_mode == 2 ? 1 : 2;
+        expected_mode = original_mode == 2 ? 1 : 2;
         gtk_combo_box_set_active(GTK_COMBO_BOX(combo), expected_mode);
         stage++;
         return G_SOURCE_CONTINUE;
@@ -136,6 +234,7 @@ static gboolean verify(gpointer unused) {
     g_assert_cmpint(dark, ==, expected_mode == 2);
 #if defined(UI_VIEWER)
     verify_badge();
+    verify_local_cards();
 #endif
     char *path = g_build_filename(g_get_user_config_dir(), "uuremote", "theme", NULL), *saved = NULL;
     g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
@@ -145,13 +244,27 @@ static gboolean verify(gpointer unused) {
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0);
     g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, NULL);
     g_assert_false(dark);
+#if defined(UI_VIEWER)
+    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), original_mode);
+    gtk_widget_hide(settings_window);
+    uu_viewer_ui_set_devices("");
+    apply_devices(NULL);
+    apply_login(NULL);
+    GtkListBox *assist_nav = GTK_LIST_BOX(assist_list);
+    gtk_list_box_select_row(assist_nav, gtk_list_box_get_row_at_index(assist_nav, 0));
+    uu_viewer_ui_set_local_host(LOCAL_HOST_RUNNING);
+    local_host_idle(NULL);
+    stage++;
+    return G_SOURCE_CONTINUE;
+#else
     gtk_main_quit();
     return G_SOURCE_REMOVE;
+#endif
 }
 
 int main(int argc, char **argv) {
     g_assert_cmpint(argc, >=, 3);
-    output = argv[1]; expected_mode = atoi(argv[2]);
+    output = argv[1]; expected_mode = original_mode = atoi(argv[2]);
     gtk_init(NULL, NULL);
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_timeout_add(400, verify, NULL);
@@ -160,7 +273,10 @@ int main(int argc, char **argv) {
     build_window();
     gtk_main();
 #elif defined(UI_VIEWER)
-    uu_viewer_ui_set_devices("demo-workstation\tWorkstation\t1\t1\t0\ndemo-laptop\tLaptop\t4\t0\t0\n");
+    uu_viewer_ui_set_devices("demo-workstation\tWorkstation\t1\t1\t0\n"
+        "demo-laptop\tLaptop\t4\t0\t0\n"
+        "local\tLocal workstation\t1\t1\t1\n");
+    uu_viewer_ui_set_local_host(1);
     logged_in = 1;
     g_idle_add(apply_devices, NULL);
     g_idle_add(apply_login, NULL);

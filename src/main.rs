@@ -17,6 +17,7 @@ mod wayland;
 mod auth;
 mod assist;
 mod config;
+mod host_show;
 mod env_conf;
 mod i18n;
 mod login;
@@ -166,43 +167,23 @@ fn set_video_pref() -> Result<(), Box<dyn std::error::Error>> {
     let codec = match selection.codec_pref { video_select::CodecPref::Auto => "auto", video_select::CodecPref::H264 => "h264", video_select::CodecPref::H265 => "h265" };
     println!("encoder={:?} source={} codec_pref={codec} source={}", selection.encoder, video_select::encoder_source_label(selection.encoder_source), video_select::source_label(selection.codec_source));
     // Both subcommands wake the host. Encoder changes restart live desktop streams; codec changes are logged only.
-    match notify_host(libc::SIGUSR2) {
-        Ok(()) => println!("notified the running host"),
-        Err(_) => println!(
+    let notified = std::env::current_exe().is_ok_and(|exe| {
+        matches!(
+            host_show::signal(&exe, host_show::BinaryMatch::Exact, nix::sys::signal::Signal::SIGUSR2),
+            Ok(host_show::Outcome::Sent)
+        )
+    });
+    if notified {
+        println!("notified the running host");
+    } else {
+        println!(
             "host not running, or the running host is not this binary: takes effect the next time a desktop connection starts, or after restarting the service"
-        ),
+        );
     }
     if which == "set-codec" {
         println!("takes effect the next time a desktop connection starts");
     }
     Ok(())
-}
-
-/// Signal the host recorded in host.pid only when `/proc/<pid>/exe` is exactly
-/// `canonicalize(current_exe())`. A filename match is not enough: an older host
-/// has no SIGUSR2 handler, and the default action terminates the process.
-/// A replaced binary reads back as `… (deleted)` and does not match.
-fn notify_host(signal: i32) -> Result<(), ()> {
-    let pid = std::fs::read_to_string(host_pid_path())
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .filter(|p| *p > 1)
-        .ok_or(())?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| ())?;
-    let own = std::fs::canonicalize(std::env::current_exe().map_err(|_| ())?).map_err(|_| ())?;
-    if !same_host_binary(&exe, &own) {
-        return Err(());
-    }
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(())
-    }
-}
-
-/// `/proc/<pid>/exe` must equal the canonical path of this binary. A trailing ` (deleted)` does not match.
-fn same_host_binary(proc_exe: &std::path::Path, own: &std::path::Path) -> bool {
-    proc_exe == own
 }
 
 /// Explicit command words for set-encoder / set-codec. Empty and whitespace are illegal.
@@ -265,25 +246,11 @@ mod cli_exit_tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::env::set_var("UU_CONFIG", dir.join("config.json"));
             assert!(super::install_host_signals(None));
-            let pid = std::fs::read_to_string(super::host_pid_path()).unwrap();
+            let pid = std::fs::read_to_string(super::host_show::pid_path()).unwrap();
             assert_eq!(pid.trim(), std::process::id().to_string());
             std::env::remove_var("UU_CONFIG");
             let _ = std::fs::remove_dir_all(&dir);
         });
-    }
-
-    #[test]
-    fn sigusr2_requires_the_same_canonical_binary() {
-        let own = std::path::Path::new("/home/user/.local/bin/uuremote-server");
-        assert!(super::same_host_binary(own, own));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/tmp/unpack/uuremote-server"),
-            own
-        ));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/home/user/.local/bin/uuremote-server (deleted)"),
-            own
-        ));
     }
 }
 /// SIGUSR1 (`uuremote-server show`) opens the host window.
@@ -324,12 +291,11 @@ fn present_on_usr1(ui: std::sync::Arc<assist::LocalUi>) {
     let _ = install_host_signals(Some(ui));
 }
 
-fn host_pid_path() -> std::path::PathBuf { config::path().with_file_name("host.pid") }
 /// Lets `uuremote-server show` find this host service to open its window (SIGUSR1).
 fn write_host_pid() {
     use std::os::unix::fs::OpenOptionsExt;
     use std::io::Write;
-    let path = host_pid_path();
+    let path = host_show::pid_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
         let _ = write!(f, "{}", std::process::id());
@@ -367,32 +333,37 @@ mod show_unit_tests {
 /// `uuremote-server show` (desktop launcher): open the running host's window, or start the host in the
 /// foreground with its window when none runs (e.g. no systemd unit installed yet).
 fn show_running_host() -> Result<(), Box<dyn std::error::Error>> {
-    let running = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1)
-        .filter(|pid| {
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            let own = std::env::current_exe().ok();
-            exe.is_some() && exe.as_ref().and_then(|p| p.file_name()) == own.as_ref().and_then(|p| p.file_name())
-        });
-    if let Some(pid) = running {
-        if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+    let exe = std::env::current_exe()?;
+    let present = || {
+        matches!(
+            host_show::try_open(&exe, host_show::BinaryMatch::Name),
+            Ok(host_show::Outcome::Sent)
+        )
+    };
+    if present() {
+        return Ok(());
     }
+
     // Stopped from the tray but installed as a user service: start the service (not a second,
     // unmanaged host), wait for it to publish its pid, then ask it to show the window.
     let unit = std::env::var("UU_SERVICE_UNIT").unwrap_or_else(|_| "uuremote-native.service".into());
     let installed = std::process::Command::new("systemctl").args(["--user", "cat", &unit])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let pid_path = host_show::pid_path();
     if installed && std::process::Command::new("systemctl").args(["--user", "start", &unit]).status().is_ok_and(|s| s.success()) {
-        let before = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok();
+        let before = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok();
         for attempt in 0..60 {
             // `systemctl start` also returns 0 when the unit is skipped by a Condition or keeps
             // crashing under Restart=; report that instead of waiting 30 s for a pid (#62).
             if let Some(reason) = unit_not_running(&unit, attempt >= 2) { return Err(reason.into()); }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let fresh = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
-            let pid = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok());
-            if let (true, Some(pid)) = (fresh, pid) {
-                std::thread::sleep(std::time::Duration::from_millis(500)); // signal handler installed right after the pid
-                if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+            let fresh = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
+            if fresh {
+                // The process can publish its PID before the assist window is attached.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if present() {
+                    return Ok(());
+                }
             }
         }
         return Err(format!("{unit} is running but did not open its window within 30 s; check `journalctl --user -u {unit}`").into());
