@@ -294,7 +294,7 @@ static void on_more(GtkButton *b, gpointer d) { (void)b; (void)d; on_info(NULL, 
 // Local cards live outside the cloud device list and share the Rust host status.
 enum { LOCAL_HOST_CHECKING = -1, LOCAL_HOST_STOPPED, LOCAL_HOST_RUNNING,
        LOCAL_HOST_UNAVAILABLE, LOCAL_HOST_UNMANAGED };
-typedef struct { GtkWidget *box, *alias, *status, *action, *info; } LocalCard;
+typedef struct { GtkWidget *box, *alias, *status, *action, *info, *help; } LocalCard;
 static LocalCard all_local, assist_local;
 static atomic_int next_local_host = LOCAL_HOST_CHECKING;
 static int local_host_state = LOCAL_HOST_CHECKING;
@@ -342,6 +342,7 @@ static void update_local_host(const LocalCard *card) {
     gtk_label_set_text(GTK_LABEL(card->status), status);
     if (action) gtk_button_set_label(GTK_BUTTON(card->action), action);
     gtk_widget_set_visible(card->action, action != NULL);
+    if (card->help) gtk_widget_set_visible(card->help, local_host_state == LOCAL_HOST_RUNNING);
 }
 static gboolean local_host_idle(gpointer d) {
     (void)d;
@@ -354,7 +355,7 @@ void uu_viewer_ui_set_local_host(int state) {
     atomic_store(&next_local_host, state);
     g_idle_add(local_host_idle, NULL);
 }
-static GtkWidget *local_card(LocalCard *card) {
+static GtkWidget *local_card(LocalCard *card, const char *help) {
     card->box = hbox(14);
     add_class(card->box, "card");
     GtkWidget *image = icon("computer-symbolic", 24), *text = vbox(4), *heading = hbox(8);
@@ -368,6 +369,11 @@ static GtkWidget *local_card(LocalCard *card) {
     gtk_box_pack_start(GTK_BOX(text), heading, FALSE, FALSE, 0);
     card->status = label("", "hint");
     gtk_box_pack_start(GTK_BOX(text), card->status, FALSE, FALSE, 0);
+    if (help) {
+        card->help = label(help, "hint");
+        gtk_widget_set_no_show_all(card->help, TRUE);
+        gtk_box_pack_start(GTK_BOX(text), card->help, FALSE, FALSE, 0);
+    }
     gtk_box_pack_start(GTK_BOX(card->box), text, TRUE, TRUE, 0);
 
     card->action = button("", "secondary");
@@ -399,9 +405,11 @@ static gboolean apply_devices(gpointer d) {
         if (devices[i].current) snprintf(local_name, sizeof local_name, "%s", devices[i].name);
         else remote_count++;
     }
-    char group[64];
-    snprintf(group, sizeof group, L("其他电脑（%d）", "Other computers (%d)"), remote_count);
-    gtk_box_pack_start(GTK_BOX(all_box), label(group, "group"), FALSE, FALSE, 8);
+    if (remote_count > 0) {
+        char group[64];
+        snprintf(group, sizeof group, L("其他电脑（%d）", "Other computers (%d)"), remote_count);
+        gtk_box_pack_start(GTK_BOX(all_box), label(group, "group"), FALSE, FALSE, 8);
+    }
     for (int i = 0; i < device_count; i++) {
         if (devices[i].current) continue;
         GtkWidget *row = gtk_list_box_row_new(), *line = hbox(8);
@@ -516,7 +524,7 @@ static GtkWidget *build_device(void) {
 static void close_banner(GtkButton *b, gpointer d) { (void)b; (void)d; banner_closed = 1; gtk_widget_hide(banner); }
 static GtkWidget *build_all(void) {
     GtkWidget *page = vbox(12); gtk_container_set_border_width(GTK_CONTAINER(page), 26);
-    gtk_box_pack_start(GTK_BOX(page), local_card(&all_local), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), local_card(&all_local, NULL), FALSE, FALSE, 0);
     banner = hbox(10); add_class(banner, "banner");
     GtkWidget *text = vbox(4);
     gtk_box_pack_start(GTK_BOX(text), label(L("ⓘ  添加你的其他设备", "ⓘ  Add your other devices"), "group"), FALSE, FALSE, 0);
@@ -550,14 +558,16 @@ static void on_assist_connect(GtkButton *b, gpointer entry) {
 }
 static GtkWidget *build_assist(void) {
     GtkWidget *page = vbox(20); gtk_container_set_border_width(GTK_CONTAINER(page), 26);
-    gtk_box_pack_start(GTK_BOX(page), local_card(&assist_local), FALSE, FALSE, 0);
+    const char *host_help = L("设备 ID 与验证码可在主机窗口查看。",
+                              "View your device ID and verification code in the host window.");
+    gtk_box_pack_start(GTK_BOX(page), local_card(&assist_local, host_help), FALSE, FALSE, 0);
     GtkWidget *peer = vbox(12); add_class(peer, "card");
     gtk_box_pack_start(GTK_BOX(peer), label(L("远控伙伴设备", "Control a partner's device"), "h2"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(peer), label(L("通过其他设备的【设备 ID】及【设备验证码】启动远程控制", "Start remote control with another device's [Device ID] and [Verification code]"), "hint"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(peer), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(peer), label(L("伙伴的设备 ID", "Partner's device ID"), "devname"), FALSE, FALSE, 0);
     GtkWidget *row = hbox(20), *entry = gtk_entry_new(); gtk_entry_set_placeholder_text(GTK_ENTRY(entry), L("请输入设备 ID", "Enter device ID")); gtk_widget_set_size_request(entry, 320, -1);
-    GtkWidget *code = gtk_entry_new(); gtk_entry_set_placeholder_text(GTK_ENTRY(code), L("请输入设备验证码", "Enter verification code"));
+    GtkWidget *code = gtk_entry_new(); gtk_entry_set_placeholder_text(GTK_ENTRY(code), L("请输入设备验证码", "Verification code"));
     gtk_entry_set_visibility(GTK_ENTRY(code), FALSE);
     gtk_entry_set_input_purpose(GTK_ENTRY(code), GTK_INPUT_PURPOSE_PASSWORD);
     gtk_entry_set_max_length(GTK_ENTRY(entry), 64); gtk_entry_set_max_length(GTK_ENTRY(code), 64);
@@ -739,12 +749,15 @@ static void build_settings(void) {
     gtk_stack_add_titled(GTK_STACK(tabs), network, "network", L("网络", "Network"));
     gtk_box_pack_start(GTK_BOX(root), tabs, TRUE, TRUE, 0);
     gtk_container_add(GTK_CONTAINER(settings_window), root);
-    gtk_widget_show_all(root);
 }
 static void open_settings_at(const char *page) {
-    if (!settings_window) build_settings();
+    gboolean created = !settings_window;
+    if (created) build_settings();
     refresh_account();
+    // GtkStack can only select a visible page. Prepare the content before mapping the window.
+    if (created) gtk_widget_show_all(gtk_bin_get_child(GTK_BIN(settings_window)));
     if (page) gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), page);
+    if (created) gtk_widget_show_all(settings_window);
     gtk_window_present(GTK_WINDOW(settings_window));
 }
 static void confirm_logout(void) {

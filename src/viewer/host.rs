@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const UNIT: &str = "uuremote-native.service";
-/// `UU_VIEWER_HOST=0` leaves the host service alone.
+/// `UU_VIEWER_HOST=0` opts out of account-triggered restarts and local-card actions.
 pub fn managed() -> bool { std::env::var("UU_VIEWER_HOST").as_deref() != Ok("0") }
 fn systemctl(args: &[&str]) -> bool {
     Command::new("systemctl").arg("--user").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -71,6 +71,40 @@ pub fn disable() -> Result<(), String> {
 }
 
 #[cfg(test)] mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_card_uses_process_identity_and_respects_management_opt_out() {
+        use super::{local_state, LocalHostState};
+        let _lock = crate::config::test_env_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("uu-local-host-state-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let saved = ["UU_CONFIG", "UU_VIEWER_HOST"].map(|name| (name, std::env::var_os(name)));
+
+        std::env::set_var("UU_CONFIG", dir.join("config.json"));
+        std::env::set_var("UU_VIEWER_HOST", "1");
+        let stopped = local_state(&exe, false);
+        let unavailable = local_state(&exe, true);
+        std::fs::write(dir.join("host.pid"), std::process::id().to_string()).unwrap();
+        let running = local_state(&exe, false);
+        std::env::set_var("UU_VIEWER_HOST", "0");
+        let unmanaged = local_state(&exe, true);
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        std::fs::remove_file(dir.join("host.pid")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert!(matches!(stopped, LocalHostState::Stopped));
+        assert!(matches!(unavailable, LocalHostState::Unavailable));
+        assert!(matches!(running, LocalHostState::Running));
+        assert!(matches!(unmanaged, LocalHostState::Unmanaged));
+    }
+
     #[test] fn unit_runs_the_given_server(){
         let text=super::unit_text(std::path::Path::new("/opt/uu/uuremote-server"));
         assert!(text.contains("ExecStart=/opt/uu/uuremote-server\n"));assert!(text.contains("WantedBy=graphical-session.target"));

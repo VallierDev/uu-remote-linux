@@ -1,7 +1,7 @@
 #!/bin/sh
 # Requires a C compiler, GTK3/X11 development headers, Xvfb and xauth.
 # Run: xvfb-run -a -s '-screen 0 1600x1200x24' sh tests/gtk-ui-smoke.sh /tmp/gtk-ui-previews
-# Optional output directory retains synthetic main/settings screenshots; no account or QR is used.
+# Optional output directory retains synthetic main/settings/assistance screenshots; no account or QR is used.
 # Checks 5 window types in Chinese/English with System/Light/Dark and settings persistence.
 set -eu
 cd "$(dirname "$0")/.."
