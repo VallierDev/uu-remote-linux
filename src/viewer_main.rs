@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 #[path = "auth.rs"] mod auth;
 #[path = "config.rs"] mod config;
+#[cfg(uu_gtk)] mod host_show;
 #[path = "i18n.rs"] mod i18n;
 #[path = "protocol.rs"] mod protocol;
 mod ws_transport;

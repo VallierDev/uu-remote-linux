@@ -14,8 +14,18 @@ extern "C" {
     fn uu_viewer_ui_confirm_replace() -> c_int;
     fn uu_viewer_ui_toast(text: *const c_char);
     fn uu_viewer_ui_set_host(active: c_int);
+    fn uu_viewer_ui_set_local_host(state: c_int);
 }
 fn toast(text: &str) { let t = c(text); unsafe { uu_viewer_ui_toast(t.as_ptr()) } }
+
+fn refresh_host_status(server: &std::path::Path) {
+    let service_active = super::host::active();
+    let local_state = super::host::local_state(server, service_active);
+    unsafe {
+        uu_viewer_ui_set_host(service_active.into());
+        uu_viewer_ui_set_local_host(local_state as c_int);
+    }
+}
 
 /// Runs one session child; on failure shows its last error line (log lines start with '[').
 fn watch_session(mut child: tokio::process::Child, mut cancel: tokio::sync::oneshot::Receiver<()>, success: Option<&'static str>) -> tokio::task::JoinHandle<()> {
@@ -79,17 +89,20 @@ pub fn device_rows(devices: &[Value], current: Option<&str>) -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     devices.iter().filter_map(|d| {
         let id = d.get("device_id")?.as_str()?;
-        let name = d.get("alias").and_then(Value::as_str).unwrap_or(id);
+        let is_local = current == Some(id);
+        let name = d.get("alias").and_then(Value::as_str).filter(|name| !name.trim().is_empty())
+            .or((!is_local).then_some(id))?;
         let platform = d.get("platform").and_then(Value::as_i64).unwrap_or(0);
         let online = d.get("status").and_then(Value::as_str) == Some("CONNECTED");
         let thumb = super::thumbs::existing(id).map(|p| clean(&p.to_string_lossy())).unwrap_or_default();
-        Some(format!("{}\t{}\t{}\t{}\t{}\t{}\n", clean(id), clean(name), platform, online as u8, (current == Some(id)) as u8, thumb))
+        Some(format!("{}\t{}\t{}\t{}\t{}\t{}\n", clean(id), clean(name), platform, online as u8, is_local as u8, thumb))
     }).collect()
 }
 
 pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, String>) -> Result<(), String> {
     if unsafe { uu_viewer_ui_start() } != 0 { return Err("Cannot open the window (GTK3 and a graphical session are required)".into()); }
     let exe = std::env::current_exe().map_err(|_| "Cannot locate executable")?;
+    let server = exe.with_file_name("uuremote-server");
     let qr = std::env::temp_dir().join(format!("uu-viewer-qr-{}.png", std::process::id()));
     let mut login: Option<tokio::process::Child> = None;
     let mut qr_seen: Option<SystemTime> = None;
@@ -99,7 +112,7 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
     // Account token seen last; a new sign-in restarts a host the user turned on.
     let mut host_token: Option<String> = None;
     let mut just_logged_in = false;
-    unsafe { uu_viewer_ui_set_host(super::host::active().into()) }
+    let mut next_host_refresh = Instant::now();
     let refresh = |creds: &crate::auth::Credentials| {
         let api = super::api::Api::new(crate::auth::UUAuthClient::new(creds.clone()), creds.api_base());
         async move { api.device_list().await }
@@ -107,6 +120,10 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
     loop {
         if unsafe { uu_viewer_ui_closed() } != 0 { break; }
         sessions.retain(|_,s| !s.task.is_finished());
+        if Instant::now() >= next_host_refresh {
+            refresh_host_status(&server);
+            next_host_refresh = Instant::now() + Duration::from_secs(30);
+        }
         if let Some(child) = login.as_mut() {
             if let Ok(meta) = std::fs::metadata(&qr) {
                 if meta.modified().ok() != qr_seen { qr_seen = meta.modified().ok(); set_login(false, &qr.to_string_lossy(), crate::i18n::s("请用手机扫码并确认","Scan with your phone and confirm"), ""); }
@@ -126,14 +143,16 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                                 Ok(()) => toast(crate::i18n::s("本机已上线，可在你的其他设备上远程控制","This computer is online; control it from your other devices")),
                                 Err(e) => log::warn!("Host service not restarted: {e}"),
                             }
-                            unsafe { uu_viewer_ui_set_host(super::host::active().into()) }
+                            refresh_host_status(&server);
                         }
                         host_token = Some(creds.token.clone());
                     }
                     match refresh(&creds).await {
                         Ok(data) => {
                             let list = data.get("my_binded_devices").and_then(Value::as_array).cloned().unwrap_or_default();
-                            let current = data.pointer("/current_device/device_id").and_then(Value::as_str);
+                            let current = data.pointer("/current_device/device_id").and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .or_else(|| (!creds.device_id.is_empty()).then_some(creds.device_id.as_str()));
                             names = list.iter().filter_map(|d| Some((d.get("device_id")?.as_str()?.to_owned(),
                                 d.get("alias").and_then(Value::as_str).unwrap_or_else(|| crate::i18n::s("远端设备","Remote device")).to_owned()))).collect();
                             let rows = c(&device_rows(&list, current)); unsafe { uu_viewer_ui_set_devices(rows.as_ptr()) }
@@ -157,10 +176,31 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                     let _ = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).exec();
                     toast(crate::i18n::s("请重新启动控制端以切换语言","Restart the viewer to switch the language"));
                 }
-                ["host", state] => {
+                ["host-status"] => refresh_host_status(&server),
+                ["host-open"] => {
+                    use crate::host_show::{self, BinaryMatch, Outcome};
+                    if super::host::managed() {
+                        match host_show::try_open(&server, BinaryMatch::Exact) {
+                            Ok(Outcome::Sent) => {}
+                            Ok(Outcome::NotRunning) => toast(crate::i18n::s(
+                                "本机主机窗口当前不可用", "The local host window is currently unavailable",
+                            )),
+                            Err(error) => {
+                                log::warn!("Cannot signal the local host: {:?}", error.kind());
+                                toast(crate::i18n::s("无法打开本机主机窗口", "Could not open the local host window"));
+                            }
+                        }
+                    }
+                    refresh_host_status(&server);
+                }
+                ["host", state @ ("on" | "off")] => {
                     let result = if *state == "on" { super::host::enable(&exe) } else { super::host::disable() };
-                    if let Err(e) = result { toast(&crate::tr!("本机被控设置失败：{e}","Could not change hosting: {e}")); }
-                    unsafe { uu_viewer_ui_set_host(super::host::active().into()) }
+                    match result {
+                        Ok(()) if *state == "on" => next_host_refresh = Instant::now() + Duration::from_secs(1),
+                        Ok(()) => {}
+                        Err(e) => toast(&crate::tr!("本机被控设置失败：{e}","Could not change hosting: {e}")),
+                    }
+                    refresh_host_status(&server);
                 }
                 ["logout"] => {
                     // Sign out locally: drop the account token, keep the device identity.
@@ -175,8 +215,7 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                     next_refresh = Instant::now() + Duration::from_secs(3600);
                 }
                 ["login"] if login.is_none() => {
-                    let server = exe.with_file_name("uuremote-server");
-                    login = tokio::process::Command::new(server).args(["login", "--no-gui"])
+                    login = tokio::process::Command::new(&server).args(["login", "--no-gui"])
                         .env("UU_LOGIN_QR_PNG", &qr).stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
                         .kill_on_drop(true).spawn().ok();
@@ -249,9 +288,18 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
     #[test] fn device_rows_flatten_names_and_mark_online() {
         let rows = super::device_rows(&[
             serde_json::json!({"device_id":"d1","alias":"a\tb","platform":4,"status":"CONNECTED"}),
-            serde_json::json!({"device_id":"d2","platform":1,"status":"DISCONNECTED"}),
+            serde_json::json!({"device_id":"d2","alias":"local host","platform":1,"status":"DISCONNECTED"}),
             serde_json::json!({"alias":"no id"}),
         ], Some("d2"));
-        assert_eq!(rows, "d1\ta b\t4\t1\t0\t\nd2\td2\t1\t0\t1\t\n");
+        assert_eq!(rows, "d1\ta b\t4\t1\t0\t\nd2\tlocal host\t1\t0\t1\t\n");
     }
+    #[test]
+    fn local_row_without_an_alias_uses_the_fixed_card() {
+        let rows = super::device_rows(&[
+            serde_json::json!({"device_id":"local","alias":""}),
+            serde_json::json!({"device_id":"remote"}),
+        ], Some("local"));
+        assert_eq!(rows, "remote\tremote\t0\t0\t0\t\n");
+    }
+
 }

@@ -94,6 +94,71 @@ static void verify_badge(void) {
         g_assert_cmpfloat_with_epsilon(actual.blue, expected.blue, 0.005);
     }
 }
+static void verify_local_cards(void) {
+    char command[200];
+
+    show_page("all", L("全部设备", "All devices"));
+    uu_viewer_ui_set_devices("");
+    apply_devices(NULL);
+    g_assert_true(gtk_widget_get_parent(all_nav) == device_list);
+    g_assert_true(gtk_list_box_get_selected_row(GTK_LIST_BOX(device_list)) == GTK_LIST_BOX_ROW(all_nav));
+    g_assert_true(gtk_widget_get_visible(all_local.box));
+    g_assert_false(gtk_widget_is_ancestor(all_local.box, all_box));
+    g_assert_false(gtk_widget_get_visible(all_local.info));
+
+    uu_viewer_ui_set_devices("local\tLocal workstation\t1\t1\t1\n"
+        "remote\tRemote workstation\t1\t1\t0\n");
+    apply_devices(NULL);
+    GList *cards = gtk_container_get_children(GTK_CONTAINER(all_box));
+    g_assert_cmpuint(g_list_length(cards), ==, 2); // Group heading and one remote device.
+    g_list_free(cards);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(all_local.alias)), ==, "Local workstation");
+    g_assert_true(gtk_widget_get_visible(all_local.info));
+
+    uu_viewer_ui_set_local_host(1);
+    local_host_idle(NULL);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(all_local.action)), ==,
+        L("打开主机窗口", "Open host window"));
+    while (uu_viewer_ui_take_command(command, sizeof command))
+        g_assert_cmpstr(command, ==, "host-status");
+    gtk_button_clicked(GTK_BUTTON(all_local.action));
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "host-open");
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    logged_in = 0;
+    show_page("assist", L("远程协助", "Remote assistance"));
+    g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(stack)), ==, "assist");
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "host-status");
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(assist_local.action)), ==,
+        L("打开主机窗口", "Open host window"));
+
+    uu_viewer_ui_set_local_host(0);
+    local_host_idle(NULL);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(assist_local.action)), ==,
+        L("前往设置", "Open settings"));
+    gtk_widget_hide(settings_window);
+    gtk_button_clicked(GTK_BUTTON(assist_local.action));
+    g_assert_true(gtk_widget_get_visible(settings_window));
+    g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_local_host(2);
+    local_host_idle(NULL);
+    g_assert_false(gtk_widget_get_visible(assist_local.action));
+
+    uu_viewer_ui_set_local_host(3);
+    local_host_idle(NULL);
+    g_assert_false(gtk_widget_get_visible(assist_local.action));
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_host(1);
+    host_idle(NULL);
+    g_assert_true(gtk_switch_get_active(GTK_SWITCH(host_switch)));
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+}
+
 #endif
 static gboolean verify(gpointer unused) {
     (void)unused;
@@ -101,7 +166,9 @@ static gboolean verify(gpointer unused) {
         g_assert_null(appearance_combo(window)); // Appearance belongs in Settings.
         if (!snapshot(window, output)) return G_SOURCE_CONTINUE;
 #if defined(UI_VIEWER)
-        open_settings();
+        open_settings_at("security");
+        g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
+        gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), "general");
 #else
         GtkWidget *button = settings_button(window);
         g_assert_nonnull(button);
@@ -136,6 +203,7 @@ static gboolean verify(gpointer unused) {
     g_assert_cmpint(dark, ==, expected_mode == 2);
 #if defined(UI_VIEWER)
     verify_badge();
+    verify_local_cards();
 #endif
     char *path = g_build_filename(g_get_user_config_dir(), "uuremote", "theme", NULL), *saved = NULL;
     g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
@@ -160,7 +228,10 @@ int main(int argc, char **argv) {
     build_window();
     gtk_main();
 #elif defined(UI_VIEWER)
-    uu_viewer_ui_set_devices("demo-workstation\tWorkstation\t1\t1\t0\ndemo-laptop\tLaptop\t4\t0\t0\n");
+    uu_viewer_ui_set_devices("demo-workstation\tWorkstation\t1\t1\t0\n"
+        "demo-laptop\tLaptop\t4\t0\t0\n"
+        "local\tLocal workstation\t1\t1\t1\n");
+    uu_viewer_ui_set_local_host(1);
     logged_in = 1;
     g_idle_add(apply_devices, NULL);
     g_idle_add(apply_login, NULL);

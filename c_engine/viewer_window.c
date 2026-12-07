@@ -51,9 +51,9 @@ static int ui_started, init_state;
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t init_cond = PTHREAD_COND_INITIALIZER;
 
-static GtkWidget *assist_list;
+static GtkWidget *assist_list, *all_nav;
 static GtkWidget *window, *stack, *title_label, *badge, *more_button, *device_list, *my_section, *all_box,
-    *qr_image, *status_label, *toast, *banner, *fav_stack, *settings_window;
+    *qr_image, *status_label, *toast, *banner, *fav_stack, *settings_window, *settings_tabs;
 static int logged_in, selected = -1, banner_closed;
 static char qr_path[512], status_text[256], user_text[128];
 
@@ -172,6 +172,13 @@ static void show_page(const char *name, const char *title) {
     if (!logged_in && need_login) { set_header(L("全部设备", "All devices"), 0); gtk_stack_set_visible_child_name(GTK_STACK(stack), "welcome"); return; }
     set_header(title, 0);
     gtk_stack_set_visible_child_name(GTK_STACK(stack), name);
+    if (!strcmp(name, "all")) {
+        gtk_list_box_unselect_all(GTK_LIST_BOX(assist_list));
+        gtk_list_box_select_row(GTK_LIST_BOX(device_list), GTK_LIST_BOX_ROW(all_nav));
+        push("host-status");
+    } else if (!strcmp(name, "assist")) {
+        push("host-status");
+    }
 }
 // ---- device preview: the last remote picture saved by the desktop window (src/viewer/thumbs.rs) ----
 static GtkWidget *preview_bg;
@@ -241,18 +248,15 @@ static GtkWidget *nav_row(const char *icon, const char *text, const char *kind) 
     g_object_set_data_full(G_OBJECT(row), "kind", g_strdup(kind), g_free);
     return row;
 }
-static void clear(GtkWidget *container) {
+static void clear_except(GtkWidget *container, const GtkWidget *keep) {
     GList *children = gtk_container_get_children(GTK_CONTAINER(container));
-    for (GList *c = children; c; c = c->next) gtk_widget_destroy(c->data);
+    for (GList *c = children; c; c = c->next)
+        if (c->data != keep) gtk_widget_destroy(c->data);
     g_list_free(children);
 }
 
 // ---- device info dialog (设备信息) ----
-static void on_info(GtkButton *b, gpointer index) {
-    (void)b;
-    int i = GPOINTER_TO_INT(index);
-    char name[128] = "";
-    pthread_mutex_lock(&d_lock); if (i >= 0 && i < device_count) snprintf(name, sizeof name, "%s", devices[i].name); pthread_mutex_unlock(&d_lock);
+static void show_device_info(const char *name) {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(L("设备信息", "Device info"), GTK_WINDOW(window), GTK_DIALOG_MODAL, L("完成", "Done"), GTK_RESPONSE_OK, NULL);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog)), *box = vbox(12);
     gtk_container_set_border_width(GTK_CONTAINER(box), 20);
@@ -276,17 +280,130 @@ static void on_info(GtkButton *b, gpointer index) {
     gtk_container_add(GTK_CONTAINER(area), box);
     gtk_widget_show_all(dialog); gtk_dialog_run(GTK_DIALOG(dialog)); gtk_widget_destroy(dialog);
 }
+static void on_info(GtkButton *b, gpointer index) {
+    (void)b;
+    int i = GPOINTER_TO_INT(index);
+    char name[128] = "";
+    pthread_mutex_lock(&d_lock);
+    if (i >= 0 && i < device_count) snprintf(name, sizeof name, "%s", devices[i].name);
+    pthread_mutex_unlock(&d_lock);
+    show_device_info(name);
+}
 static void on_more(GtkButton *b, gpointer d) { (void)b; (void)d; on_info(NULL, GINT_TO_POINTER(selected)); }
+
+// Local cards live outside the cloud device list and share the Rust host status.
+enum { LOCAL_HOST_CHECKING = -1, LOCAL_HOST_STOPPED, LOCAL_HOST_RUNNING,
+       LOCAL_HOST_UNAVAILABLE, LOCAL_HOST_UNMANAGED };
+typedef struct { GtkWidget *box, *alias, *status, *action, *info; } LocalCard;
+static LocalCard all_local, assist_local;
+static atomic_int next_local_host = LOCAL_HOST_CHECKING;
+static int local_host_state = LOCAL_HOST_CHECKING;
+static void open_settings_at(const char *page);
+
+static void on_local_action(GtkButton *b, gpointer d) {
+    (void)b; (void)d;
+    if (local_host_state == LOCAL_HOST_STOPPED) {
+        open_settings_at("security");
+    } else if (local_host_state == LOCAL_HOST_RUNNING && !push("host-open")) {
+        show_toast(L("请求过多，请稍后重试", "Too many requests, try again later"));
+    }
+}
+static void on_local_info(GtkButton *b, gpointer d) {
+    (void)b;
+    const LocalCard *card = d;
+    show_device_info(gtk_label_get_text(GTK_LABEL(card->alias)));
+}
+static void update_local_name(const LocalCard *card, const char *name) {
+    gtk_label_set_text(GTK_LABEL(card->alias), name);
+    gtk_widget_set_visible(card->alias, name[0] != '\0');
+    gtk_widget_set_visible(card->info, name[0] != '\0');
+}
+static void update_local_host(const LocalCard *card) {
+    const char *status, *action = NULL;
+    switch (local_host_state) {
+    case LOCAL_HOST_RUNNING:
+        status = L("被控端运行中", "Host running");
+        action = L("打开主机窗口", "Open host window");
+        break;
+    case LOCAL_HOST_STOPPED:
+        status = L("被控端未启动", "Host stopped");
+        action = L("前往设置", "Open settings");
+        break;
+    case LOCAL_HOST_UNAVAILABLE:
+        status = L("服务运行中，无法访问主机窗口", "Service running, host window unavailable");
+        break;
+    case LOCAL_HOST_UNMANAGED:
+        status = L("主机管理已禁用", "Host management disabled");
+        break;
+    default:
+        status = L("正在检查被控端状态…", "Checking host status…");
+        break;
+    }
+    gtk_label_set_text(GTK_LABEL(card->status), status);
+    if (action) gtk_button_set_label(GTK_BUTTON(card->action), action);
+    gtk_widget_set_visible(card->action, action != NULL);
+}
+static gboolean local_host_idle(gpointer d) {
+    (void)d;
+    local_host_state = atomic_load(&next_local_host);
+    update_local_host(&all_local);
+    update_local_host(&assist_local);
+    return G_SOURCE_REMOVE;
+}
+void uu_viewer_ui_set_local_host(int state) {
+    atomic_store(&next_local_host, state);
+    g_idle_add(local_host_idle, NULL);
+}
+static GtkWidget *local_card(LocalCard *card) {
+    card->box = hbox(14);
+    add_class(card->box, "card");
+    GtkWidget *image = icon("computer-symbolic", 24), *text = vbox(4), *heading = hbox(8);
+    gtk_box_pack_start(GTK_BOX(card->box), image, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), label(L("本机", "This device"), "group"), FALSE, FALSE, 0);
+    card->alias = label("", "devname");
+    gtk_label_set_line_wrap(GTK_LABEL(card->alias), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(card->alias), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_no_show_all(card->alias, TRUE);
+    gtk_box_pack_start(GTK_BOX(heading), card->alias, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(text), heading, FALSE, FALSE, 0);
+    card->status = label("", "hint");
+    gtk_box_pack_start(GTK_BOX(text), card->status, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card->box), text, TRUE, TRUE, 0);
+
+    card->action = button("", "secondary");
+    card->info = button("ⓘ", "hbtn");
+    gtk_widget_set_tooltip_text(card->info, L("设备信息", "Device information"));
+    atk_object_set_name(gtk_widget_get_accessible(card->info), L("设备信息", "Device information"));
+    gtk_widget_set_no_show_all(card->info, TRUE);
+    gtk_widget_set_no_show_all(card->action, TRUE);
+    gtk_widget_set_valign(card->info, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(card->action, GTK_ALIGN_CENTER);
+    g_signal_connect(card->info, "clicked", G_CALLBACK(on_local_info), card);
+    g_signal_connect(card->action, "clicked", G_CALLBACK(on_local_action), NULL);
+    gtk_box_pack_end(GTK_BOX(card->box), card->action, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(card->box), card->info, FALSE, FALSE, 0);
+    update_local_host(card);
+    return card->box;
+}
 
 static gboolean apply_devices(gpointer d) {
     (void)d;
-    clear(device_list); clear(all_box);
+    clear_except(device_list, all_nav);
+    clear_except(all_box, NULL);
     pthread_mutex_lock(&d_lock);
     if (selected >= 0 && selected < device_count) load_thumb(devices[selected].thumb);
     if (!banner_closed) gtk_widget_show_all(banner);
-    char group[64]; snprintf(group, sizeof group, L("⌄  电脑 %d", "⌄  Computers %d"), device_count);
+    char local_name[sizeof devices[0].name] = "";
+    int remote_count = 0;
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i].current) snprintf(local_name, sizeof local_name, "%s", devices[i].name);
+        else remote_count++;
+    }
+    char group[64];
+    snprintf(group, sizeof group, L("其他电脑（%d）", "Other computers (%d)"), remote_count);
     gtk_box_pack_start(GTK_BOX(all_box), label(group, "group"), FALSE, FALSE, 8);
     for (int i = 0; i < device_count; i++) {
+        if (devices[i].current) continue;
         GtkWidget *row = gtk_list_box_row_new(), *line = hbox(8);
         GtkWidget *dot = gtk_label_new("●"); add_class(dot, "dot"); if (!devices[i].online) add_class(dot, "off");
         GtkWidget *name = label(devices[i].name, "devname"); if (!devices[i].online) add_class(name, "offline");
@@ -296,20 +413,20 @@ static gboolean apply_devices(gpointer d) {
         gtk_box_pack_start(GTK_BOX(line), name, TRUE, TRUE, 0);
         gtk_container_add(GTK_CONTAINER(row), line);
         g_object_set_data(G_OBJECT(row), "index", GINT_TO_POINTER(i));
-        if (!devices[i].current) gtk_list_box_insert(GTK_LIST_BOX(device_list), row, -1); else gtk_widget_destroy(row);
+        gtk_list_box_insert(GTK_LIST_BOX(device_list), row, -1);
         GtkWidget *card = hbox(12); add_class(card, "card");
         gtk_box_pack_start(GTK_BOX(card), platform_icon(devices[i].platform, 1), FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(card), label(devices[i].name, "devname"), FALSE, FALSE, 0);
-        if (devices[i].current) gtk_box_pack_start(GTK_BOX(card), label(L("本机", "This device"), "tag"), FALSE, FALSE, 0);
         GtkWidget *open = button("›", "hbtn"), *info = button("ⓘ", "hbtn");
         g_signal_connect(info, "clicked", G_CALLBACK(on_info), GINT_TO_POINTER(i));
-        if (!devices[i].current) { g_signal_connect(open, "clicked", G_CALLBACK(on_card), GINT_TO_POINTER(i)); gtk_box_pack_end(GTK_BOX(card), open, FALSE, FALSE, 0); }
-        else gtk_widget_destroy(open);
+        g_signal_connect(open, "clicked", G_CALLBACK(on_card), GINT_TO_POINTER(i));
+        gtk_box_pack_end(GTK_BOX(card), open, FALSE, FALSE, 0);
         gtk_box_pack_end(GTK_BOX(card), info, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(all_box), card, FALSE, FALSE, 4);
     }
     pthread_mutex_unlock(&d_lock);
-    gtk_list_box_insert(GTK_LIST_BOX(device_list), nav_row("view-grid-symbolic", L("全部设备", "All devices"), "all"), -1);
+    update_local_name(&all_local, local_name);
+    update_local_name(&assist_local, local_name);
     gtk_widget_show_all(device_list); gtk_widget_show_all(all_box);
     return G_SOURCE_REMOVE;
 }
@@ -398,7 +515,8 @@ static GtkWidget *build_device(void) {
 }
 static void close_banner(GtkButton *b, gpointer d) { (void)b; (void)d; banner_closed = 1; gtk_widget_hide(banner); }
 static GtkWidget *build_all(void) {
-    GtkWidget *page = vbox(8); gtk_container_set_border_width(GTK_CONTAINER(page), 26);
+    GtkWidget *page = vbox(12); gtk_container_set_border_width(GTK_CONTAINER(page), 26);
+    gtk_box_pack_start(GTK_BOX(page), local_card(&all_local), FALSE, FALSE, 0);
     banner = hbox(10); add_class(banner, "banner");
     GtkWidget *text = vbox(4);
     gtk_box_pack_start(GTK_BOX(text), label(L("ⓘ  添加你的其他设备", "ⓘ  Add your other devices"), "group"), FALSE, FALSE, 0);
@@ -432,22 +550,7 @@ static void on_assist_connect(GtkButton *b, gpointer entry) {
 }
 static GtkWidget *build_assist(void) {
     GtkWidget *page = vbox(20); gtk_container_set_border_width(GTK_CONTAINER(page), 26);
-    GtkWidget *mine = vbox(14); add_class(mine, "card");
-    GtkWidget *top = hbox(10); gtk_box_pack_start(GTK_BOX(top), label(L("本设备", "This device"), "h2"), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(top), label(L("允许他人远程协助", "Allow remote assistance"), "devname"), FALSE, FALSE, 0);
-    GtkWidget *sw = gtk_switch_new(); gtk_widget_set_sensitive(sw, FALSE); gtk_box_pack_start(GTK_BOX(top), sw, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(mine), top, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(mine), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
-    GtkWidget *grid = hbox(40), *c1 = vbox(6), *c2 = vbox(6);
-    gtk_box_pack_start(GTK_BOX(c1), label(L("本设备 ID", "This device's ID"), "devname"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(c1), label("— — —", "big"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(c2), label(L("验证方式：仅使用临时验证码", "Verification: temporary code only"), "devname"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(c2), label("—", "big"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(c2), label(L("每次远控结束刷新", "Refreshed after every remote session"), "hint"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(grid), c1, FALSE, FALSE, 0); gtk_box_pack_start(GTK_BOX(grid), c2, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(mine), grid, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(mine), label(L("本机被协助由 uuremote-server 主机端提供（uuremote-server assist）。", "Assistance for this computer is provided by the uuremote-server host (uuremote-server assist)."), "hint"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), mine, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), local_card(&assist_local), FALSE, FALSE, 0);
     GtkWidget *peer = vbox(12); add_class(peer, "card");
     gtk_box_pack_start(GTK_BOX(peer), label(L("远控伙伴设备", "Control a partner's device"), "h2"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(peer), label(L("通过其他设备的【设备 ID】及【设备验证码】启动远程控制", "Start remote control with another device's [Device ID] and [Verification code]"), "hint"), FALSE, FALSE, 0);
@@ -534,7 +637,16 @@ static void own_titlebar(GtkWidget *w, const char *title) {
 }
 static atomic_int host_active;
 static GtkWidget *host_switch;
-static gboolean host_idle(gpointer d) { (void)d; if (host_switch) gtk_switch_set_active(GTK_SWITCH(host_switch), atomic_load(&host_active)); return G_SOURCE_REMOVE; }
+static gulong host_switch_handler;
+static gboolean host_idle(gpointer d) {
+    (void)d;
+    if (host_switch) {
+        g_signal_handler_block(host_switch, host_switch_handler);
+        gtk_switch_set_active(GTK_SWITCH(host_switch), atomic_load(&host_active));
+        g_signal_handler_unblock(host_switch, host_switch_handler);
+    }
+    return G_SOURCE_REMOVE;
+}
 void uu_viewer_ui_set_host(int active) { atomic_store(&host_active, active != 0); g_idle_add(host_idle, NULL); }
 static void on_host(GObject *o, GParamSpec *p, gpointer d) {
     (void)p; (void)d; int on = gtk_switch_get_active(GTK_SWITCH(o));
@@ -548,8 +660,7 @@ static void on_language(GtkComboBox *c, gpointer d) {
 }
 static void confirm_logout(void);
 static void on_sign_out(GtkButton *b, gpointer d) { (void)b; (void)d; if (logged_in) confirm_logout(); }
-static void open_settings(void) {
-    if (settings_window) { refresh_account(); gtk_window_present(GTK_WINDOW(settings_window)); return; }
+static void build_settings(void) {
     settings_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(settings_window), L("设置", "Settings"));
     gtk_window_set_transient_for(GTK_WINDOW(settings_window), GTK_WINDOW(window));
@@ -557,7 +668,7 @@ static void open_settings(void) {
     g_signal_connect(settings_window, "delete-event", G_CALLBACK(settings_hidden), NULL);
     g_signal_connect(settings_window, "key-press-event", G_CALLBACK(settings_key), NULL);
     own_titlebar(settings_window, L("设置", "Settings"));
-    GtkWidget *root = vbox(0), *tabs = gtk_stack_new(), *switcher = gtk_stack_switcher_new();
+    GtkWidget *root = vbox(0), *tabs = settings_tabs = gtk_stack_new(), *switcher = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(tabs));
     gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER); gtk_widget_set_margin_top(switcher, 10); gtk_widget_set_margin_bottom(switcher, 6);
     gtk_box_pack_start(GTK_BOX(root), switcher, FALSE, FALSE, 0);
@@ -572,7 +683,6 @@ static void open_settings(void) {
     g_signal_connect(account_out, "clicked", G_CALLBACK(on_sign_out), NULL); gtk_box_pack_end(GTK_BOX(acct), account_out, FALSE, FALSE, 0);
     GtkWidget *g0[] = { acct };
     gtk_box_pack_start(GTK_BOX(general), settings_card(g0, 1), FALSE, FALSE, 0);
-    refresh_account();
     const char *languages[] = {"中文", "English"}; GtkWidget *language = combo(languages, 2);
     gtk_combo_box_set_active(GTK_COMBO_BOX(language), uu_i18n_english()); g_signal_connect(language, "changed", G_CALLBACK(on_language), NULL);
     GtkWidget *g4[] = { setting_row("语言 / Language", NULL, language), uu_theme_selector() };
@@ -598,7 +708,7 @@ static void open_settings(void) {
     GtkWidget *security = settings_page();
     const char *verify[] = {L("仅使用临时验证码", "Temporary code only"), L("仅使用自定义验证码", "Custom code only"), L("临时与自定义验证码", "Temporary and custom codes")};
     host_switch = gtk_switch_new(); gtk_switch_set_active(GTK_SWITCH(host_switch), atomic_load(&host_active));
-    g_signal_connect(host_switch, "notify::active", G_CALLBACK(on_host), NULL);
+    host_switch_handler = g_signal_connect(host_switch, "notify::active", G_CALLBACK(on_host), NULL);
     GtkWidget *s1[] = { setting_row(L("允许同账号控制本设备", "Allow the same account to control this device"), L("默认关闭。开启后本机会出现在你的设备列表中，可被远程控制（uuremote-server 用户服务）", "Off by default. When on, this computer appears in your device list and can be controlled (uuremote-server user service)"), host_switch), setting_row(L("允许他人远程协助", "Allow remote assistance"), NULL, gtk_switch_new()) };
     GtkWidget *s2[] = { setting_row(L("远程协助连接本设备的验证方式", "Verification for remote assistance"), NULL, combo(verify, 3)) };
     GtkWidget *s3[] = { setting_row(L("客户端锁定", "Lock client"), L("防止客户端设置被修改，保障数据与使用安全。", "Prevents client settings from being changed, keeping data and usage safe."), gtk_switch_new()) };
@@ -629,7 +739,13 @@ static void open_settings(void) {
     gtk_stack_add_titled(GTK_STACK(tabs), network, "network", L("网络", "Network"));
     gtk_box_pack_start(GTK_BOX(root), tabs, TRUE, TRUE, 0);
     gtk_container_add(GTK_CONTAINER(settings_window), root);
-    gtk_widget_show_all(settings_window);
+    gtk_widget_show_all(root);
+}
+static void open_settings_at(const char *page) {
+    if (!settings_window) build_settings();
+    refresh_account();
+    if (page) gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), page);
+    gtk_window_present(GTK_WINDOW(settings_window));
 }
 static void confirm_logout(void) {
     GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, L("确定要退出登录吗？", "Sign out?"));
@@ -640,7 +756,7 @@ static void confirm_logout(void) {
 }
 static void on_menu(GtkMenuItem *item, gpointer what) {
     (void)item;
-    if (!strcmp(what, "settings")) open_settings();
+    if (!strcmp(what, "settings")) open_settings_at(NULL);
     else if (!strcmp(what, "logout")) { if (logged_in) confirm_logout(); }
     else if (!strcmp(what, "refresh")) push("refresh");
     else if (!strcmp(what, "quit")) { atomic_store(&closed, 1); push("quit"); gtk_main_quit(); }
@@ -685,6 +801,8 @@ static void *run(void *arg) {
         gtk_box_pack_start(GTK_BOX(mh), label(L("我的设备", "My devices"), "section"), TRUE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(my_section), mh, FALSE, FALSE, 0);
         device_list = gtk_list_box_new(); g_signal_connect(device_list, "row-activated", G_CALLBACK(on_row), NULL);
+        all_nav = nav_row("view-grid-symbolic", L("全部设备", "All devices"), "all");
+        gtk_list_box_insert(GTK_LIST_BOX(device_list), all_nav, -1);
         gtk_box_pack_start(GTK_BOX(my_section), device_list, FALSE, FALSE, 0);
         GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL); gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
         GtkWidget *side_inner = vbox(0); gtk_box_pack_start(GTK_BOX(side_inner), my_section, FALSE, FALSE, 0);

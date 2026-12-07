@@ -3,6 +3,8 @@
 //! shows up in every client of that account. Hosting is opt-in: the viewer never enables the
 //! service by itself, and the unit's enabled state is the saved choice. The host reads the shared
 //! config.json, so a running host only needs a restart to go online with a new account.
+use crate::host_show::{self, BinaryMatch};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const UNIT: &str = "uuremote-native.service";
@@ -14,6 +16,27 @@ fn systemctl(args: &[&str]) -> bool {
 }
 pub fn active() -> bool { systemctl(&["is-active", "--quiet", UNIT]) }
 fn installed() -> bool { systemctl(&["cat", UNIT]) }
+
+// Keep these values in sync with LOCAL_HOST_* in viewer_window.c.
+#[repr(i32)]
+pub(super) enum LocalHostState {
+    Stopped,
+    Running,
+    Unavailable,
+    Unmanaged,
+}
+
+pub(super) fn local_state(server: &Path, service_active: bool) -> LocalHostState {
+    if !managed() {
+        LocalHostState::Unmanaged
+    } else if host_show::host_pid(server, BinaryMatch::Exact).is_some() {
+        LocalHostState::Running
+    } else if service_active {
+        LocalHostState::Unavailable
+    } else {
+        LocalHostState::Stopped
+    }
+}
 
 /// Same unit as packaging/common and README (graphical-session.target imports DISPLAY / WAYLAND_DISPLAY).
 fn unit_text(server: &std::path::Path) -> String {
