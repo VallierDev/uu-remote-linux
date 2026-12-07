@@ -1,0 +1,17 @@
+[Unit]
+Description=UU Remote host across GDM and desktop sessions
+Conflicts=uuremote-prelogin.service
+
+[Service]
+Environment=UU_USE_PROXY=1
+ExecStart=/usr/local/libexec/uuremote-gdm host
+RuntimeDirectory=uuremote-gdm-host
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/uuremote-gdm-host
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=6
+
+[Install]
+WantedBy=default.target

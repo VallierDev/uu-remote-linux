@@ -155,7 +155,7 @@ niri 会话通过 `niri msg --json outputs` 枚举已启用的显示器。普通
 | 被控端防窥模式 | 实验性：KDE Plasma Wayland（portal）支持隐私屏保和关屏，Mac 4.43.0 已验证不启用、隐私屏保、关闭显示屏三种状态回显；`UU_PRIVACY_AUTO=picture` / `screen-off` 可在桌面连接时自动开启。GNOME Wayland（portal）仅支持通过 Mutter 关屏，被本机或远程输入点亮时主机会再次关屏，完整远控尚未验收。X11 会话支持关屏（`xrandr` 把每个输出的 gamma/亮度归零，物理屏变黑而采集画面不变），只支持关屏、不支持壁纸，会覆盖夜间模式等自定义 gamma，本地键鼠不会被禁用。主机会记住控制端上次的选择，设 `UU_PRIVACY_REMEMBER=1` 后才在下次桌面连接时自动套用；见 [docs/privacy-screen.md](docs/privacy-screen.md) |
 | 麦克风（控制端声音传到被控端） | 实验性：Opus → 虚拟麦克风，需 `UU_MICROPHONE=1`；支持 PulseAudio / PipeWire-pulse，见 [说明](docs/remote-microphone.md) |
 | 魔兽世界排队提醒等插件 | 不支持，会明确告诉客户端「无插件」 |
-| Linux 系统登录界面 | 还不支持控制开机后的系统登录界面（还没有人登录 Linux 桌面时）；这种情况可以用无头模式或虚拟桌面（见下文）。注意：这里说的是 Linux 系统登录，**不登录 UU 账号**现在可以通过「远程协助」使用 |
+| Linux 系统登录界面 | GDM + Xorg 可选用[登录界面适配器](contrib/gdm-x11/README.md)，通过已绑定的 UU 账号操作开机登录界面。登录后，同一个 UU 连接会切换到用户桌面。 |
 | 跨运营商 / 受限网络的中继连接 | 已接入官方下发的 ICE 服务器，但复杂网络环境未充分测试 |
 | 作为控制端（在 Linux 上控制别的电脑） | 🧪 实验性 `uuremote-viewer`，见[下文](#实验性原生控制端uuremote-viewer) |
 
