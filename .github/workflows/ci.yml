@@ -63,12 +63,29 @@ jobs:
           mkdir -p "$pkg/packaging"
           cp -r packaging/common "$pkg/packaging/"
           cp -r contrib "$pkg/"
-          home=$(mktemp -d)
-          HOME=$home XDG_CONFIG_HOME=$home/.config "$pkg/install.sh" --yes
+          install_home=$(mktemp -d)
+          HOME=$install_home XDG_CONFIG_HOME=$install_home/.config "$pkg/install.sh" --yes
           ffmpeg -hide_banner -encoders | grep -qw libx264
-          test -x "$home/.local/bin/uuremote-server" && test -f "$home/.local/lib/uu-remote-linux/libuu-wayland.so"
-          grep -q '^ExecStart=%h/.local/bin/uuremote-server$' "$home/.config/systemd/user/uuremote-native.service"
-          HOME=$home XDG_CONFIG_HOME=$home/.config "$pkg/install.sh" --yes | grep -q 'Kept existing'
+          test -x "$install_home/.local/bin/uuremote-server" && test -f "$install_home/.local/lib/uu-remote-linux/libuu-wayland.so"
+          grep -q '^ExecStart=%h/.local/bin/uuremote-server$' "$install_home/.config/systemd/user/uuremote-native.service"
+          icon="$install_home/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg"
+          cmp "$pkg/packaging/common/desktop/uu-remote-linux.svg" "$icon"
+          printf '<svg/>\n' > "$icon"
+          HOME=$install_home XDG_CONFIG_HOME=$install_home/.config "$pkg/install.sh" --no-ffmpeg | grep 'Kept existing'
+          cmp "$pkg/packaging/common/desktop/uu-remote-linux.svg" "$icon"
+
+          # Keep the Omarchy link even when the generated icon is absent.
+          themed_icon="$install_home/.local/state/omarchy/current/icons/uu-remote-linux.svg"
+          mkdir -p "$(dirname "$themed_icon")"
+          printf '<svg/>\n' > "$themed_icon"
+          ln -sfn "$themed_icon" "$icon"
+          HOME=$install_home XDG_CONFIG_HOME=$install_home/.config "$pkg/install.sh" --no-ffmpeg
+          test "$(readlink "$icon")" = "$themed_icon"
+          grep -Fxq '<svg/>' "$themed_icon"
+          mv "$themed_icon" "$themed_icon.off"
+          HOME=$install_home XDG_CONFIG_HOME=$install_home/.config "$pkg/install.sh" --no-ffmpeg
+          test "$(readlink "$icon")" = "$themed_icon"
+          test ! -e "$icon"
 
   test-viewer:
     runs-on: ubuntu-22.04
