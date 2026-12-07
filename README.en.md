@@ -27,6 +27,9 @@
 
 Launcher icons use the system icon theme instead of emoji glyphs, so they do not depend on emoji font coverage.
 
+On Omarchy 4.6, copy the [Papercraft or Arcade icon template](contrib/omarchy/icons) into `~/.config/omarchy/icons/<set>/` (`papercraft` or `arcade`), then run `omarchy icons set <set>`. The host and viewer share the icon and follow the active palette.
+If an earlier user install left a regular file at `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg`, move it to a backup location and copy the repository's [default icon](packaging/common/desktop/uu-remote-linux.svg) into `~/.config/omarchy/icons/original/` before refreshing the set. Omarchy can then manage the original path and render the default artwork when you select Original.
+
 Signed-in graphical hosts report the system wallpaper for disconnected device cards in official clients
 (no desktop-window screenshot). GNOME/Cinnamon, KDE, Xfce and Omarchy on Hyprland are supported (following the current wallpaper); checks run every 60 seconds
 and unchanged content is not uploaded again. Other desktops can set `UU_WALLPAPER=/absolute/path/image.png`
