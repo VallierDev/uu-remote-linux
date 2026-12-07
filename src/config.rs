@@ -60,11 +60,16 @@ pub fn client_version() -> String {
 
 /// Reported client version code (x-param-vc).
 /// Defaults to the version code for this binary.
-/// Can be overridden via UU_VERSION_CODE or config "version_code".
+/// Can be overridden via UU_VERSION_CODE or config "version_code" (string or unsigned integer).
 pub fn version_code() -> String {
     std::env::var("UU_VERSION_CODE").ok().filter(|v| !v.is_empty())
-        .or_else(|| file().ok().flatten().and_then(|f| f.get("version_code")).and_then(|v| v.as_str()).map(str::to_owned))
+        .or_else(|| file().ok().flatten().and_then(version_code_in))
         .unwrap_or_else(|| crate::DEFAULT_VERSION_CODE.into())
+}
+
+fn version_code_in(config: &serde_json::Value) -> Option<String> {
+    let value = config.get("version_code")?;
+    value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|code| code.to_string()))
 }
 
 /// Why no base URL can be used. `Display` is the English log text; `localized` is for windows.
@@ -137,6 +142,19 @@ pub fn custom_base_url_in(file: Option<&serde_json::Value>) -> Result<Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_version_code_accepts_integer_and_string() {
+        for value in [serde_json::json!(6162), serde_json::json!("6162")] {
+            let config = serde_json::json!({"version_code": value});
+            assert_eq!(version_code_in(&config).as_deref(), Some("6162"));
+        }
+        for value in [serde_json::json!(-1), serde_json::json!(6162.5), serde_json::json!(true), serde_json::Value::Null] {
+            let config = serde_json::json!({"version_code": value});
+            assert_eq!(version_code_in(&config), None);
+        }
+        assert_eq!(version_code_in(&serde_json::json!({})), None);
+    }
 
     fn resolve(env: Option<&str>, cfg: Option<&serde_json::Value>) -> Result<Option<String>, BaseUrlError> {
         custom_base_url_from(env.map(std::ffi::OsStr::new), Ok(cfg))
