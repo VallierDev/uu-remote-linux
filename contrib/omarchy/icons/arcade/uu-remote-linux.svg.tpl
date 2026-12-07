@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <!-- Original artwork for uu-remote-linux, licensed under GPL-3.0-or-later with the project. -->
   <title>UU Remote Linux</title>
   <desc>Two overlapping pixel windows with a capital U.</desc>
   <!-- Rear window, including its pixel shadow and title bar. -->

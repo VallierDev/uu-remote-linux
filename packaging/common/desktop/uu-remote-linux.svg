@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Original artwork for uu-remote-linux, licensed under GPL-3.0-or-later with the project. -->
   <title>UU Remote Linux — Apricot windows</title>
   <defs>
     <linearGradient id="c-paper" x2="100%" y2="100%"><stop stop-color="#fff5df"/><stop offset="1" stop-color="#ffe0b7"/></linearGradient>

@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  <!-- Original artwork for uu-remote-linux, licensed under GPL-3.0-or-later with the project. -->
   <title>UU Remote Linux</title>
   <desc>Two layered paper windows with a capital U.</desc>
   <defs>
