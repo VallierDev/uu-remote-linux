@@ -49,6 +49,20 @@ In a Windows-to-Ubuntu test behind transparent gateways, the host returned to re
 
 To roll back the packaged host override, remove only `90-turn-tcp.conf` from the user unit's drop-in directory, then repeat the daemon reload and restart above.
 
+## Windows ??????? / Reported host version
+
+Windows ??????????????????????????? `controller_newer=true`???????????? UU ??? Windows ???????????????? Windows ??? 4.50.0.6652??????????????????????????
+
+For the persistent GDM host run `systemctl --user edit uuremote-gdm-host.service`. For the packaged desktop host use `systemctl --user edit uuremote-native.service`. Match the version to the Windows controller's Product version and use its build number for the version code.
+
+```ini
+[Service]
+Environment=UU_CLIENT_VERSION=4.50.0.6652
+Environment=UU_VERSION_CODE=6652
+```
+
+Restart the edited service when it is convenient to disconnect, refresh the Windows device list and reconnect. Check the upgrade prompt in the viewer. These settings change the reported version and API headers. Feature support still depends on the installed Linux binary. To undo the override, remove these two environment assignments and restart the service.
+
 ## Local regression check
 
 The test opens three disposable X11 displays, draws synthetic pixels, injects a test key and click, and runs the installed UU capture and video probes. A single UU H.264 probe spans the greeter, a source gap and the desktop. The test decodes all three states in order. It uses Ubuntu's python3-pil and x11-utils packages.
