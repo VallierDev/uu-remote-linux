@@ -76,7 +76,9 @@ pub fn disable() -> Result<(), String> {
     fn local_card_uses_process_identity_and_respects_management_opt_out() {
         use super::{local_state, LocalHostState};
         let _lock = crate::config::test_env_lock().lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("uu-local-host-state-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "uu-local-host-state-{}-{:016x}", std::process::id(), rand::random::<u64>(),
+        ));
         std::fs::create_dir(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let saved = ["UU_CONFIG", "UU_VIEWER_HOST"].map(|name| (name, std::env::var_os(name)));
