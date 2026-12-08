@@ -291,9 +291,10 @@ type UnlockAttempted = std::sync::Arc<std::sync::atomic::AtomicBool>;
 /// has no auto unlock): after a desktop connection starts, if the screen is still locked, clear
 /// the logind lock without a password. opt-in via `host_settings.json` local_unlock. A peer that
 /// did send action 15 is excluded, so a wrong password cannot be answered with a free unlock.
-pub async fn local_unlock_fallback(mut state: watch::Receiver<Option<bool>>, attempted: UnlockAttempted) {
+pub async fn local_unlock_fallback(channel: Channel, mut state: watch::Receiver<Option<bool>>, attempted: UnlockAttempted) {
     tokio::time::sleep(LOCAL_UNLOCK_DELAY).await;
-    let attempted = attempted.load(std::sync::atomic::Ordering::Relaxed);
+    if channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open { return; }
+    let attempted = attempted.load(std::sync::atomic::Ordering::Acquire);
     if !should_local_unlock(*state.borrow_and_update(), crate::system_actions::local_unlock_enabled(), attempted) {
         if attempted { log::info!("Local unlock on connect skipped: password auto unlock was used on this peer"); }
         return;

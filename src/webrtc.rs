@@ -1372,7 +1372,7 @@ impl WebRtcSession {
                                 let state = portal_desktop.as_ref().map_or_else(
                                     crate::session_lock::watch_locked, |desktop| desktop.lock_state());
                                 tokio::spawn(crate::session_lock::report_states(channel.clone(), sequence.clone(), state.clone()));
-                                tokio::spawn(crate::session_lock::local_unlock_fallback(state, open_unlock_attempted.clone()));
+                                tokio::spawn(crate::session_lock::local_unlock_fallback(channel.clone(), state, open_unlock_attempted.clone()));
                             }
                             if let Some(manager) = &portal_desktop {
                                 let mut updates = manager.subscribe();
@@ -1500,7 +1500,7 @@ impl WebRtcSession {
                                 lock_reported = true;
                                 let state = crate::session_lock::watch_locked();
                                 tokio::spawn(crate::session_lock::report_states(channel.clone(), sequence.clone(), state.clone()));
-                                tokio::spawn(crate::session_lock::local_unlock_fallback(state, open_unlock_attempted.clone()));
+                                tokio::spawn(crate::session_lock::local_unlock_fallback(channel.clone(), state, open_unlock_attempted.clone()));
                             }
                             // The viewer's menu only learns about a mode it did not ask for (an
                             // auto-enable) from this push, so desktop peers need it too, not only a

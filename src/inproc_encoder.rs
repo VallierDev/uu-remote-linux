@@ -293,6 +293,7 @@ fn x264c_error(code: libc::c_int) -> &'static str {
 struct QueuedFrame {
     planes: Planes,
     force_idr: libc::c_int,
+    is_new: bool,
     permit: OwnedSemaphorePermit,
     /// Capture start → encoder finished, for the latency statistic (monotonic Instants only).
     captured_at: Instant,
@@ -517,8 +518,9 @@ fn produce_x264_inner(
     let mut frame_buf = Vec::new();
     let locked = crate::session_lock::watch_locked();
     let mut last_locked = *locked.borrow();
-    // An IDR request on a frame that gets superseded before encoding is forwarded to the next one.
+    // An IDR request or dirty mark on a frame that gets superseded before encoding is forwarded to the next one.
     let mut pending_idr = false;
+    let mut pending_new = false;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -581,12 +583,16 @@ fn produce_x264_inner(
         }
         let convert_us = elapsed_us(convert_started);
 
-        let frame = QueuedFrame { planes, force_idr, permit, captured_at, capture_us, convert_us };
+        let is_new = dirty || std::mem::take(&mut pending_new);
+        let frame = QueuedFrame { planes, force_idr, is_new, permit, captured_at, capture_us, convert_us };
         match queue.push(frame) {
             PushOutcome::Stored(old) => {
                 if let Some(old) = old {
                     if old.force_idr != 0 {
                         pending_idr = true;
+                    }
+                    if old.is_new {
+                        pending_new = true;
                     }
                     pool.give(old.planes);
                 }
@@ -682,7 +688,7 @@ fn encode_x264_inner(
                 latencies.clear();
             }
             if units
-                .blocking_send(EncodedUnit { data, permit: frame.permit, completed_at })
+                .blocking_send(EncodedUnit { data, permit: frame.permit, completed_at, is_new: frame.is_new })
                 .is_err()
             {
                 return Ok(());
@@ -1625,7 +1631,7 @@ mod pipeline_tests {
 
     fn frame(planes: Planes, sem: &Arc<Semaphore>) -> QueuedFrame {
         let permit = sem.clone().try_acquire_owned().expect("permit");
-        QueuedFrame { planes, force_idr: 0, permit, captured_at: Instant::now(), capture_us: 0, convert_us: 0 }
+        QueuedFrame { planes, force_idr: 0, is_new: true, permit, captured_at: Instant::now(), capture_us: 0, convert_us: 0 }
     }
 
     #[test]
