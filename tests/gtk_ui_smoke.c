@@ -102,13 +102,14 @@ static void find_visible_close_button(GtkWidget *widget, gpointer data) {
     else if (!*found && GTK_IS_CONTAINER(widget))
         gtk_container_forall(GTK_CONTAINER(widget), find_visible_close_button, found);
 }
-static void verify_settings_titlebar(void) {
-    GtkWidget *bar = gtk_window_get_titlebar(GTK_WINDOW(settings_window));
+static GtkWidget *verify_titlebar(GtkWidget *w) {
+    GtkWidget *bar = gtk_window_get_titlebar(GTK_WINDOW(w));
     g_assert_true(GTK_IS_HEADER_BAR(bar));
     g_assert_true(gtk_widget_get_mapped(bar));
     gboolean close_button_mapped = FALSE;
     gtk_container_forall(GTK_CONTAINER(bar), find_visible_close_button, &close_button_mapped);
     g_assert_true(close_button_mapped);
+    return bar;
 }
 static void verify_settings_tab(void) {
     GtkWidget *root = gtk_bin_get_child(GTK_BIN(settings_window));
@@ -181,7 +182,7 @@ static void verify_local_cards(void) {
     gtk_button_clicked(GTK_BUTTON(assist_local.action));
     g_assert_true(gtk_widget_get_visible(settings_window));
     g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
-    verify_settings_titlebar();
+    verify_titlebar(settings_window);
     g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
 
     uu_viewer_ui_set_local_host(2);
@@ -235,9 +236,16 @@ static gboolean verify(gpointer unused) {
         g_assert_null(appearance_combo(window)); // Appearance belongs in Settings.
         if (!snapshot(window, output)) return G_SOURCE_CONTINUE;
 #if defined(UI_VIEWER)
+        GtkWidget *bar = verify_titlebar(window);
+        GtkWidget *caption = gtk_header_bar_get_custom_title(GTK_HEADER_BAR(bar));
+        g_assert_true(GTK_IS_LABEL(caption));
+        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(caption)), ==, "");
+        g_assert_cmpstr(gtk_window_get_title(GTK_WINDOW(window)), ==,
+            L("UU 远程 Linux 控制端（非官方）", "UU Remote Linux viewer (unofficial)"));
+        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(title_label)), ==, L("全部设备", "All devices"));
         open_settings_at("security");
         g_assert_cmpstr(gtk_stack_get_visible_child_name(GTK_STACK(settings_tabs)), ==, "security");
-        verify_settings_titlebar();
+        verify_titlebar(settings_window);
         gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), "general");
 #else
         GtkWidget *button = settings_button(window);
