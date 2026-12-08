@@ -87,6 +87,41 @@ jobs:
           test "$(readlink "$icon")" = "$themed_icon"
           test ! -e "$icon"
 
+          # Model Omarchy's Hyprland session without installing Omarchy on the runner.
+          omarchy_bin=$(mktemp -d)
+          install -m755 /bin/true "$omarchy_bin/omarchy"
+          install_launchers() {
+            desktop=$1
+            shift
+            HOME=$launcher_home XDG_CONFIG_HOME=$launcher_home/.config XDG_CURRENT_DESKTOP=$desktop \
+              PATH="$omarchy_bin:$PATH" "$pkg/install.sh" --no-ffmpeg "$@"
+          }
+          desktop_src="$pkg/packaging/common/desktop"
+          launcher_home=$(mktemp -d)
+          apps="$launcher_home/.local/share/applications"
+          install_launchers Hyprland
+          cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
+          test ! -e "$apps/uu-remote-linux-viewer.desktop"
+
+          install -m755 /bin/true "$pkg/uuremote-viewer"
+          launcher_home=$(mktemp -d)
+          apps="$launcher_home/.local/share/applications"
+          install_launchers Hyprland
+          grep -Fxq 'NoDisplay=true' "$apps/uu-remote-linux.desktop"
+          sed '/^NoDisplay=true$/d' "$apps/uu-remote-linux.desktop" | cmp - "$desktop_src/uu-remote-linux.desktop"
+          cmp "$desktop_src/uu-remote-linux-viewer.desktop" "$apps/uu-remote-linux-viewer.desktop"
+          install_launchers Hyprland --show-host-launcher
+          cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
+          install_launchers Hyprland
+          test "$(grep -Fxc 'NoDisplay=true' "$apps/uu-remote-linux.desktop")" = 1
+          install_launchers GNOME
+          cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
+
+          # A viewer from an earlier install does not make a host-only tarball a combined one.
+          mv "$pkg/uuremote-viewer" "$omarchy_bin/previous-viewer"
+          install_launchers Hyprland
+          cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
+
   test-viewer:
     runs-on: ubuntu-22.04
     steps:

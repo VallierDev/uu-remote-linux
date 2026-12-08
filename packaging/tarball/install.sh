@@ -1,17 +1,19 @@
 #!/bin/sh
 # Install uu-remote-linux from the release tarball for the current desktop user, and install FFmpeg
 # (needed for desktop video) through the system package manager when it is missing.
-# usage: ./install.sh [--yes] [--no-ffmpeg]
-#   --yes        install FFmpeg without asking
-#   --no-ffmpeg  only check FFmpeg, never install it
+# usage: ./install.sh [--yes] [--no-ffmpeg] [--show-host-launcher]
+#   --yes                 install FFmpeg without asking
+#   --no-ffmpeg           only check FFmpeg, never install it
+#   --show-host-launcher  keep the host visible alongside the viewer on Omarchy
 set -eu
 
-assume_yes=0 ffmpeg_install=1
+assume_yes=0 ffmpeg_install=1 show_host_launcher=0
 for arg in "$@"; do
   case $arg in
     -y|--yes) assume_yes=1 ;;
     --no-ffmpeg) ffmpeg_install=0 ;;
-    -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --show-host-launcher) show_host_launcher=1 ;;
+    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -28,6 +30,19 @@ unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 # A running binary cannot be overwritten in place ("text file busy"): copy, then rename.
 put() { install -Dm"$1" "$2" "$3.new" && mv -f "$3.new" "$3"; }
 
+on_omarchy() {
+  # Omarchy sessions commonly advertise Hyprland. A known different desktop takes precedence.
+  case ":${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-}}}:" in
+    *:[Oo]marchy:*) return 0 ;;
+    ::|*:[Hh]yprland:*)
+      command -v omarchy >/dev/null 2>&1 ||
+        [ -x "${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy" ] ||
+        [ -x "$HOME/.local/share/omarchy/bin/omarchy" ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 [ -f "$src/uuremote-server" ] || { echo "uuremote-server not found next to install.sh" >&2; exit 1; }
 put 755 "$src/uuremote-server" "$bin/uuremote-server"
 [ -f "$src/uuremote-viewer" ] && put 755 "$src/uuremote-viewer" "$bin/uuremote-viewer"
@@ -41,8 +56,16 @@ if [ -d "$common/desktop" ]; then
   if [ ! -L "$icon" ] || [ "$(readlink "$icon")" != "$HOME/.local/state/omarchy/current/icons/uu-remote-linux.svg" ]; then
     put 644 "$common/desktop/uu-remote-linux.svg" "$icon"
   fi
-  put 644 "$common/desktop/uu-remote-linux.desktop" "$share/applications/uu-remote-linux.desktop"
   [ -f "$bin/uuremote-viewer" ] && put 644 "$common/desktop/uu-remote-linux-viewer.desktop" "$share/applications/uu-remote-linux-viewer.desktop"
+  host_entry=$share/applications/uu-remote-linux.desktop
+  if [ "$show_host_launcher" = 0 ] && [ -f "$src/uuremote-viewer" ] && on_omarchy; then
+    sed '/^\[Desktop Entry\]$/a\
+NoDisplay=true' "$common/desktop/uu-remote-linux.desktop" > "$host_entry.new"
+    chmod 644 "$host_entry.new"
+    mv -f "$host_entry.new" "$host_entry"
+  else
+    put 644 "$common/desktop/uu-remote-linux.desktop" "$host_entry"
+  fi
 fi
 echo "Installed uuremote-server to $bin"
 

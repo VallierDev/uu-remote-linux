@@ -187,6 +187,9 @@ cd uu-remote-linux-<版本>-x86_64-linux
 
 脚本把程序和插件装到 `~/.local`，写入用户级 systemd 服务（已有则保留），并检查 FFmpeg（需带 libx264，否则客户端会一直停在「正在传输画面」）。
 在 Omarchy 上升级时，脚本会保留已有的主题图标链接。
+在 Omarchy 上安装或升级同时包含主机和控制端的 tarball 时，应用菜单默认只显示控制端。要打开主机窗口，
+可点控制端的「本机 → 打开主机窗口」，或运行 `uuremote-server show`。安装或升级时加 `--show-host-launcher` 可同时显示两个入口。
+仅含主机的包和其他桌面按原规则显示。
 缺 FFmpeg 时经 sudo 用 apt / pacman 安装；Fedora 需先启用 RPM Fusion，openSUSE 需 Packman 源，脚本只提示命令、不替你添加第三方源。
 服务启动时和每次有人连接桌面时都会检查 FFmpeg：不可用就记 error，并弹桌面通知（没有通知服务时打开主窗口，顶部红字提示安装方法，最多每 5 分钟一次）；装好后重新连接即可，不用重启服务。
 
