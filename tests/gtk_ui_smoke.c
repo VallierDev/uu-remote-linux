@@ -110,6 +110,26 @@ static void verify_settings_titlebar(void) {
     gtk_container_forall(GTK_CONTAINER(bar), find_visible_close_button, &close_button_mapped);
     g_assert_true(close_button_mapped);
 }
+static void verify_settings_tab(void) {
+    GtkWidget *root = gtk_bin_get_child(GTK_BIN(settings_window));
+    GList *children = gtk_container_get_children(GTK_CONTAINER(root));
+    GtkWidget *switcher = children->data;
+    g_list_free(children);
+    g_assert_true(GTK_IS_STACK_SWITCHER(switcher));
+    g_assert_false(gtk_window_get_focus_visible(GTK_WINDOW(settings_window)));
+    children = gtk_container_get_children(GTK_CONTAINER(switcher));
+    GtkWidget *tab = children->data;
+    g_list_free(children);
+    g_assert_true(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(tab)));
+    g_assert_true(gtk_widget_get_can_focus(tab));
+    GtkStyleContext *style = gtk_widget_get_style_context(tab);
+    GdkRGBA border, expected;
+    gtk_style_context_get_border_color(style, gtk_style_context_get_state(style), &border);
+    g_assert_true(gtk_style_context_lookup_color(style, "uu_border", &expected));
+    g_assert_cmpfloat_with_epsilon(border.red, expected.red, 0.005);
+    g_assert_cmpfloat_with_epsilon(border.green, expected.green, 0.005);
+    g_assert_cmpfloat_with_epsilon(border.blue, expected.blue, 0.005);
+}
 static void verify_local_cards(void) {
     char command[200];
 
@@ -277,6 +297,9 @@ static gboolean verify(gpointer unused) {
     g_assert_nonnull(combo);
     g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(combo)), ==, expected_mode);
     if (stage == 1) {
+#if defined(UI_VIEWER)
+        verify_settings_tab();
+#endif
         char *path = g_strconcat(output, ".settings.png", NULL);
         gboolean painted = snapshot(settings, path); g_free(path);
         if (!painted) return G_SOURCE_CONTINUE;

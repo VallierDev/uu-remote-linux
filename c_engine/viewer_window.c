@@ -40,6 +40,7 @@ static const char *CSS =
     ".preview { background-image: none; background-color: @uu_tint; border-radius: 12px; }\n"
     ".launcher .connection { padding: 14px; }\n"
     ".launcher button.tool { font-size: 15px; min-height: 48px; padding: 8px 4px; }\n"
+    ".settings-tabs button:checked { background-color: @uu_tint; border-color: @uu_border; }\n"
     ".card, .banner { padding: 18px 20px; }\n";
 
 typedef struct { char id[64]; char name[128]; int platform, online, current; char thumb[512]; } Device;
@@ -738,6 +739,7 @@ static void build_settings(void) {
     g_signal_connect(settings_window, "key-press-event", G_CALLBACK(settings_key), NULL);
     own_titlebar(settings_window, L("设置", "Settings"));
     GtkWidget *root = vbox(0), *tabs = settings_tabs = gtk_stack_new(), *switcher = gtk_stack_switcher_new();
+    add_class(switcher, "settings-tabs");
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(tabs));
     gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER); gtk_widget_set_margin_top(switcher, 10); gtk_widget_set_margin_bottom(switcher, 6);
     gtk_box_pack_start(GTK_BOX(root), switcher, FALSE, FALSE, 0);
@@ -813,6 +815,8 @@ static void open_settings_at(const char *page) {
     gboolean created = !settings_window;
     if (created) build_settings();
     refresh_account();
+    if (!gtk_widget_get_visible(settings_window))
+        gtk_window_set_focus_visible(GTK_WINDOW(settings_window), FALSE);
     // GtkStack can only select a visible page. Prepare the content before mapping the window.
     if (created) gtk_widget_show_all(gtk_bin_get_child(GTK_BIN(settings_window)));
     if (page) gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), page);
