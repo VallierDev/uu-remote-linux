@@ -18,12 +18,19 @@ pub enum ControlInput {
     /// Official Windows host `text_input {content}` (KeyboardMouseRunner::execTextInput): text typed by the
     /// mobile clients' own input method. Never logged.
     TextInput { text: String },
+    MappedKeys { keys: Vec<MappedKey>, pressed: bool },
     /// Official Windows host GamepadManager (0x5dde60 dispatcher): connect/disconnect read `index`
     /// as a byte; `gpd_update` is the 0x5ddb30 state decoder. Slots 0..=3 are the host's XInput cap;
     /// a higher index is a known action this host does not implement.
     GamepadConnect { index: u8 },
     GamepadDisconnect { index: u8 },
     GamepadUpdate { index: u8, buttons: u16, lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MappedKey {
+    Keyboard(i32),
+    Mouse(i32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +50,25 @@ fn integer(v: &Value, name: &str) -> Result<i32, String> {
 fn coordinate(v: &Value, name: &str) -> Result<f64, String> {
     v.get(name).and_then(Value::as_f64).filter(|n| n.is_finite())
         .ok_or_else(|| format!("CONTROL field {name} must be a finite number"))
+}
+
+fn mapped_keys(v: &Value, pressed: bool) -> Result<ControlInput, String> {
+    // Android sends a JSON-encoded string. The Windows host parses that string and dispatches
+    // input_device ("keyboard"/"mouse") and input_code in list order for both phases (4.50.1, RVA 0x5dffd0).
+    let encoded = v.get("input_keys").and_then(Value::as_str).ok_or("CONTROL field input_keys must be a string")?;
+    if encoded.len() > 16 * 1024 { return Err("CONTROL field input_keys exceeds 16 KiB".into()); }
+    let inputs: Vec<Value> = serde_json::from_str(encoded).map_err(|_| "CONTROL field input_keys must encode a JSON array")?;
+    let mut keys = Vec::with_capacity(inputs.len());
+    for input in &inputs {
+        let device = input.get("input_device").and_then(Value::as_str).ok_or("CONTROL field input_device must be a string")?;
+        let code = integer(input, "input_code")?;
+        match device {
+            "keyboard" => keys.push(MappedKey::Keyboard(code)),
+            "mouse" => keys.push(MappedKey::Mouse(code)),
+            _ => {}
+        }
+    }
+    Ok(ControlInput::MappedKeys { keys, pressed })
 }
 
 /// Official 0x5ddb30 state decoder field widths: `index` and triggers are bytes, `buttons` u16,
@@ -74,6 +100,8 @@ pub fn decode_control(data: &[u8]) -> Result<ControlMessage, String> {
         "kbd_press" => ControlInput::Keyboard { key: integer(&v, "key")?, pressed: true },
         "kbd_release" => ControlInput::Keyboard { key: integer(&v, "key")?, pressed: false },
         "kbd_click" => ControlInput::KeyboardClick { key: integer(&v, "key")? },
+        "combination_keys_press" => mapped_keys(&v, true)?,
+        "combination_keys_release" => mapped_keys(&v, false)?,
         "mouse_press" => ControlInput::MouseButton { button: integer(&v, "button")?, pressed: true },
         "mouse_release" => ControlInput::MouseButton { button: integer(&v, "button")?, pressed: false },
         "mouse_click" => ControlInput::MouseClick { button: integer(&v, "button")? },
@@ -142,6 +170,35 @@ mod tests {
             ControlMessage::Input(ControlInput::Keyboard { key: 65, pressed: false }));
         assert_eq!(decode_control(br#"{"action":"mouse_press","button":2}"#).unwrap(),
             ControlMessage::Input(ControlInput::MouseButton { button: 2, pressed: true }));
+    }
+
+    #[test]
+    fn recognizes_mobile_mapped_key_batches() {
+        for (action, pressed) in [("combination_keys_press", true), ("combination_keys_release", false)] {
+            let frame = serde_json::json!({
+                "action": action,
+                "input_keys": r#"[{"input_device":"keyboard","input_code":17},{"input_device":"mouse","input_code":2},{"input_device":"keyboard","input_code":65},{"input_device":"unknown","input_code":0}]"#,
+            });
+            assert_eq!(decode_control(&serde_json::to_vec(&frame).unwrap()).unwrap(),
+                ControlMessage::Input(ControlInput::MappedKeys {
+                    keys: vec![MappedKey::Keyboard(17), MappedKey::Mouse(2), MappedKey::Keyboard(65)],
+                    pressed,
+                }));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_mobile_mapped_key_batches() {
+        for input_keys in [
+            serde_json::json!([]),
+            serde_json::json!("{}"),
+            serde_json::json!(r#"[{"input_device":"keyboard"}]"#),
+            serde_json::json!(r#"[{"input_device":"keyboard","input_code":65},{"input_device":"mouse","input_code":1.5}]"#),
+            serde_json::json!(" ".repeat(16 * 1024 + 1)),
+        ] {
+            let frame = serde_json::json!({"action":"combination_keys_press","input_keys":input_keys});
+            assert!(decode_control(&serde_json::to_vec(&frame).unwrap()).is_err());
+        }
     }
 
     #[test]

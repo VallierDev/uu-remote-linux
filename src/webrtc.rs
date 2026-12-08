@@ -1934,13 +1934,14 @@ impl WebRtcSession {
                                         if screen.backend == crate::desktop_backend::DesktopBackend::Portal
                                             && (screen.init_error.is_some() || !desktop_ready) { return; }
                                         if !crate::wayland::input_ready() {return;}
-                                        use crate::control_protocol::ControlInput;
+                                        use crate::control_protocol::{ControlInput, MappedKey};
                                         // Separate receipt budgets keep motion floods from hiding clicks.
-                                        static RECEIPTS: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+                                        static RECEIPTS: [std::sync::atomic::AtomicUsize; 5] = [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
                                         let (slot, kind) = match &event {
                                             ControlInput::MouseButton {..} | ControlInput::MouseClick {..} => (0, "button"),
                                             ControlInput::Keyboard {..} | ControlInput::KeyboardClick {..} | ControlInput::TextInput {..} => (1, "keyboard"),
                                             ControlInput::GamepadConnect {..} | ControlInput::GamepadDisconnect {..} | ControlInput::GamepadUpdate {..} => (3, "gamepad"),
+                                            ControlInput::MappedKeys {..} => (4, "mapped_keys"),
                                             _ => (2, "motion"),
                                         };
                                         if RECEIPTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -1966,6 +1967,14 @@ impl WebRtcSession {
                                                         ControlInput::MouseScroll {dx,dy} => input_worker.mouse_scroll(*dx,*dy),
                                                         ControlInput::Keyboard {key, pressed} => input_worker.windows_key_event(*key, *pressed),
                                                         ControlInput::KeyboardClick {key} => {input_worker.windows_key_event(*key, true);input_worker.windows_key_event(*key, false);},
+                                                        ControlInput::MappedKeys {keys,pressed} => {
+                                                            for key in keys {
+                                                                match *key {
+                                                                    MappedKey::Keyboard(code) => input_worker.windows_key_event(code,*pressed),
+                                                                    MappedKey::Mouse(code) => input_worker.wire_mouse_button(code,*pressed),
+                                                                }
+                                                            }
+                                                        }
                                                         ControlInput::MouseButton {button,pressed} => input_worker.wire_mouse_button(*button,*pressed),
                                                         ControlInput::MouseClick {button} => {input_worker.wire_mouse_button(*button,true);input_worker.wire_mouse_button(*button,false);},
                                                         ControlInput::GamepadConnect {index} => input_worker.wire_gamepad_connect(*index),
