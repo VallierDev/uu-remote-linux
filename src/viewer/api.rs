@@ -203,9 +203,10 @@ impl Api {
                 None=>None,
             },
         };
-        // Observed device/share platforms: 1 = Windows (also our Linux host), 4 = Mac.
+        // The official Linux host reports platform 8 and accepts Windows VK codes
+        // (verified over a desktop session with a single key and a Shift combination).
         match platform {
-            Some(1)=>Ok(false),
+            Some(1 | 8)=>Ok(false),
             Some(4)=>Ok(true),
             _=>Err(Error::UnknownKeyboardPlatform),
         }
@@ -332,6 +333,7 @@ mod http_tests {
         let api=Api::new(signer(),"http://127.0.0.1:1");
         for device in [None,Some("synthetic-device")] {
             assert_eq!(api.target_is_mac(&room(Some(1)),device).await,Ok(false));
+            assert_eq!(api.target_is_mac(&room(Some(8)),device).await,Ok(false));
             assert_eq!(api.target_is_mac(&room(Some(4)),device).await,Ok(true));
             for platform in [0,-1,2,3,5,999,i32::MIN,i32::MAX] {
                 assert_eq!(api.target_is_mac(&room(Some(platform)),device).await,Err(Error::UnknownKeyboardPlatform));
@@ -342,7 +344,7 @@ mod http_tests {
     #[tokio::test]
     async fn keyboard_platform_looks_up_only_the_selected_account_device(){
         for list in ["my_binded_devices","others_shared_devices"] {
-            for (platform,mac) in [(1,false),(4,true)] {
+            for (platform,mac) in [(1,false),(4,true),(8,false)] {
                 let data=json!({list:[{"device_id":"unrelated","platform":4},
                     {"device_id":"synthetic-device","platform":platform}]});
                 let(url,job)=server(vec![(200,json!({"code":0,"data":data}))]).await;

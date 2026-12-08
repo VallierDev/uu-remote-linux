@@ -4,12 +4,13 @@
 
 > **A note first**
 >
-> NetEase UU Remote (网易 UU 远程) is a great remote-desktop tool, but there is no Linux version on its
-> official website. So, with the help of Claude and Codex, I wrote this open-source Linux host: install it,
+> When this project began, NetEase UU Remote (网易 UU 远程) had yet to release a Linux version on its
+> official website. With the help of Claude and Codex, I wrote this open-source Linux host: install it,
 > and you can control your Linux machine from the official Mac / Windows / mobile UU Remote clients.
 > It now also ships an **experimental Linux viewer**, `uuremote-viewer`, that controls official Windows / Mac hosts or this
 > project's host from Linux (desktop, file transfer, terminal, port mapping, remote assistance; see
 > [below](#experimental-native-viewer-uuremote-viewer)).
+> The viewer also supports desktop connections to the official Linux host.
 > Desktop-less **Synology / NAS** boxes can run it in Docker: [deployment guide](docs/deploy-nas-docker.md#english), image
 > [`ghcr.io/vallierdev/uu-remote-linux`](https://github.com/VallierDev/uu-remote-linux/pkgs/container/uu-remote-linux).
 >
@@ -711,6 +712,7 @@ For account-connected Mac desktops, explicit FFmpeg errors about missing startup
 `uuremote-viewer` is a Linux **viewer/controller**: it connects to and controls other devices on your UU account (official Windows / Mac
 hosts or this project's Linux host), and can start remote assistance with someone's device ID and code. It is experimental and
 separate from the host `uuremote-server`; the default host build and behaviour are unchanged.
+Desktop connections to the official Linux host use the same keyboard codes as Windows hosts.
 
 **Get it**: release tarballs include `uuremote-viewer` (x86_64) from this version on. Runtime needs GTK3, SDL2 (Ubuntu/Debian:
 `libsdl2-2.0-0`) and the `ffmpeg` command; SDL desktop windows synchronize text clipboard directly on Wayland/X11 without extra clipboard tools; the terminal needs a local
