@@ -36,7 +36,11 @@ for so in libuu-wayland.so libuu-portal.so; do
 done
 common=$src/packaging/common
 if [ -d "$common/desktop" ]; then
-  put 644 "$common/desktop/uu-remote-linux.svg" "$share/icons/hicolor/scalable/apps/uu-remote-linux.svg"
+  icon=$share/icons/hicolor/scalable/apps/uu-remote-linux.svg
+  # Match the Omarchy link even if its generated SVG is temporarily absent.
+  if [ ! -L "$icon" ] || [ "$(readlink "$icon")" != "$HOME/.local/state/omarchy/current/icons/uu-remote-linux.svg" ]; then
+    put 644 "$common/desktop/uu-remote-linux.svg" "$icon"
+  fi
   put 644 "$common/desktop/uu-remote-linux.desktop" "$share/applications/uu-remote-linux.desktop"
   [ -f "$bin/uuremote-viewer" ] && put 644 "$common/desktop/uu-remote-linux-viewer.desktop" "$share/applications/uu-remote-linux-viewer.desktop"
 fi
