@@ -210,6 +210,9 @@ The script installs the binaries and plugins under `~/.local`, writes the system
 FFmpeg with libx264 (without it the viewer stays on 正在传输画面). A missing FFmpeg is installed through sudo with apt or pacman;
 Fedora needs RPM Fusion and openSUSE needs Packman first, and the script only prints the command instead of adding third-party repositories.
 On Omarchy, upgrades preserve an existing theme-managed launcher icon link.
+When an Omarchy tarball install or upgrade includes both the host and viewer, the app menu shows the viewer by default.
+Open the host window from **This device → Open host window** in the viewer or run `uuremote-server show`.
+Pass `--show-host-launcher` on install or upgrade to show both entries. Host-only tarballs and other desktops keep their usual menu entries.
 The host also checks FFmpeg at startup and on every desktop connection: when it is not runnable it logs an error and shows a desktop notification (without a notification daemon it opens its window with a red hint), at most every 5 minutes. Install it and reconnect; no restart is needed.
 
 One package covers X11, wlroots compositors (Hyprland, Sway, niri) and GNOME/KDE Wayland: the backend is chosen from the
