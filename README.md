@@ -26,7 +26,7 @@
 Omarchy 4.6 用户可以将 [Papercraft 或 Arcade 图标模板](contrib/omarchy/icons)复制到 `~/.config/omarchy/icons/<图标包>/`（目录名为 `papercraft` 或 `arcade`），再用 `omarchy icons set <图标包>` 刷新。两个启动项共用同一个图标，并随当前配色换色。
 如果旧安装在 `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg` 留下了普通文件，先将它移到备份位置，再把仓库里的[默认图标](packaging/common/desktop/uu-remote-linux.svg)复制到 `~/.config/omarchy/icons/original/`，让 Omarchy 接管原路径并保留 Original 图标。
 
-已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
+已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。WebP 壁纸在上传前用 FFmpeg 转成 JPEG。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
 
 在控制端的 **设置 → 常规 → 外观**，或主机 / 工具窗口的齿轮设置按钮中选择 **跟随系统 / 浅色 / 深色**（默认跟随系统）。
 选择保存在 `$XDG_CONFIG_HOME/uuremote/theme`（默认 `~/.config/uuremote/theme`）。
