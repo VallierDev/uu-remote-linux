@@ -699,11 +699,12 @@ static GtkWidget *edit_button(const char *what) { GtkWidget *b = button(L("编�
 static gboolean settings_hidden(GtkWidget *w, GdkEvent *e, gpointer d) { (void)e; (void)d; gtk_widget_hide(w); return TRUE; }
 static gboolean settings_key(GtkWidget *w, GdkEventKey *e, gpointer d) { (void)d; if (e->keyval == GDK_KEY_Escape) { gtk_widget_hide(w); return TRUE; } return FALSE; }
 // Compositors such as Hyprland draw no title bar, so windows carry their own (with a close button).
-static void own_titlebar(GtkWidget *w, const char *title) {
+static GtkHeaderBar *own_titlebar(GtkWidget *w, const char *title) {
     GtkWidget *bar = gtk_header_bar_new();
     gtk_header_bar_set_title(GTK_HEADER_BAR(bar), title);
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(bar), TRUE);
     gtk_window_set_titlebar(GTK_WINDOW(w), bar);
+    return GTK_HEADER_BAR(bar);
 }
 static atomic_int host_active;
 static GtkWidget *host_switch;
@@ -864,10 +865,13 @@ static void *run(void *arg) {
         uu_theme_init();
         uu_theme_load_css(CSS);
         window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-        gtk_window_set_title(GTK_WINDOW(window), L("UU 远程 Linux 控制端（非官方）", "UU Remote Linux viewer (unofficial)"));
+        const char *title = L("UU 远程 Linux 控制端（非官方）", "UU Remote Linux viewer (unofficial)");
+        gtk_window_set_title(GTK_WINDOW(window), title);
         gtk_window_set_default_size(GTK_WINDOW(window), 1080, 720);
         g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
-        own_titlebar(window, L("UU 远程 Linux 控制端（非官方）", "UU Remote Linux viewer (unofficial)"));
+        GtkHeaderBar *bar = own_titlebar(window, title);
+        // The page heading is drawn below. Keep the title used by the window manager.
+        gtk_header_bar_set_custom_title(bar, gtk_label_new(NULL));
         GtkWidget *root = hbox(0); add_class(root, "launcher");
         // Sidebar
         GtkWidget *side = vbox(0); add_class(side, "sidebar"); gtk_widget_set_size_request(side, 220, -1);
