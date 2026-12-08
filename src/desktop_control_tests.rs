@@ -338,6 +338,41 @@ async fn locked_control_unlock_requests_and_tools_work_without_a_video_frame() {
 }
 
 #[tokio::test]
+async fn mobile_mapped_keys_dispatch_press_and_release_on_control() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let input = Arc::new(InputInjector::without_desktop());
+        let mut screen = ScreenCapture::unavailable("synthetic mobile input desktop".into());
+        screen.backend = crate::desktop_backend::DesktopBackend::Portal;
+        screen.init_error = None;
+        let (_lock, locked) = tokio::sync::watch::channel(Some(true));
+        let portal = Arc::new(crate::desktop_session::PortalDesktop::with_lock_state(Arc::new(screen), locked));
+        let (host, mut viewer) = connect(input.clone(), true, Some(portal), &["CONTROL_DATA_CHANNEL"]).await;
+        receive(&mut viewer.messages, "CONTROL_DATA_CHANNEL", 13).await;
+
+        let before = input.portal_input_counts_for_test();
+        for action in ["combination_keys_press", "combination_keys_release"] {
+            let message = serde_json::json!({
+                "action": action,
+                "input_keys": r#"[{"input_device":"keyboard","input_code":17},{"input_device":"mouse","input_code":2},{"input_device":"keyboard","input_code":65}]"#,
+            });
+            send(&viewer, "CONTROL_DATA_CHANNEL", serde_json::to_vec(&message).unwrap()).await;
+        }
+        // Echo acknowledges that the ordered CONTROL channel has dispatched both batches.
+        send(&viewer, "CONTROL_DATA_CHANNEL", crate::initialization::envelope(331, 0, 3, &[8, 0])).await;
+        loop {
+            let response = receive(&mut viewer.messages, "CONTROL_DATA_CHANNEL", 3).await;
+            let args: serde_json::Value = serde_json::from_slice(body(body(&response, 3).unwrap(), 2).unwrap()).unwrap();
+            if args["seq"] == 331 { break; }
+        }
+        let after = input.portal_input_counts_for_test();
+        assert_eq!(after[1] - before[1], 2, "mapped mouse press and release");
+        assert_eq!(after[2] - before[2], 4, "both mapped keyboard keys must press and release");
+        host.pc.close().await.unwrap();
+        viewer.pc.close().await.unwrap();
+    }).await.expect("mobile mapped-key CONTROL regression exceeded deadline");
+}
+
+#[tokio::test]
 async fn gamepad_control_input_is_fire_and_forget_and_keeps_keyboard_dispatch() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let input = Arc::new(InputInjector::without_desktop());
