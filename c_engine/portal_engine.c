@@ -983,6 +983,27 @@ static int notify(struct uu_portal *p, const char *method, GVariant *parameters)
     }
     g_variant_unref(reply); return 0;
 }
+/* Pointer motion arrives at up to 250 Hz. A synchronous round trip per event
+ * stalls the input worker (#185), so motion is sent without waiting for a
+ * reply. Buttons, keys and scrolls stay synchronous: their failures drive
+ * fallbacks. One connection keeps the send order, so a click never overtakes
+ * the motion queued before it. */
+static int notify_motion(struct uu_portal *p, const char *method, GVariant *parameters) {
+    if (!uu_portal_alive(p)) { g_variant_ref_sink(parameters); g_variant_unref(parameters); return 9; }
+    GDBusMessage *message = g_dbus_message_new_method_call(DEST, PATH, REMOTE, method);
+    g_dbus_message_set_body(message, parameters);
+    g_dbus_message_set_flags(message, G_DBUS_MESSAGE_FLAGS_NO_REPLY_EXPECTED);
+    GError *error = NULL;
+    gboolean sent = g_dbus_connection_send_message(p->bus, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, &error);
+    g_object_unref(message);
+    if (!sent) {
+        static atomic_uint failures = 0;
+        if (atomic_fetch_add(&failures, 1) < 12)
+            fprintf(stderr, "Portal input method failed: method=%s remote_error=unavailable\n", method);
+        g_clear_error(&error); return 9;
+    }
+    return 0;
+}
 void uu_portal_logical_size(struct uu_portal *p, uint32_t *width, uint32_t *height) {
     /* Stream size is optional; unknown logical geometry keeps the existing
      * pixel-sized inventory without preventing capture or uinput. */
@@ -996,9 +1017,9 @@ int uu_portal_move(struct uu_portal *p, double x, double y, int relative) {
     if (!relative && (x < 0 || y < 0 || x >= p->width || y >= p->height)) return 11;
     int result = prepare_input(p); if (result) return result;
     if (p->ei) return portal_eis_move(p, x, y, relative);
-    if (relative) return notify(p, "NotifyPointerMotion", g_variant_new("(o@a{sv}dd)", p->session, empty_options(),
+    if (relative) return notify_motion(p, "NotifyPointerMotion", g_variant_new("(o@a{sv}dd)", p->session, empty_options(),
         x * p->logical_width / p->width, y * p->logical_height / p->height));
-    return notify(p, "NotifyPointerMotionAbsolute", g_variant_new("(o@a{sv}udd)", p->session, empty_options(), p->node,
+    return notify_motion(p, "NotifyPointerMotionAbsolute", g_variant_new("(o@a{sv}udd)", p->session, empty_options(), p->node,
         p->absolute_stream_pixels ? x : x * p->logical_width / p->width,
         p->absolute_stream_pixels ? y : y * p->logical_height / p->height));
 }
