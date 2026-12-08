@@ -179,6 +179,35 @@ static void verify_local_cards(void) {
     g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
 }
 
+static GtkWidget *assist_id_entry(GtkWidget *w) {
+    if (GTK_IS_ENTRY(w) && g_object_get_data(G_OBJECT(w), "assist-code")) return w;
+    if (!GTK_IS_CONTAINER(w)) return NULL;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(w));
+    GtkWidget *found = NULL;
+    for (GList *c = children; c && !found; c = c->next) found = assist_id_entry(c->data);
+    g_list_free(children);
+    return found;
+}
+
+static void verify_compact_assist(void) {
+    GtkWidget *page = gtk_stack_get_visible_child(GTK_STACK(stack));
+    GtkWidget *entry = assist_id_entry(page);
+    g_assert_nonnull(entry);
+    GtkWidget *code = g_object_get_data(G_OBJECT(entry), "assist-code");
+    int width;
+    gtk_window_get_size(GTK_WINDOW(window), &width, NULL);
+    g_assert_cmpint(width, <=, 800);
+    g_assert_true(gtk_widget_get_mapped(assist_local.action));
+    g_assert_cmpint(gtk_widget_get_allocated_height(assist_local.action), >=, 44);
+    g_assert_true(gtk_widget_get_mapped(entry));
+    g_assert_true(gtk_widget_get_mapped(code));
+    g_assert_cmpint(gtk_widget_get_allocated_height(entry), >=, 44);
+    g_assert_cmpint(gtk_widget_get_allocated_width(entry), ==, gtk_widget_get_allocated_width(code));
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == code);
+    g_assert_false(gtk_entry_get_visibility(GTK_ENTRY(code)));
+}
+
 #endif
 static gboolean verify(gpointer unused) {
     (void)unused;
@@ -200,7 +229,37 @@ static gboolean verify(gpointer unused) {
     }
 #if defined(UI_VIEWER)
     if (stage == 3) {
+        char *path = g_strconcat(output, ".device.png", NULL);
+        gboolean painted = snapshot(window, path);
+        g_free(path);
+        if (!painted) return G_SOURCE_CONTINUE;
+        g_assert_false(gtk_widget_get_visible(preview_bg));
+        load_thumb(output); // The synthetic device-list screenshot is a valid cached image.
+        g_assert_true(gtk_widget_get_visible(preview_bg));
+        load_thumb("");
+        g_assert_false(gtk_widget_get_visible(preview_bg));
+        logged_in = 0;
+        show_page("assist", L("远程协助", "Remote assistance"));
+        uu_viewer_ui_set_devices("");
+        apply_devices(NULL);
+        apply_login(NULL);
+        GtkListBox *assist_nav = GTK_LIST_BOX(assist_list);
+        gtk_list_box_select_row(assist_nav, gtk_list_box_get_row_at_index(assist_nav, 0));
+        stage++;
+        return G_SOURCE_CONTINUE;
+    }
+    if (stage == 4) {
         char *path = g_strconcat(output, ".assist.png", NULL);
+        gboolean painted = snapshot(window, path);
+        g_free(path);
+        if (!painted) return G_SOURCE_CONTINUE;
+        gtk_window_resize(GTK_WINDOW(window), 800, 560);
+        stage++;
+        return G_SOURCE_CONTINUE;
+    }
+    if (stage == 5) {
+        verify_compact_assist();
+        char *path = g_strconcat(output, ".compact.png", NULL);
         gboolean painted = snapshot(window, path);
         g_free(path);
         if (!painted) return G_SOURCE_CONTINUE;
@@ -247,11 +306,11 @@ static gboolean verify(gpointer unused) {
 #if defined(UI_VIEWER)
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), original_mode);
     gtk_widget_hide(settings_window);
-    uu_viewer_ui_set_devices("");
+    uu_viewer_ui_set_devices("remote\tRemote workstation\t1\t1\t0\n");
     apply_devices(NULL);
+    logged_in = 1;
     apply_login(NULL);
-    GtkListBox *assist_nav = GTK_LIST_BOX(assist_list);
-    gtk_list_box_select_row(assist_nav, gtk_list_box_get_row_at_index(assist_nav, 0));
+    show_device(0);
     uu_viewer_ui_set_local_host(LOCAL_HOST_RUNNING);
     local_host_idle(NULL);
     stage++;
