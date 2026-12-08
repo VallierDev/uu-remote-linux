@@ -8,11 +8,15 @@ static GVariant *test_call(GDBusConnection *, const gchar *, const gchar *, cons
 static GVariant *test_connect(GDBusConnection *, const gchar *, const gchar *, const gchar *,
     const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint,
     GUnixFDList *, GUnixFDList **, GCancellable *, GError **);
+static gboolean test_send(GDBusConnection *, GDBusMessage *, GDBusSendMessageFlags,
+    volatile guint32 *, GError **);
 #define g_dbus_connection_call_sync test_call
 #define g_dbus_connection_call_with_unix_fd_list_sync test_connect
+#define g_dbus_connection_send_message test_send
 #include "../c_engine/portal_engine.c"
 #undef g_dbus_connection_call_sync
 #undef g_dbus_connection_call_with_unix_fd_list_sync
+#undef g_dbus_connection_send_message
 
 enum response_mode { UNKNOWN_METHOD, NOT_SUPPORTED, TEMPORARY_FAILURE, NO_FDS, BAD_INDEX, DISCONNECTED };
 static enum response_mode mode;
@@ -55,6 +59,19 @@ static GVariant *test_call(GDBusConnection *bus, const gchar *dest, const gchar 
     legacy_calls++;
     g_variant_ref_sink(parameters); g_variant_unref(parameters);
     return g_variant_ref_sink(g_variant_new("()"));
+}
+
+/* Pointer motion is fire-and-forget: it must not wait for a reply. */
+static gboolean test_send(GDBusConnection *bus, GDBusMessage *message, GDBusSendMessageFlags flags,
+    volatile guint32 *serial, GError **error) {
+    assert(g_dbus_message_get_flags(message) & G_DBUS_MESSAGE_FLAGS_NO_REPLY_EXPECTED);
+    assert(!strcmp(g_dbus_message_get_destination(message), DEST) && !strcmp(g_dbus_message_get_path(message), PATH));
+    const char *method = g_dbus_message_get_member(message);
+    assert(!strcmp(method, "NotifyPointerMotion") || !strcmp(method, "NotifyPointerMotionAbsolute"));
+    GVariant *reply = test_call(bus, DEST, PATH, g_dbus_message_get_interface(message), method,
+        g_dbus_message_get_body(message), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, error);
+    g_variant_unref(reply);
+    return TRUE;
 }
 
 static GVariant *test_connect(GDBusConnection *bus, const gchar *dest, const gchar *path,
