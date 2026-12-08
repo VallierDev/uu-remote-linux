@@ -1,7 +1,7 @@
 //! Official device-card background reporting. Protocol evidence: docs/wallpaper-protocol.md.
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::auth::UUAuthClient;
 
 const LIMIT: usize = 10 * 1024 * 1024;
@@ -217,6 +217,32 @@ fn image_type(image: &[u8]) -> Option<&'static str> {
     else { None }
 }
 
+async fn webp_to_jpeg(image: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut child = crate::video::ffmpeg_command()
+        .args(["-nostdin", "-loglevel", "error", "-f", "webp_pipe", "-i", "pipe:0",
+            "-frames:v", "1", "-map_metadata", "-1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+        .spawn().map_err(|_| "webp-convert")?;
+    let mut stdin = child.stdin.take().ok_or("webp-convert")?;
+    let stdout = child.stdout.take().ok_or("webp-convert")?;
+    tokio::time::timeout(TIMEOUT, async {
+        // Feed the bytes already read and hashed, in case the theme changes during conversion.
+        let write = async move { stdin.write_all(image).await };
+        let read = async move {
+            let mut jpeg = Vec::new();
+            stdout.take((LIMIT + 1) as u64).read_to_end(&mut jpeg).await?;
+            Ok(jpeg)
+        };
+        let (_, jpeg) = tokio::try_join!(write, read).map_err(|_| "webp-convert")?;
+        if jpeg.len() > LIMIT { return Err("file-size"); }
+        if !child.wait().await.map_err(|_| "webp-convert")?.success()
+            || image_type(&jpeg) != Some("image/jpeg") {
+            return Err("webp-convert");
+        }
+        Ok(jpeg)
+    }).await.map_err(|_| "webp-convert")?
+}
+
 fn api_data(status: u16, body: &serde_json::Value) -> Result<&serde_json::Value, ()> {
     if status != 200 || body.get("code").and_then(|v| v.as_i64()) != Some(0) { return Err(()); }
     body.get("data").ok_or(())
@@ -239,6 +265,12 @@ async fn json(request: reqwest::RequestBuilder) -> Result<(u16, serde_json::Valu
 }
 
 async fn publish_to(auth: &UUAuthClient, image: Vec<u8>, base: &str, http: &reqwest::Client) -> Result<(), &'static str> {
+    // The UU file service rejects WebP but accepts JPEG and PNG.
+    let (image, mime) = match image_type(&image) {
+        Some("image/webp") => (webp_to_jpeg(&image).await?, "image/jpeg"),
+        Some(mime) => (image, mime),
+        None => return Err("file-type"),
+    };
     let path = "/api/v1/tool/fp/token?filetype=1";
     let result = json(http.get(format!("{base}{path}")).headers(auth.build_headers("GET", path, ""))).await.map_err(|_| "token-request")?;
     let data = api_data(result.0, &result.1).map_err(|_| "token-response")?;
@@ -249,7 +281,7 @@ async fn publish_to(auth: &UUAuthClient, image: Vec<u8>, base: &str, http: &reqw
     if image.len() as u64 > max { return Err("file-size"); }
     // Filepicker takes raw bytes and its own Authorization value, never account headers.
     let response = json(http.post(url).header("Authorization", token)
-        .header("Content-Type", image_type(&image).ok_or("file-type")?).body(image)
+        .header("Content-Type", mime).body(image)
     ).await.map_err(|_| "file-upload")?;
     if response.0 != 200 { return Err("file-upload-status"); }
     let url = response.1.get("url").and_then(|v| v.as_str()).ok_or("file-response")?;
@@ -368,11 +400,16 @@ mod tests {
             token: "fixture-account-token".into(), csrf: "fixture-csrf".into(),
             sign_key: "fixture-key".into(), ..Default::default()
         });
-        for scenario in ["success", "token-failed", "too-large", "upload-failed", "report-failed"] {
+        let ffmpeg_available = tokio::time::timeout(Duration::from_secs(5),
+            crate::video::ffmpeg_command().arg("-version").kill_on_drop(true).output()).await
+            .is_ok_and(|result| result.is_ok_and(|output| output.status.success()));
+        for scenario in ["success", "token-failed", "too-large", "upload-failed", "report-failed", "webp", "webp-too-large"] {
+            let webp = scenario.starts_with("webp");
+            if webp && !ffmpeg_available { continue; }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("https://localhost:{}", listener.local_addr().unwrap().port());
             let server_base = base.clone(); let acceptor = acceptor.clone();
-            let steps = match scenario { "token-failed" | "too-large" => 1, "upload-failed" => 2, _ => 3 };
+            let steps = match scenario { "token-failed" | "too-large" | "webp-too-large" => 1, "upload-failed" => 2, _ => 3 };
             let server = tokio::spawn(async move {
                 for step in 0..steps {
                     let (socket, _) = listener.accept().await.unwrap();
@@ -392,13 +429,19 @@ mod tests {
                             assert!(headers.contains("x-param-sign:")); assert!(body.is_empty());
                             (200, serde_json::json!({"code":if scenario=="token-failed" {1120}else{0},
                                 "data":{"token":"fixture-file-token","req_url":format!("{server_base}/upload"),"ttl":60,
-                                    "max_size":if scenario=="too-large" {1}else{1024}}}))
+                                    "max_size":match scenario { "too-large" => 1, "webp-too-large" => 128, _ => 1024 }}}))
                         }
                         1 => {
                             assert!(headers.starts_with("post /upload "));
                             assert!(headers.contains("authorization: fixture-file-token\r\n"));
                             for secret in ["fixture-account-token", "fixture-csrf", "cookie:", "x-param-"] { assert!(!headers.contains(secret)); }
-                            assert_eq!(body, b"\x89PNG\r\n\x1a\n");
+                            if scenario == "webp" {
+                                assert!(headers.contains("content-type: image/jpeg\r\n"));
+                                assert_eq!(image_type(&body), Some("image/jpeg"));
+                            } else {
+                                assert!(headers.contains("content-type: image/png\r\n"));
+                                assert_eq!(body, b"\x89PNG\r\n\x1a\n");
+                            }
                             (if scenario=="upload-failed" {500}else{200}, serde_json::json!({"url":"https://example.invalid/wallpaper.png","fsize":8,"md5":"fixture","mime":"image/png"}))
                         }
                         _ => {
@@ -414,8 +457,16 @@ mod tests {
                     tls.shutdown().await.unwrap();
                 }
             });
-            let result = tokio::time::timeout(Duration::from_secs(5), publish_to(&auth, b"\x89PNG\r\n\x1a\n".to_vec(), &base, &http)).await.unwrap();
-            assert_eq!(result.is_ok(), scenario == "success", "{scenario}");
+            let image = if webp {
+                use base64::Engine;
+                // A synthetic 16x16 solid blue lossless WebP.
+                base64::engine::general_purpose::STANDARD.decode("UklGRhwAAABXRUJQVlA4TA8AAAAvD8ADAAcQ0f/+ByKi/wEA").unwrap()
+            } else {
+                b"\x89PNG\r\n\x1a\n".to_vec()
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), publish_to(&auth, image, &base, &http)).await.unwrap();
+            assert_eq!(result.is_ok(), matches!(scenario, "success" | "webp"), "{scenario}");
+            if scenario == "webp-too-large" { assert_eq!(result, Err("file-size")); }
             tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         }
     }

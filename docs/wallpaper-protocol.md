@@ -42,6 +42,8 @@ On Hyprland, Omarchy's `omarchy/current/background` link is read from `XDG_STATE
 (default `~/.config`). Wallpaper/theme changes are followed on the next check.
 Other compositor-specific wallpaper daemons are not inferred.
 `UU_WALLPAPER=/absolute/path/image.png` selects a file explicitly; `UU_WALLPAPER_UPLOAD=0` disables
-reporting. PNG, JPEG, and WebP are supported. No desktop screenshot fallback is used.
+reporting. PNG and JPEG are sent as-is. The UU file service rejects WebP, so the host converts
+it to JPEG with the configured FFmpeg before requesting an upload token. Change detection uses
+the original image bytes, and upload size limits apply to the converted JPEG. No desktop screenshot fallback is used.
 
 Only success/failure is logged. Paths, hashes, URLs, response bodies and credentials stay out of logs.
