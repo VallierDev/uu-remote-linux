@@ -1,27 +1,38 @@
 //! Official device-card background reporting. Protocol evidence: docs/wallpaper-protocol.md.
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::auth::UUAuthClient;
 
 const LIMIT: usize = 10 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+type ImageHash = [u8; 32];
+
+struct PendingJpeg {
+    source_hash: ImageHash,
+    bytes: Bytes,
+}
 
 pub fn start(auth: Arc<UUAuthClient>) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         if auth.creds.user_id.is_empty() || crate::desktop_backend::headless()
             || std::env::var("UU_WALLPAPER_UPLOAD").as_deref() == Ok("0") { return; }
         let mut previous = None;
+        let mut pending_jpeg = None;
         loop {
             if let Some(path) = source().await {
                 match read_image(&path).await {
                     Ok(image) => {
-                        let hash = Sha256::digest(&image).to_vec();
-                        if previous.as_ref() != Some(&hash) {
-                            match publish(&auth, image).await {
+                        let hash = Sha256::digest(&image).into();
+                        if previous != Some(hash) {
+                            match publish(&auth, image, hash, &mut pending_jpeg).await {
                                 Ok(()) => { previous = Some(hash); log::info!("Device wallpaper synchronized"); }
                                 Err(stage) => log::warn!("Device wallpaper synchronization failed: stage={stage}; will retry"),
                             }
+                        } else {
+                            // The user may have returned to the last reported wallpaper after a failed upload.
+                            pending_jpeg = None;
                         }
                     }
                     Err(()) => log::debug!("Device wallpaper unavailable or unsupported"),
@@ -218,6 +229,8 @@ fn image_type(image: &[u8]) -> Option<&'static str> {
 }
 
 async fn webp_to_jpeg(image: &[u8]) -> Result<Vec<u8>, &'static str> {
+    #[cfg(test)]
+    tests::WEBP_CONVERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut child = crate::video::ffmpeg_command()
         .args(["-nostdin", "-loglevel", "error", "-f", "webp_pipe", "-i", "pipe:0",
             "-frames:v", "1", "-map_metadata", "-1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"])
@@ -248,9 +261,9 @@ fn api_data(status: u16, body: &serde_json::Value) -> Result<&serde_json::Value,
     body.get("data").ok_or(())
 }
 
-async fn publish(auth: &UUAuthClient, image: Vec<u8>) -> Result<(), &'static str> {
+async fn publish(auth: &UUAuthClient, image: Vec<u8>, hash: ImageHash, pending_jpeg: &mut Option<PendingJpeg>) -> Result<(), &'static str> {
     let http = crate::auth::http_client_builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "http-client")?;
-    publish_to(auth, image, auth.creds.api_base(), &http).await
+    publish_to(auth, image, hash, pending_jpeg, auth.creds.api_base(), &http).await
 }
 
 async fn json(request: reqwest::RequestBuilder) -> Result<(u16, serde_json::Value), ()> {
@@ -264,11 +277,20 @@ async fn json(request: reqwest::RequestBuilder) -> Result<(u16, serde_json::Valu
     Ok((status, serde_json::from_slice(&bytes).map_err(|_| ())?))
 }
 
-async fn publish_to(auth: &UUAuthClient, image: Vec<u8>, base: &str, http: &reqwest::Client) -> Result<(), &'static str> {
+async fn publish_to(auth: &UUAuthClient, image: Vec<u8>, hash: ImageHash, pending_jpeg: &mut Option<PendingJpeg>, base: &str, http: &reqwest::Client) -> Result<(), &'static str> {
+    if pending_jpeg.as_ref().is_some_and(|jpeg| jpeg.source_hash != hash) { *pending_jpeg = None; }
     // The UU file service rejects WebP but accepts JPEG and PNG.
     let (image, mime) = match image_type(&image) {
-        Some("image/webp") => (webp_to_jpeg(&image).await?, "image/jpeg"),
-        Some(mime) => (image, mime),
+        Some("image/webp") => {
+            // Keep one converted image across token, upload and report failures. Bytes shares the
+            // buffer with the request, so retaining it for the next attempt needs no copy.
+            let jpeg = match pending_jpeg {
+                Some(jpeg) => jpeg,
+                None => pending_jpeg.insert(PendingJpeg { source_hash: hash, bytes: webp_to_jpeg(&image).await?.into() }),
+            };
+            (jpeg.bytes.clone(), "image/jpeg")
+        }
+        Some(mime) => (Bytes::from(image), mime),
         None => return Err("file-type"),
     };
     let path = "/api/v1/tool/fp/token?filetype=1";
@@ -290,6 +312,7 @@ async fn publish_to(auth: &UUAuthClient, image: Vec<u8>, base: &str, http: &reqw
     let body = serde_json::json!({"wallpaper_url": url}).to_string();
     let result = json(http.post(format!("{base}{path}")).headers(auth.build_headers("POST", path, &body)).body(body)).await.map_err(|_| "report-request")?;
     if result.0 != 200 || result.1.get("code").and_then(|v| v.as_i64()) != Some(0) { return Err("report-response"); }
+    *pending_jpeg = None;
     Ok(())
 }
 
@@ -303,6 +326,7 @@ fn https_url(value: &str) -> Result<reqwest::Url, ()> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    pub(super) static WEBP_CONVERSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     #[tokio::test]
     async fn kde_config_uses_plasma5_when_plasma6_reader_is_unavailable() {
         use std::os::unix::fs::PermissionsExt;
@@ -403,15 +427,18 @@ mod tests {
         let ffmpeg_available = tokio::time::timeout(Duration::from_secs(5),
             crate::video::ffmpeg_command().arg("-version").kill_on_drop(true).output()).await
             .is_ok_and(|result| result.is_ok_and(|output| output.status.success()));
-        for scenario in ["success", "token-failed", "too-large", "upload-failed", "report-failed", "webp", "webp-too-large"] {
+        for scenario in ["success", "token-failed", "too-large", "upload-failed", "report-failed", "webp", "webp-too-large", "webp-retry"] {
             let webp = scenario.starts_with("webp");
             if webp && !ffmpeg_available { continue; }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("https://localhost:{}", listener.local_addr().unwrap().port());
             let server_base = base.clone(); let acceptor = acceptor.clone();
-            let steps = match scenario { "token-failed" | "too-large" | "webp-too-large" => 1, "upload-failed" => 2, _ => 3 };
+            let steps = match scenario { "token-failed" | "too-large" | "webp-too-large" => 1, "upload-failed" => 2, "webp-retry" => 8, _ => 3 };
             let server = tokio::spawn(async move {
-                for step in 0..steps {
+                let mut first_jpeg = None;
+                for request in 0..steps {
+                    let step = if scenario != "webp-retry" || request < 3 { request }
+                        else if request < 5 { request - 3 } else { request - 5 };
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut tls = acceptor.accept(socket).await.unwrap();
                     let mut bytes = Vec::new(); let mut byte = [0u8; 1];
@@ -435,21 +462,29 @@ mod tests {
                             assert!(headers.starts_with("post /upload "));
                             assert!(headers.contains("authorization: fixture-file-token\r\n"));
                             for secret in ["fixture-account-token", "fixture-csrf", "cookie:", "x-param-"] { assert!(!headers.contains(secret)); }
-                            if scenario == "webp" {
+                            if webp {
                                 assert!(headers.contains("content-type: image/jpeg\r\n"));
                                 assert_eq!(image_type(&body), Some("image/jpeg"));
                             } else {
                                 assert!(headers.contains("content-type: image/png\r\n"));
                                 assert_eq!(body, b"\x89PNG\r\n\x1a\n");
                             }
-                            (if scenario=="upload-failed" {500}else{200}, serde_json::json!({"url":"https://example.invalid/wallpaper.png","fsize":8,"md5":"fixture","mime":"image/png"}))
+                            if scenario == "webp-retry" {
+                                match request {
+                                    1 => first_jpeg = Some(body),
+                                    4 => assert_eq!(Some(&body), first_jpeg.as_ref(), "retry must upload the same JPEG"),
+                                    6 => assert_ne!(Some(&body), first_jpeg.as_ref(), "changed wallpaper needs a new JPEG"),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            (if scenario=="upload-failed" || (scenario=="webp-retry" && request==4) {500}else{200}, serde_json::json!({"url":"https://example.invalid/wallpaper.png","fsize":8,"md5":"fixture","mime":"image/png"}))
                         }
                         _ => {
                             assert!(headers.starts_with("post /api/v1/device/wallpaper "));
                             assert!(headers.contains("authorization: bearer fixture-account-token\r\n"));
                             assert!(!headers.contains("fixture-file-token"));
                             assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"wallpaper_url":"https://example.invalid/wallpaper.png"}));
-                            (200, serde_json::json!({"code":if scenario=="report-failed" {1120}else{0}}))
+                            (200, serde_json::json!({"code":if scenario=="report-failed" || (scenario=="webp-retry" && request==2) {1120}else{0}}))
                         }
                     };
                     let reply = reply.to_string();
@@ -464,9 +499,25 @@ mod tests {
             } else {
                 b"\x89PNG\r\n\x1a\n".to_vec()
             };
-            let result = tokio::time::timeout(Duration::from_secs(5), publish_to(&auth, image, &base, &http)).await.unwrap();
-            assert_eq!(result.is_ok(), matches!(scenario, "success" | "webp"), "{scenario}");
-            if scenario == "webp-too-large" { assert_eq!(result, Err("file-size")); }
+            let hash = Sha256::digest(&image).into();
+            let mut pending_jpeg = None;
+            if scenario == "webp-retry" {
+                use base64::Engine;
+                use std::sync::atomic::Ordering::Relaxed;
+                let before = WEBP_CONVERSIONS.load(Relaxed);
+                assert_eq!(publish_to(&auth, image.clone(), hash, &mut pending_jpeg, &base, &http).await, Err("report-response"));
+                assert_eq!(publish_to(&auth, image, hash, &mut pending_jpeg, &base, &http).await, Err("file-upload-status"));
+                let changed = base64::engine::general_purpose::STANDARD
+                    .decode("UklGRhwAAABXRUJQVlA4TA8AAAAvD8ADAAcQ9Y/+ByKi/wEA").unwrap();
+                let changed_hash = Sha256::digest(&changed).into();
+                assert_eq!(publish_to(&auth, changed, changed_hash, &mut pending_jpeg, &base, &http).await, Ok(()));
+                assert!(pending_jpeg.is_none(), "successful report should release the JPEG");
+                assert_eq!(WEBP_CONVERSIONS.load(Relaxed) - before, 2, "retry must reuse the cached JPEG");
+            } else {
+                let result = tokio::time::timeout(Duration::from_secs(5), publish_to(&auth, image, hash, &mut pending_jpeg, &base, &http)).await.unwrap();
+                assert_eq!(result.is_ok(), matches!(scenario, "success" | "webp"), "{scenario}");
+                if scenario == "webp-too-large" { assert_eq!(result, Err("file-size")); }
+            }
             tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         }
     }
