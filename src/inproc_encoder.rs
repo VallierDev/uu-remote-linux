@@ -1940,6 +1940,7 @@ fn run_wayland_vaapi(
     let dynamic = std::env::var("UU_WAYLAND_DYNAMIC_FPS").as_deref() != Ok("0");
     let mut schedule = crate::wayland::pacing::CaptureSchedule::new(Instant::now(), config.fps);
     let mut pacing = crate::wayland::pacing::FramePacing::new(dynamic);
+    let handle = tokio::runtime::Handle::current();
     let mut report = Instant::now();
     let (mut changed_count, mut keepalive_count) = (0u64,0u64);
     while !stop.load(Ordering::Relaxed) && !units.is_closed() {
@@ -1947,7 +1948,8 @@ fn run_wayland_vaapi(
             if stop.load(Ordering::Relaxed) || units.is_closed() { return Ok(()); }
             std::thread::sleep(schedule.deadline().saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
         }
-        let Some(permit) = acquire(&budget, &units) else { return Ok(()); };
+        let Some(permit) = acquire(&budget, &units, &handle) else { return Ok(()); };
+        if stop.load(Ordering::Relaxed) { return Ok(()); }
         let mut packet = None;
         let captured = crate::wayland::capture_dmabuf(pacing.wait_for_damage(), |frame| {
             if (frame.width,frame.height) != config.input { return Err("Wayland DMA-BUF size changed".into()); }
@@ -1970,7 +1972,7 @@ fn run_wayland_vaapi(
         let mut encoded = false;
         if let Some(data) = packet {
             if !data.is_empty() {
-                if units.blocking_send(EncodedUnit {data,permit,completed_at:Instant::now()}).is_err() { return Ok(()); }
+                if units.blocking_send(EncodedUnit { data, permit, completed_at: Instant::now(), is_new: captured }).is_err() { return Ok(()); }
                 pacing.sent(Instant::now());
                 encoded = true;
             }
@@ -1997,7 +1999,7 @@ mod wayland_hardware_tests {
         let input = crate::wayland::init().expect("native Wayland desktop");
         let config = || Config {
             portal: None, display: "wayland:native".into(), input, output: None,
-            fps: 30, gop: 15, cq: 26, target_bps: 1_500_000, max_bps: 2_000_000,
+            fps: 30, gop: 15, cq: 26, abr: false, cpu: false, target_bps: 1_500_000, max_bps: 2_000_000,
             buffer_bits: 250_000, codec: crate::capture_setting::VideoCodec::H264,
             chroma: crate::capture_setting::CHROMA_420, vaapi: true,
         };
@@ -2013,6 +2015,7 @@ mod wayland_hardware_tests {
             });
             let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
             assert!(is_idr(&first.data), "restart must start with an IDR");
+            assert!(first.is_new, "initial capture is a new frame");
             drop(first);
             // Drain initial output damage, then request an IDR during the idle wait.
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -2027,6 +2030,7 @@ mod wayland_hardware_tests {
                     if is_idr(&frame.data) { return frame; }
                 }
             }).await.expect("idle PLI/IDR request must not wait for screen damage");
+            assert!(!forced.is_new, "IDR from the retained surface is not a new frame");
             drop(forced);
             assert!(tokio::time::timeout(Duration::from_millis(75), rx.recv()).await.is_err(), "test scene must remain idle");
             // Stop with a damage-only screencopy outstanding; cleanup must not hang.
