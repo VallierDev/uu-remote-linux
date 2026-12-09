@@ -109,6 +109,14 @@ impl TrackLocal for VideoTrack {
 mod tests {
     use super::*;
     use webrtc::{api::{APIBuilder, media_engine::MediaEngine}, peer_connection::configuration::RTCConfiguration};
+    fn register_new_frame(media: &mut MediaEngine) {
+        media.register_header_extension(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
+                uri: crate::rtp_metadata::NEW_FRAME_URI.into(),
+            },
+            RTPCodecType::Video, None,
+        ).unwrap();
+    }
     async fn negotiate(h264: bool, hevc: bool) {
         let mut remote_media = MediaEngine::default();
         if h264 { remote_media.register_codec(RTCRtpCodecParameters { capability: RTCRtpCodecCapability {
@@ -116,10 +124,12 @@ mod tests {
             sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(), ..Default::default()
         }, payload_type: 102, ..Default::default() }, RTPCodecType::Video).unwrap(); }
         if hevc { register_hevc(&mut remote_media).unwrap(); }
+        register_new_frame(&mut remote_media);
         let (remote_setting, host_setting, router) = crate::test_network::virtual_network().await;
         let remote = APIBuilder::new().with_setting_engine(remote_setting).with_media_engine(remote_media).build().new_peer_connection(RTCConfiguration::default()).await.unwrap();
         remote.add_transceiver_from_kind(RTPCodecType::Video, None).await.unwrap();
         let mut media = MediaEngine::default(); media.register_default_codecs().unwrap(); register_hevc(&mut media).unwrap();
+        register_new_frame(&mut media);
         let host = APIBuilder::new().with_setting_engine(host_setting).with_media_engine(media).build().new_peer_connection(RTCConfiguration::default()).await.unwrap();
         let (packets_tx, mut packets_rx) = tokio::sync::mpsc::unbounded_channel();
         remote.on_track(Box::new(move |remote_track, _, _| {
@@ -142,6 +152,11 @@ mod tests {
         let answer = host.create_answer(None).await.unwrap();
         assert_eq!(answer.sdp.contains("H265/90000"), hevc);
         assert_eq!(answer.sdp.contains("H264/90000"), h264);
+        let new_frame_id: u8 = answer.sdp.lines().find_map(|line| {
+            let (id, uri) = line.strip_prefix("a=extmap:")?.split_once(' ')?;
+            (uri == crate::rtp_metadata::NEW_FRAME_URI)
+                .then(|| id.split('/').next().unwrap().parse().unwrap())
+        }).expect("fresh-frame extension negotiated");
         let mut gathered = host.gathering_complete_promise().await;
         host.set_local_description(answer).await.unwrap();
         gathered.recv().await;
@@ -176,11 +191,16 @@ mod tests {
             let applied = track.wait_for_applied(track.revision(), &settings);
             tokio::pin!(applied);
             assert!(tokio::time::timeout(std::time::Duration::from_millis(1), &mut applied).await.is_err());
-            track.write_sample_at(codec, &Sample { data, duration: std::time::Duration::from_millis(33), ..Default::default() }, origin + std::time::Duration::from_micros(micros), &[]).await.unwrap();
+            let is_new = micros != 1_000_000 && micros != 2_000_000;
+            let extensions = [crate::rtp_metadata::is_new_frame(is_new)];
+            track.write_sample_at(codec, &Sample { data, ..Default::default() },
+                origin + std::time::Duration::from_micros(micros), &extensions).await.unwrap();
             assert!(applied.await);
             let packet = tokio::time::timeout(std::time::Duration::from_secs(3), packets_rx.recv()).await.unwrap().unwrap();
             assert_eq!(packet.header.payload_type, if codec == VideoCodec::H264 { 102 } else { 126 });
             assert!(packet.header.marker);
+            assert_eq!(packet.header.get_extension(new_frame_id).as_deref(),
+                Some(&[u8::from(is_new)][..]));
             if index == 0 { assert_eq!(packet.header.timestamp, u32::MAX - 1000); }
             let first = *first_stamp.get_or_insert(packet.header.timestamp);
             assert_eq!(packet.header.timestamp.wrapping_sub(first), ticks as u32);
