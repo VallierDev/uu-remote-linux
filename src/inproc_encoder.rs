@@ -1930,6 +1930,69 @@ mod portal_hardware_tests {
     }
 }
 
+#[derive(Default)]
+struct WaylandCopyTimeout {
+    ordinary_started: Option<Instant>,
+}
+impl WaylandCopyTimeout {
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    fn observe(&mut self, damage: bool, ready: bool, attempt: Instant, now: Instant) -> Result<(), String> {
+        // Damage-only copies may legitimately wait indefinitely on a static
+        // desktop. Ordinary copies use the legacy Wayland capture time budget.
+        if damage || ready {
+            self.ordinary_started = None;
+        } else {
+            let started = *self.ordinary_started.get_or_insert(attempt);
+            if now.saturating_duration_since(started) >= Self::LIMIT {
+                return Err("Wayland DMA-BUF ordinary capture timed out".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wayland_copy_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_copy_returns_error_after_three_seconds_of_pending() {
+        let start = Instant::now();
+        let mut timeout = WaylandCopyTimeout::default();
+        assert!(timeout.observe(false, false, start, start).is_ok());
+        let almost = start + Duration::from_millis(2999);
+        assert!(timeout.observe(false, false, almost, almost).is_ok());
+        let deadline = start + Duration::from_secs(3);
+        assert!(timeout.observe(false, false, deadline, deadline).is_err());
+    }
+
+    #[test]
+    fn successful_copy_resets_budget_for_the_next_fixed_rate_copy() {
+        let start = Instant::now();
+        let mut timeout = WaylandCopyTimeout::default();
+        assert!(timeout.observe(false, false, start, start).is_ok());
+        let ready = start + Duration::from_millis(2900);
+        assert!(timeout.observe(false, true, ready, ready).is_ok());
+        let second = start + Duration::from_secs(8);
+        assert!(timeout.observe(false, false, second, second).is_ok());
+        let deadline = second + Duration::from_secs(3);
+        assert!(timeout.observe(false, false, deadline, deadline).is_err());
+    }
+
+    #[test]
+    fn static_damage_copies_do_not_inherit_or_arm_timeout() {
+        let start = Instant::now();
+        let mut timeout = WaylandCopyTimeout::default();
+        assert!(timeout.observe(false, false, start, start).is_ok());
+        let idle = start + Duration::from_secs(60);
+        assert!(timeout.observe(true, false, idle, idle).is_ok());
+        let still_idle = idle + Duration::from_secs(600);
+        assert!(timeout.observe(true, false, still_idle, still_idle).is_ok());
+        assert!(timeout.observe(false, false, still_idle, still_idle).is_ok());
+    }
+}
+
 /// No raw-video pipe, CPU mapping or host upload. The C lease owns the buffer
 /// until vaapi_packet synchronizes encoding and copies only the compressed packet.
 fn run_wayland_vaapi(
@@ -1940,6 +2003,7 @@ fn run_wayland_vaapi(
     let dynamic = std::env::var("UU_WAYLAND_DYNAMIC_FPS").as_deref() != Ok("0");
     let mut schedule = crate::wayland::pacing::CaptureSchedule::new(Instant::now(), config.fps);
     let mut pacing = crate::wayland::pacing::FramePacing::new(dynamic);
+    let mut copy_timeout = WaylandCopyTimeout::default();
     let handle = tokio::runtime::Handle::current();
     let mut report = Instant::now();
     let (mut changed_count, mut keepalive_count) = (0u64,0u64);
@@ -1951,13 +2015,16 @@ fn run_wayland_vaapi(
         let Some(permit) = acquire(&budget, &units, &handle) else { return Ok(()); };
         if stop.load(Ordering::Relaxed) { return Ok(()); }
         let mut packet = None;
-        let captured = crate::wayland::capture_dmabuf(pacing.wait_for_damage(), |frame| {
+        let damage = pacing.wait_for_damage();
+        let attempt = Instant::now();
+        let captured = crate::wayland::capture_dmabuf(damage, |frame| {
             if (frame.width,frame.height) != config.input { return Err("Wayland DMA-BUF size changed".into()); }
             let code = unsafe { vaapi_import_frame(engine.0, frame) };
             if code != 0 { return Err(format!("Wayland VAAPI DMA-BUF import failed ({code})")); }
             packet = Some(vaapi_packet(engine, &idr)?);
             Ok(())
         })?;
+        copy_timeout.observe(damage, captured, attempt, Instant::now())?;
         if captured {
             if !pacing.has_frame() {
                 log::info!("Native Wayland VAAPI pipeline=dma-buf zero_cpu_copy=true source={}x{} dynamic_fps={}",config.input.0,config.input.1,dynamic);

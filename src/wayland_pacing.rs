@@ -31,8 +31,9 @@ impl CaptureSchedule {
     pub(crate) fn deadline(&self) -> Instant { self.attempt }
     pub(crate) fn completed(&mut self, now: Instant, encoded: bool) {
         if encoded {
-            let next = self.frame_deadline + self.interval;
-            self.frame_deadline = if next <= now { now + self.interval } else { next };
+            // Capture and encode already spent part (or all) of this slot. If late,
+            // start the next capture now, without accumulating slots to catch up.
+            self.frame_deadline = (self.frame_deadline + self.interval).max(now);
             self.attempt = self.frame_deadline;
             self.retries = 0;
         } else {
@@ -63,6 +64,50 @@ mod tests {
                 assert_eq!(encoded.len(), fps as usize, "async capture latency={latency}ms");
                 assert!(encoded.windows(2).all(|w| w[1] > w[0]));
             }
+        }
+    }
+    #[test]
+    fn capture_and_encode_share_the_frame_budget() {
+        for (work_ms, expected) in [(16, 180), (17, 176), (20, 150)] {
+            let start = Instant::now();
+            let interval = Duration::from_nanos(1_000_000_000 / 60);
+            let mut schedule = CaptureSchedule::new(start, 60);
+            let mut last_start = None;
+            let mut frames = 0;
+            loop {
+                let capture_start = schedule.deadline();
+                if let Some(last) = last_start {
+                    assert!(capture_start - last >= interval, "no catch-up bursts");
+                }
+                last_start = Some(capture_start);
+                // Four milliseconds in asynchronous screencopy; the rest in VAAPI.
+                let ready = capture_start + Duration::from_millis(4);
+                while schedule.deadline() < ready {
+                    schedule.completed(schedule.deadline(), false);
+                }
+                let done = schedule.deadline() + Duration::from_millis(work_ms - 4);
+                if done > start + Duration::from_secs(3) { break; }
+                schedule.completed(done, true);
+                frames += 1;
+            }
+            assert_eq!(frames, expected, "target=60, work={work_ms} ms");
+        }
+    }
+    #[test]
+    fn a_long_damage_wait_does_not_build_up_frame_credit() {
+        let start = Instant::now();
+        let mut schedule = CaptureSchedule::new(start, 60);
+        while schedule.deadline() < start + Duration::from_secs(1) {
+            schedule.completed(schedule.deadline(), false);
+        }
+        let ready = schedule.deadline();
+        schedule.completed(ready, true);
+        // Even if every subsequent capture is ready instantly, no old slots are replayed.
+        assert_eq!(schedule.deadline(), ready);
+        for _ in 0..8 {
+            let before = schedule.deadline();
+            schedule.completed(before, true);
+            assert_eq!(schedule.deadline() - before, Duration::from_nanos(1_000_000_000 / 60));
         }
     }
     #[test]
