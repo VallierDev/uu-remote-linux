@@ -49,22 +49,28 @@ pub fn ffmpeg_root() -> Option<PathBuf> {
         .or_else(|| file().ok().flatten().and_then(|f| f.get("ffmpeg_root")).and_then(|v| v.as_str()).map(PathBuf::from))
 }
 
+/// Shared default reported client version (`x-param-vn` and User-Agent) and version code (`x-param-vc`),
+/// aligned with the official public Windows release (4.50.0 build 6652).
+/// Shared by both `uuremote-server` and `uuremote-viewer` so host and viewer defaults stay in sync.
+pub const DEFAULT_CLIENT_VERSION: &str = "4.50.0.6652";
+pub const DEFAULT_VERSION_CODE: &str = "6652";
+
 /// Reported client version (x-param-vn and User-Agent).
-/// Defaults to the version for this binary.
+/// Defaults to [`DEFAULT_CLIENT_VERSION`].
 /// Can be overridden via UU_CLIENT_VERSION or config "client_version".
 pub fn client_version() -> String {
     std::env::var("UU_CLIENT_VERSION").ok().filter(|v| !v.is_empty())
         .or_else(|| file().ok().flatten().and_then(|f| f.get("client_version")).and_then(|v| v.as_str()).map(str::to_owned))
-        .unwrap_or_else(|| crate::DEFAULT_CLIENT_VERSION.into())
+        .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.into())
 }
 
 /// Reported client version code (x-param-vc).
-/// Defaults to the version code for this binary.
+/// Defaults to [`DEFAULT_VERSION_CODE`].
 /// Can be overridden via UU_VERSION_CODE or config "version_code" (string or unsigned integer).
 pub fn version_code() -> String {
     std::env::var("UU_VERSION_CODE").ok().filter(|v| !v.is_empty())
         .or_else(|| file().ok().flatten().and_then(version_code_in))
-        .unwrap_or_else(|| crate::DEFAULT_VERSION_CODE.into())
+        .unwrap_or_else(|| DEFAULT_VERSION_CODE.into())
 }
 
 fn version_code_in(config: &serde_json::Value) -> Option<String> {
@@ -142,6 +148,11 @@ pub fn custom_base_url_in(file: Option<&serde_json::Value>) -> Result<Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_version_and_code_match() {
+        assert_eq!(DEFAULT_CLIENT_VERSION.rsplit_once('.').map(|(_, code)| code), Some(DEFAULT_VERSION_CODE));
+    }
 
     #[test]
     fn configured_version_code_accepts_integer_and_string() {

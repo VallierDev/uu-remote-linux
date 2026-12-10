@@ -274,7 +274,7 @@ impl UUAuthClient {
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         headers.insert("Accept", HeaderValue::from_static("application/json"));
         let user_agent = client_user_agent(&vn).unwrap_or_else(|_| {
-            client_user_agent(crate::DEFAULT_CLIENT_VERSION).expect("default client version forms a valid User-Agent")
+            client_user_agent(crate::config::DEFAULT_CLIENT_VERSION).expect("default client version forms a valid User-Agent")
         });
         headers.insert("User-Agent", user_agent);
         if !self.creds.token.is_empty() {
@@ -452,8 +452,8 @@ mod guest_tests {
     fn version_headers_report_binary_default() {
         let client = UUAuthClient::new(Credentials::default());
         let headers = client.build_headers("GET", "/api/v1/test", "");
-        let (short_version, version_code) = crate::DEFAULT_CLIENT_VERSION.rsplit_once('.').unwrap();
-        assert_eq!(headers["x-param-vn"], crate::DEFAULT_CLIENT_VERSION);
+        let (short_version, version_code) = crate::config::DEFAULT_CLIENT_VERSION.rsplit_once('.').unwrap();
+        assert_eq!(headers["x-param-vn"], crate::config::DEFAULT_CLIENT_VERSION);
         assert_eq!(headers["x-param-vc"], version_code);
         assert_eq!(headers["user-agent"], format!("UURemote/{short_version} (Windows NT 10.0; Win64; x64)").as_str());
     }
