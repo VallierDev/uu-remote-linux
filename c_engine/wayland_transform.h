@@ -8,7 +8,15 @@ static inline void uu_source_pixel(int transform,uint32_t w,uint32_t h,uint32_t 
         case 3:*sx=w-1-y;*sy=x;break;
     }
 }
-/* Rotated capture and pointer mapping have hardware acceptance only on niri. */
-static inline int uu_output_transform_supported(int transform,int niri) {
-    return transform==0 || (niri && transform>=1 && transform<=3);
+/* niri provides all pure rotations. Hyprland portrait buffers are accepted below. */
+static inline int uu_output_transform_supported(int transform,int niri,int hyprland,uint32_t w,uint32_t h) {
+    return transform==0 || (niri && transform>=1 && transform<=3) ||
+        (hyprland && w!=h && (transform==1 || transform==3));
+}
+/* Hyprland's screenshare renderer returns upright buffers. Older screencopy
+   renders the native mode. A rectangular portrait mode distinguishes the two. */
+static inline int uu_capture_transform(int transform,int niri,int hyprland,
+        uint32_t mw,uint32_t mh,uint32_t fw,uint32_t fh) {
+    if(hyprland && !niri && (transform&1) && fw==mh && fh==mw) return 0;
+    return fw==mw && fh==mh ? transform:-1;
 }

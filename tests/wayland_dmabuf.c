@@ -92,7 +92,9 @@ static int consume(const UuDmaFrame *f,void *data) {
 static void setup(void) {
     memset(frames,0,sizeof(frames)); pending=0;
     frames[0].shm_fd=frames[1].shm_fd=-1; frames[0].bo_fd=frames[1].bo_fd=-1;
-    selected=0;outputs[0].transform=WL_OUTPUT_TRANSFORM_NORMAL;
+    selected=0;
+    outputs[0]=(struct output){.handle=(void*)1,.transform=WL_OUTPUT_TRANSFORM_NORMAL,.scale=1,.width=4,.height=2};
+    live_outputs=0;
     initialized=dmabuf_requested=1;dmabuf_disabled=dma_direct_capture=0;
     now_ms=0;fail_flush=map_calls=destroy_calls=cancel_calls=consume_calls=consume_code=0;
     copies=damaged_copies=pending_event=0;test_stride=16;test_offset=0;test_planes=1;test_modifier=0;protocol_version=3;

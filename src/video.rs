@@ -920,12 +920,15 @@ async fn read_encoder_with(
     selection: crate::video_select::Selection,
 )->Result<(),String>{
     let selected_output=crate::wayland::capture_source(&display,portal.is_some(),settings.source_id);
+    if display=="wayland:native" && crate::wayland::live_hyprland() && selected_output.is_none() {
+        return Err("No capturable Hyprland output".into());
+    }
     // Portal frames come from the session's current monitor, whatever the advertised mode says.
-    let size=portal.as_ref().map(|p|p.size()).or(selected_output.map(|s|(s.width,s.height))).unwrap_or(size);
+    let size=portal.as_ref().map(|p|p.size()).or(selected_output.as_ref().map(|s|(s.width,s.height))).unwrap_or(size);
     let kms=display.starts_with("kms:");
     let wayland=kms || display.starts_with("wayland:");
     // X11 multi-screen: x11grab reads only the selected monitor's region of the root.
-    let x11_region=selected_output.filter(|_|!wayland);
+    let x11_region=selected_output.as_ref().filter(|_|!wayland);
     let (permits_tx,mut permits_rx)=mpsc::channel::<OwnedSemaphorePermit>(4);
     let kms_capture=if kms {
         let capture=tokio::task::spawn_blocking(crate::kms::Capture::open).await.map_err(|_|"KMS worker failed")??;
@@ -985,6 +988,7 @@ async fn read_encoder_with(
         let mut capture_command=wayland_capture_command(&executable,settings.effective_fps());
         if let Some(output)=selected_output {capture_command.env("UU_WAYLAND_OUTPUT",&output.name);}
         let mut capture=capture_command
+            .env("UU_WAYLAND_CAPTURE_SIZE",&size)
             .env("UU_WAYLAND_DEMAND","1")
             .kill_on_drop(true).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
             .spawn().map_err(|e|format!("Start Wayland capture: {e}"))?;
@@ -1290,6 +1294,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // including when video has no frames or the user locks manually.
     if portal.is_none() { keep_stream_display_awake(); }
     let portal_stream = portal.is_some();
+    let live_outputs=display=="wayland:native" && crate::wayland::live_hyprland();
     let (latest, mut receiver) = mpsc::channel(4);
     let budget=Arc::new(Semaphore::new(4));
     let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1397,6 +1402,10 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     reader.0 = tokio::spawn(open(size, live_selection, current));
                     continue;
                 }
+                if live_outputs && *settings.borrow()!=current {
+                    send_interrupted=true;
+                    continue;
+                }
                 if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, track.supports(VideoCodec::H264)) {
                     log::warn!("HEVC stream failed ({error}); falling back to negotiated H264");
                     applied.send_modify(|value| value.codec = VideoCodec::H264);
@@ -1405,7 +1414,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     reader.0 = tokio::spawn(open(size, live_selection, current));
                     continue;
                 }
-                if result.is_err() && !crate::wayland::outputs().is_empty() && !crate::wayland::input_ready() {
+                if live_outputs || (result.is_err() && !crate::wayland::outputs().is_empty() && !crate::wayland::input_ready()) {
                     // Leave the stream task alive so the request worker can roll back
                     // a failed capture/encoder and restart the previous source.
                     crate::wayland::failed(current.source_id,current.source_generation);

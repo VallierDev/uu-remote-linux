@@ -69,11 +69,23 @@ static char *keymap_text;
 static size_t keymap_text_len, keymap_insert;
 static xkb_keycode_t spare_codes[UU_TEXT_SPARE];
 static unsigned spare_count;
-struct output { struct wl_output *handle; char name[128]; int transform,scale; uint32_t width,height; };
+struct output {
+    struct wl_output *handle;
+    char name[128];
+    int transform,scale,x,y,refresh;
+    uint32_t id,width,height;
+    uint64_t revision;
+};
 static struct output outputs[32];
 static unsigned output_count, selected;
 static uint32_t width,height;
-static int initialized;
+static int initialized,niri,hyprland,live_outputs;
+static uint64_t output_revision,selected_revision;
+static double selected_scale;
+
+static int selected_live(void) {
+    return !live_outputs || (outputs[selected].handle && outputs[selected].revision==selected_revision);
+}
 /* Independent slots let the compositor fill the next frame during delivery. */
 struct frame {
     struct zwlr_screencopy_frame_v1 *handle;
@@ -303,12 +315,24 @@ int uu_wl_text_ready(void) {
     int ready=initialized && keymap_text && keymap_insert ? (int)spare_count : 0;
     pthread_mutex_unlock(&lock); return ready;
 }
-static void output_geometry(void*d,struct wl_output*o,int32_t x,int32_t y,int32_t w,int32_t h,int32_t sub,const char*m,const char*model,int32_t transform) { ((struct output*)d)->transform=transform; }
+static void output_geometry(void*d,struct wl_output*o,int32_t x,int32_t y,int32_t w,int32_t h,int32_t sub,const char*m,const char*model,int32_t transform) {
+    struct output *output=d;
+    if(output->x!=x || output->y!=y || output->transform!=transform) output->revision=++output_revision;
+    output->x=x;output->y=y;output->transform=transform;
+}
 static void output_mode(void*d,struct wl_output*o,uint32_t f,int32_t w,int32_t h,int32_t rate) {
-    if(f&WL_OUTPUT_MODE_CURRENT) { ((struct output*)d)->width=w; ((struct output*)d)->height=h; }
+    if(!(f&WL_OUTPUT_MODE_CURRENT) || w<=0 || h<=0) return;
+    struct output *output=d;
+    if(output->width!=(uint32_t)w || output->height!=(uint32_t)h || output->refresh!=rate) output->revision=++output_revision;
+    output->width=w;output->height=h;output->refresh=rate;
 }
 static void output_done(void*d,struct wl_output*o) {}
-static void output_scale(void*d,struct wl_output*o,int32_t scale) { if(scale>0 && scale<=16) ((struct output*)d)->scale=scale; }
+static void output_scale(void*d,struct wl_output*o,int32_t scale) {
+    struct output *output=d;
+    if(scale>0 && scale<=16 && output->scale!=scale) {
+        output->scale=scale;output->revision=++output_revision;
+    }
+}
 static void output_name(void*d,struct wl_output*o,const char*name) { snprintf(((struct output*)d)->name,128,"%s",name); }
 static void output_description(void*d,struct wl_output*o,const char*desc) {}
 static const struct wl_output_listener output_listener={output_geometry,output_mode,output_done,output_scale,output_name,output_description};
@@ -329,9 +353,13 @@ static const struct zwp_linux_dmabuf_v1_listener dma_listener={dma_format,dma_mo
 static void global(void*d,struct wl_registry*r,uint32_t id,const char*interface,uint32_t version) {
     if (!strcmp(interface,"wl_shm")) shm=wl_registry_bind(r,id,&wl_shm_interface,1);
     else if (!strcmp(interface,"wl_seat") && !seat) seat=wl_registry_bind(r,id,&wl_seat_interface,1);
-    else if (!strcmp(interface,"wl_output") && output_count<32) {
-        struct output *o=&outputs[output_count++];
-        o->scale=1;
+    else if (!strcmp(interface,"wl_output")) {
+        unsigned index=0;
+        while(index<output_count && outputs[index].handle) index++;
+        if(index==sizeof(outputs)/sizeof(*outputs)) return;
+        if(index==output_count) output_count++;
+        struct output *o=&outputs[index];
+        *o=(struct output){.id=id,.scale=1,.revision=++output_revision};
         o->handle=wl_registry_bind(r,id,&wl_output_interface,version<4?version:4);
         wl_output_add_listener(o->handle,&output_listener,o);
     } else if (!strcmp(interface,"zwp_linux_dmabuf_v1") && dmabuf_requested && version>=3) {
@@ -342,7 +370,17 @@ static void global(void*d,struct wl_registry*r,uint32_t id,const char*interface,
     else if (!strcmp(interface,"zwp_virtual_keyboard_manager_v1")) keyboard_manager=wl_registry_bind(r,id,&zwp_virtual_keyboard_manager_v1_interface,1);
     else if (!strcmp(interface,"zwlr_output_power_manager_v1")) power_manager=wl_registry_bind(r,id,&zwlr_output_power_manager_v1_interface,1);
 }
-static void global_remove(void*d,struct wl_registry*r,uint32_t id) { /* failed captures are returned to caller */ }
+static void global_remove(void*d,struct wl_registry*r,uint32_t id) {
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(output->handle && output->id==id) {
+            if(wl_output_get_version(output->handle)>=WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(output->handle);
+            else wl_output_destroy(output->handle);
+            output->handle=NULL;output->name[0]=0;
+            return;
+        }
+    }
+}
 static const struct wl_registry_listener registry_listener={global,global_remove};
 static void power_mode(void*d,struct zwlr_output_power_v1*p,uint32_t mode) {}
 static void power_failure(void*d,struct zwlr_output_power_v1*p) { power_failed=1; }
@@ -518,6 +556,10 @@ static void copy_buffer_done(void*d,struct zwlr_screencopy_frame_v1*f) {
 }
 static const struct zwlr_screencopy_frame_v1_listener copy_listener={copy_buffer,copy_flags,copy_ready,copy_failed,copy_damage,copy_dmabuf,copy_buffer_done};
 static void request_frame(struct frame *frame) {
+    if(!selected_live() || !outputs[selected].handle) {
+        frame->done=frame->failed=frame->submitted=1;
+        return;
+    }
     frame->direct_dma=dma_direct_capture;
     /* Initial milestone: video excludes cursor, viewer draws its own pointer. */
     frame->handle=zwlr_screencopy_manager_v1_capture_output(copy_manager,0,outputs[selected].handle);
@@ -549,7 +591,7 @@ static void reset(void) {
     pointer=NULL; keyboard=NULL; xkb=NULL; keymap=NULL; key_state=NULL;
     power_manager=NULL; power=NULL; power_failed=0;
     dmabuf=NULL; dmabuf_requested=dmabuf_disabled=dmabuf_reported=0; dmabuf_linear_formats=0;
-    pending=0; output_count=0; initialized=0; memset(outputs,0,sizeof(outputs));
+    pending=0; output_count=0; initialized=0; output_revision=selected_revision=0; selected_scale=0; memset(outputs,0,sizeof(outputs));
     memset(held_keys,0,sizeof(held_keys));
     free(keymap_text); keymap_text=NULL; keymap_text_len=keymap_insert=0; spare_count=0;
 }
@@ -557,6 +599,10 @@ int uu_wl_init(int32_t *w,int32_t *h) {
     pthread_mutex_lock(&lock);
     if(initialized) { *w=width; *h=height; pthread_mutex_unlock(&lock); return 0; }
     int result=-1;
+    niri=getenv("NIRI_SOCKET")!=NULL;
+    hyprland=!niri && getenv("HYPRLAND_INSTANCE_SIGNATURE")!=NULL;
+    const char *multi=getenv("UU_WAYLAND_MULTISCREEN");
+    live_outputs=hyprland && multi && !strcmp(multi,"1");
     const char *dma=getenv("UU_WAYLAND_DMABUF"); dmabuf_requested=dma && !strcmp(dma,"1");
     display=wl_display_connect(NULL); if (!display) goto end;
     registry=wl_display_get_registry(display);
@@ -568,11 +614,19 @@ int uu_wl_init(int32_t *w,int32_t *h) {
        through uinput; screencopy + virtual keyboard are still enough to capture. */
     if(!shm || !seat || !copy_manager || !output_count) goto end;
     const char *name=getenv("UU_WAYLAND_OUTPUT"); selected=0;
-    if(name && *name) {
-        for(selected=0;selected<output_count;selected++) if(!strcmp(outputs[selected].name,name)) break;
-        if(selected==output_count) goto end;
+    for(selected=0;selected<output_count;selected++) {
+        const struct output *o=&outputs[selected];
+        if(o->handle && (!name || !*name || !strcmp(o->name,name)) &&
+           uu_output_transform_supported(o->transform,niri,hyprland,o->width,o->height)) break;
     }
-    if(!uu_output_transform_supported(outputs[selected].transform,getenv("NIRI_SOCKET")!=NULL)) goto end;
+    const char *demand=getenv("UU_WAYLAND_DEMAND");
+    if(selected==output_count && live_outputs && (!demand || strcmp(demand,"1"))) {
+        for(selected=0;selected<output_count;selected++) {
+            const struct output *o=&outputs[selected];
+            if(o->handle && uu_output_transform_supported(o->transform,niri,hyprland,o->width,o->height)) break;
+        }
+    }
+    if(selected==output_count) goto end;
     width=outputs[selected].width; height=outputs[selected].height;
     if(outputs[selected].transform&1) {uint32_t t=width;width=height;height=t;}
     if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
@@ -604,21 +658,32 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         keymap_insert=symbols_close(keymap_text);
         spare_count=find_spare_codes(spare_codes,UU_TEXT_SPARE);
     }
+    selected_revision=outputs[selected].revision;
     initialized=1; *w=width; *h=height; result=0;
 end:
     if(result!=0) reset();
     pthread_mutex_unlock(&lock); return result;
 }
+int uu_wl_output_valid(void) {
+    pthread_mutex_lock(&lock);
+    int ready=0;
+    int valid=initialized && dispatch_available(&ready)>=0 && selected_live();
+    pthread_mutex_unlock(&lock);
+    return valid;
+}
 /* Switch the pointer binding and main-process capture atomically; encoder subprocesses
    select their own output via UU_WAYLAND_OUTPUT. Keyboard identity stays unchanged. */
-int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h) {
+static int select_output(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
     pthread_mutex_lock(&lock); int result=-1;
-    if(!initialized || !name || sync_display()!=0) goto end;
+    if(!initialized || !name || !*name || sync_display()!=0 || sync_display()!=0) goto end;
     unsigned target;
-    for(target=0;target<output_count;target++) if(!strcmp(outputs[target].name,name)) break;
-    if(target==output_count || !uu_output_transform_supported(outputs[target].transform,getenv("NIRI_SOCKET")!=NULL)) goto end;
-    uint32_t w=outputs[target].width,h=outputs[target].height;
-    if(outputs[target].transform&1) {uint32_t t=w;w=h;h=t;}
+    for(target=0;target<output_count;target++) if(outputs[target].handle && !strcmp(outputs[target].name,name)) break;
+    if(target==output_count) goto end;
+    const struct output *output=&outputs[target];
+    const uint64_t revision=output->revision;
+    uint32_t w=output->width,h=output->height;
+    if(!uu_output_transform_supported(output->transform,niri,hyprland,w,h)) goto end;
+    if(output->transform&1) {uint32_t t=w;w=h;h=t;}
     if(w!=expected_w || h!=expected_h || !w || !h || w>16384 || h>16384 || (uint64_t)w*h*4>256*1024*1024) goto end;
     struct zwlr_virtual_pointer_v1 *next=NULL;
     if(pointer_manager) {
@@ -626,10 +691,14 @@ int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h
         if(!next) goto end;
         if(sync_display()!=0) {zwlr_virtual_pointer_v1_destroy(next);goto end;}
     }
+    if(!output->handle || output->revision!=revision) {
+        if(next) zwlr_virtual_pointer_v1_destroy(next);
+        goto end;
+    }
     for(unsigned i=0;i<2;i++) { frame_clear(&frames[i]); dma_clear(&frames[i]); shm_clear(&frames[i]); }
     pending=0;
     if(pointer) zwlr_virtual_pointer_v1_destroy(pointer);
-    pointer=next; selected=target; width=w; height=h;
+    pointer=next; selected=target; selected_revision=revision; selected_scale=scale; width=w; height=h;
     if(power) { zwlr_output_power_v1_destroy(power); power=NULL; }
     power_failed=0;
     if(power_manager) {
@@ -640,10 +709,16 @@ int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h
 end:
     pthread_mutex_unlock(&lock); return result;
 }
+int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h) {
+    return select_output(name,expected_w,expected_h,0);
+}
+int uu_wl_select_output_scaled(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
+    return select_output(name,expected_w,expected_h,scale);
+}
 int uu_wl_wake(void) {
     pthread_mutex_lock(&lock); int result=-1;
     /* Output power management is optional; missing it must not block screencopy. */
-    if(initialized && (!power || power_failed)) {
+    if(initialized && (!power || power_failed || !selected_live())) {
         /* No power manager, or the compositor refused the mode (outputs without DPMS,
            headless outputs): streaming continues, the screen simply stays as it is. */
         result=0;
@@ -660,14 +735,14 @@ int uu_wl_capture_dmabuf(int (*consume)(const UuDmaFrame*,void*),void *context,i
     pthread_mutex_lock(&lock);
     int result=-1;
     struct frame *frame=&frames[pending];
-    if(!initialized || !consume || !dmabuf_requested || dmabuf_disabled) goto end;
+    if(!initialized || !selected_live() || !consume || !dmabuf_requested || dmabuf_disabled) goto end;
     if(outputs[selected].transform!=WL_OUTPUT_TRANSFORM_NORMAL) goto end;
     dma_direct_capture=1;
     if(frame->handle && (!frame->direct_dma || frame->damage_requested!=damage)) frame_clear(frame);
     if(!frame->handle) { frame->damage_requested=damage; request_frame(frame); }
     int waited=frame->done ? 0:dispatch_available(&frame->done);
     if(waited==1) { result=1; goto end; } /* Keep the pending damage request alive. */
-    if(waited!=0 || frame->failed || !frame->dmabuf_used ||
+    if(waited!=0 || !selected_live() || frame->failed || !frame->dmabuf_used ||
        !frame->bo || frame->bo_fd<0 || (frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)) goto clear;
     uint32_t stride=gbm.bo_get_stride(frame->bo);
     uint32_t offset=gbm.bo_get_offset(frame->bo,0);
@@ -698,7 +773,7 @@ int uu_wl_capture(uint8_t *out,size_t length) {
     int result=-1,retried=0;
 retry:;
     struct frame *frame=&frames[pending];
-    if(!initialized || length!=(size_t)width*height*4) goto end;
+    if(!initialized || !selected_live() || length!=(size_t)width*height*4) goto end;
     if(!frame->handle) request_frame(frame);
     if(dispatch_until(&frame->done)!=0) goto end;
     if(frame->failed && frame->dmabuf_used && !retried) {
@@ -708,19 +783,22 @@ retry:;
         for(unsigned i=0;i<2;i++) { frame_clear(&frames[i]); dma_clear(&frames[i]); }
         pending=0; goto retry;
     }
-    if(frame->failed || !frame->pixels || frame->width!=outputs[selected].width || frame->height!=outputs[selected].height) goto end;
+    if(!selected_live() || frame->failed || !frame->pixels) goto end;
+    const int transform=uu_capture_transform(outputs[selected].transform,niri,hyprland,
+        outputs[selected].width,outputs[selected].height,frame->width,frame->height);
+    if(transform<0) goto end;
     zwlr_screencopy_frame_v1_destroy(frame->handle); frame->handle=NULL;
     const char *pipeline=getenv("UU_WAYLAND_PIPELINE");
     if(!pipeline || strcmp(pipeline,"0")) {
         struct frame *next=&frames[1-pending];
         request_frame(next);
         /* Submit the next GPU copy before copying/delivering these CPU pixels. */
-        if(dispatch_until(&next->submitted)!=0 || wl_display_flush(display)<0) goto end;
+        if(dispatch_until(&next->submitted)!=0 || !selected_live() || wl_display_flush(display)<0) goto end;
     }
     {
         for(uint32_t y=0;y<height;y++) {
             uint8_t *row=out+(size_t)y*width*4;
-            if(outputs[selected].transform==WL_OUTPUT_TRANSFORM_NORMAL &&
+            if(transform==WL_OUTPUT_TRANSFORM_NORMAL &&
                frame->format!=WL_SHM_FORMAT_XBGR8888 && frame->format!=WL_SHM_FORMAT_ABGR8888) {
                 uint32_t sy=(frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)?height-1-y:y;
                 memcpy(row,(uint8_t*)frame->pixels+(size_t)sy*frame->stride,width*4);
@@ -728,7 +806,7 @@ retry:;
             }
             for(uint32_t x=0;x<width;x++) {
                 uint32_t sx=x,sy=y,sw=frame->width,sh=frame->height;
-                uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
+                uu_source_pixel(transform,sw,sh,x,y,&sx,&sy);
                 if(frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) sy=sh-1-sy;
                 const uint8_t *pixel=(uint8_t*)frame->pixels+(size_t)sy*frame->stride+sx*4;
                 memcpy(row+x*4,pixel,4);
@@ -746,18 +824,22 @@ end:
 }
 int uu_wl_move(int32_t x,int32_t y,int relative) {
     pthread_mutex_lock(&lock); int result=-1;
+    if(initialized && live_outputs) {
+        int ready=0;
+        if(dispatch_available(&ready)<0 || !selected_live()) goto end;
+    }
     /* -2: no virtual pointer at all, so the caller may use uinput; -1 stays a real failure. */
     if(initialized && !pointer) { result=-2; goto end; }
     if(initialized) {
         if(relative) {
             /* UU reports pixels (source DPR=1); Wayland motion is in logical points. */
-            double scale=outputs[selected].scale;
+            double scale=selected_scale>0 ? selected_scale:outputs[selected].scale;
             zwlr_virtual_pointer_v1_motion(pointer,timestamp(),wl_fixed_from_double(x/scale),wl_fixed_from_double(y/scale));
         }
         else if(x>=0 && y>=0 && x<(int32_t)width && y<(int32_t)height) {
             uint32_t sx,sy,sw=outputs[selected].width,sh=outputs[selected].height;
             /* niri/Smithay applies the output transform to absolute device coordinates. */
-            if(getenv("NIRI_SOCKET")) uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
+            if(niri) uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
             else {sx=x;sy=y;sw=width;sh=height;}
             zwlr_virtual_pointer_v1_motion_absolute(pointer,timestamp(),sx,sy,sw,sh);
         }
@@ -768,6 +850,10 @@ end: pthread_mutex_unlock(&lock); return result;
 }
 int uu_wl_button(int button,int pressed) {
     pthread_mutex_lock(&lock); int result=-1;
+    if(initialized && live_outputs && pressed) {
+        int ready=0;
+        if(dispatch_available(&ready)<0 || !selected_live()) goto end;
+    }
     if(initialized && !pointer) { goto end; } /* no virtual pointer: report failure so the caller falls back to uinput */
     if(initialized) {
         if(button>=4 && button<=7) {
