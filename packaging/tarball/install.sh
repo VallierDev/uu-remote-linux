@@ -80,6 +80,9 @@ else
   echo "Created $unit_dir/uuremote-native.service"
 fi
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload 2>/dev/null || true; fi
+if ! "$bin/uuremote-server" doctor --upgrade-status; then
+  echo "Upgrade status unavailable. Run uuremote-server doctor --upgrade-status to check again." >&2
+fi
 
 # FFmpeg with libx264 is required: without it the viewer waits on 正在传输画面 forever.
 ffmpeg_ok() { command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw libx264; }
@@ -136,7 +139,7 @@ fi
 case ":$PATH:" in *":$bin:"*) ;; *) echo "Note: $bin is not on PATH; add it or call $bin/uuremote-server directly." ;; esac
 cat <<NEXT
 
-Next steps (as this user, inside the graphical session):
+For a first install (as this user, inside the graphical session):
   uuremote-server login                                  # scan the QR code with the UU Remote app
   systemctl --user enable --now uuremote-native.service  # start with the graphical session
 Desktops that do not export DISPLAY to systemd (e.g. Xfce) need a drop-in; see README step 4.

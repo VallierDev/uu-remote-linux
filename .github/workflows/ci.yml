@@ -122,6 +122,18 @@ jobs:
           install_launchers Hyprland
           cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
 
+          # The installer runs the new binary's lightweight check and tolerates its failure.
+          cat > "$pkg/uuremote-server" <<'EOF'
+          #!/bin/sh
+          [ "$#" -eq 2 ] && [ "$1" = doctor ] && [ "$2" = --upgrade-status ] || exit 2
+          [ "${UU_TEST_UPGRADE_CHECK_FAIL:-0}" = 0 ] || exit 1
+          echo 'upgrade status fixture ran'
+          EOF
+          report=$(install_launchers Hyprland 2>&1)
+          printf '%s\n' "$report" | grep -Fx 'upgrade status fixture ran'
+          report=$(UU_TEST_UPGRADE_CHECK_FAIL=1 install_launchers Hyprland 2>&1)
+          printf '%s\n' "$report" | grep -Fx 'Upgrade status unavailable. Run uuremote-server doctor --upgrade-status to check again.'
+
   test-viewer:
     runs-on: ubuntu-22.04
     steps:

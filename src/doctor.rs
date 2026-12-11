@@ -3,6 +3,10 @@
 //! booleans, names and versions: no account ids, tokens, addresses, MACs or file contents, and the
 //! home directory is shown as `~`.
 
+use std::path::Path;
+
+const UNIT: &str = "uuremote-native.service";
+
 fn redact(text: &str) -> String {
     let mut out = text.to_owned();
     if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()).filter(|h| h.len() > 1) { out = out.replace(&home, "~"); }
@@ -54,6 +58,88 @@ async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = tokio::time::timeout(std::time::Duration::from_secs(5),
         tokio::process::Command::new(program).args(args).kill_on_drop(true).output()).await.ok()?.ok()?;
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceBinary {
+    Stopped,
+    Current,
+    Replaced,
+    Different,
+    Unknown,
+}
+
+fn service_binary(installed: &Path, running: &Path) -> ServiceBinary {
+    if installed == running {
+        return ServiceBinary::Current;
+    }
+    let mut replaced = installed.as_os_str().to_owned();
+    replaced.push(" (deleted)");
+    if running == Path::new(&replaced) { ServiceBinary::Replaced } else { ServiceBinary::Different }
+}
+
+fn service_process(output: &str) -> Option<(u32, Option<u64>)> {
+    let field = |key| output.lines().find_map(|line| line.strip_prefix(key));
+    let pid = field("MainPID=")?.parse().ok()?;
+    let started = field("ExecMainStartTimestampMonotonic=").and_then(|value| value.parse().ok());
+    Some((pid, started))
+}
+
+fn startup_version(record: &str, started: u64) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(record).ok()?;
+    // Match the start of this process, even if its PID was used earlier in the same boot.
+    let timestamp = value["__MONOTONIC_TIMESTAMP"].as_str()?.parse::<u64>().ok()?;
+    if started == 0 || timestamp < started { return None; }
+    let message = value["MESSAGE"].as_str()?;
+    let (_, version) = message.trim().split_once("Starting uu-remote-linux host v")?;
+    let version = version.strip_suffix("...")?;
+    if version.split('.').count() != 3 || !version.split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    Some(format!("v{version}"))
+}
+
+pub async fn upgrade_status() {
+    use crate::host_show::{host_pid, BinaryMatch};
+    // This check can itself have started just before the installer replaced its executable.
+    let installed = std::env::current_exe().ok().filter(|exe| exe.is_file());
+    let process = command_output("systemctl", &[
+        "--user", "show", UNIT, "--property=MainPID", "--property=ExecMainStartTimestampMonotonic",
+    ]).await.and_then(|output| service_process(&output));
+    let state = match (installed.as_deref(), process) {
+        (_, Some((0, _))) => ServiceBinary::Stopped,
+        (Some(exe), Some((pid, _))) if pid > 1 => std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map_or(ServiceBinary::Unknown, |running| service_binary(exe, &running)),
+        _ => ServiceBinary::Unknown,
+    };
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let running_version = match (state, process) {
+        (ServiceBinary::Current, _) => Some(version.to_owned()),
+        (ServiceBinary::Replaced | ServiceBinary::Different, Some((pid, Some(started)))) if started > 0 => {
+            command_output("journalctl", &[
+                "--user", "--boot", "--user-unit", UNIT, "--no-pager", "--lines=1",
+                "--output=json", "--output-fields=MESSAGE", "--grep=Starting uu-remote-linux host v[0-9]",
+                &format!("_PID={pid}"),
+            ]).await.and_then(|record| startup_version(&record, started))
+        }
+        _ => None,
+    };
+    let window_target = installed.as_deref().is_some_and(|exe| host_pid(exe, BinaryMatch::Exact).is_some());
+    println!("-- host upgrade status ({UNIT})");
+    line("installed version", if installed.is_some() { version } else { "unknown" });
+    line("running version", running_version.as_deref().unwrap_or(if state == ServiceBinary::Stopped { "not running" } else { "unknown" }));
+    line("service binary", match state {
+        ServiceBinary::Stopped => "not running",
+        ServiceBinary::Current => "matches this installation",
+        ServiceBinary::Replaced => "running the replaced executable",
+        ServiceBinary::Different => "running from a different installation path",
+        ServiceBinary::Unknown => "could not verify",
+    });
+    line("host window target", if window_target { "verified" } else { "no matching host recorded" });
+    if state == ServiceBinary::Replaced {
+        println!("  ! Restart after current sessions end to use the installed binary: systemctl --user restart {UNIT}");
+    }
 }
 
 /// Whether the report must say that this session has no screen to capture: neither DISPLAY nor
@@ -163,13 +249,14 @@ pub async fn run() -> Result<(), String> {
         }
         Err(_) => line("config mode", "missing (run `uuremote-server login`)"),
     }
-    line("service", command_output("systemctl", &["--user", "is-active", "uuremote-native.service"]).await.unwrap_or_else(|| "systemctl unavailable".into()));
+    line("service", command_output("systemctl", &["--user", "is-active", UNIT]).await.unwrap_or_else(|| "systemctl unavailable".into()));
     let running = host_processes();
     line("uuremote-server procs", format!("{} (including this one; more than 2 means duplicates)", running.map_or_else(|| "unknown".into(), |n| n.to_string())));
     if running.is_some_and(|n| n > 2) {
         println!("  ! another host instance is running (check `pgrep -af uuremote`); stop the extra one, e.g. an old copy started by hand");
         println!("    instances sharing one identity, on this or another machine, kick each other out of the room: never copy config.json between machines");
     }
+    upgrade_status().await;
     Ok(())
 }
 
@@ -199,6 +286,35 @@ fn is_host_executable(exe: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinguishes_a_replaced_service_from_another_install() {
+        use super::{service_binary, Path, ServiceBinary};
+        let installed = Path::new("/home/example/.local/bin/uuremote-server");
+        assert_eq!(service_binary(installed, installed), ServiceBinary::Current);
+        assert_eq!(
+            service_binary(installed, Path::new("/home/example/.local/bin/uuremote-server (deleted)")),
+            ServiceBinary::Replaced,
+        );
+        assert_eq!(
+            service_binary(installed, Path::new("/usr/bin/uuremote-server (deleted)")),
+            ServiceBinary::Different,
+        );
+    }
+
+    #[test]
+    fn reads_only_the_current_service_startup_version() {
+        use super::{service_process, startup_version};
+        assert_eq!(service_process("ExecMainStartTimestampMonotonic=1200\nMainPID=1234"), Some((1234, Some(1200))));
+        assert_eq!(service_process("MainPID=0"), Some((0, None)));
+        assert_eq!(service_process("ExecMainStartTimestampMonotonic=1200"), None);
+        let record = r#"{"__MONOTONIC_TIMESTAMP":"1201","MESSAGE":"[INFO uuremote_server] Starting uu-remote-linux host v0.2.80..."}"#;
+        assert_eq!(startup_version(record, 1200).as_deref(), Some("v0.2.80"));
+        assert_eq!(startup_version(record, 1202), None);
+        assert_eq!(startup_version(record, 0), None);
+        assert_eq!(startup_version(&record.replace("0.2.80", "secret"), 1200), None);
+        assert_eq!(startup_version("-- No entries --", 1200), None);
+    }
+
     #[test]
     fn redaction_hides_home_and_user() {
         let home = std::env::var("HOME").unwrap_or_default();
