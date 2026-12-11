@@ -1173,7 +1173,10 @@ impl WebRtcSession {
                                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 }
                                 if switch_owner.as_ref().is_none_or(|owner|!owner.is_current()) {continue;}
-                                if crate::wayland::selection()!=target {reject("Desktop source changed during the switch");continue;}
+                                if crate::wayland::selection()!=target {
+                                    reject(crate::i18n::s("切屏时桌面来源已变更","Desktop source changed during the switch"));
+                                    continue;
+                                }
                                 if !crate::wayland::input_ready() {
                                     if let Some(owner)=switch_owner.clone() {
                                         let settings=settings.clone();
