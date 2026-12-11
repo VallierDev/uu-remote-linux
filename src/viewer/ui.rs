@@ -15,8 +15,15 @@ extern "C" {
     fn uu_viewer_ui_toast(text: *const c_char);
     fn uu_viewer_ui_set_host(active: c_int);
     fn uu_viewer_ui_set_local_host(state: c_int);
+    fn uu_viewer_ui_set_proxy(enabled: c_int, editable: c_int, failed: c_int);
 }
 fn toast(text: &str) { let t = c(text); unsafe { uu_viewer_ui_toast(t.as_ptr()) } }
+
+fn refresh_proxy_status(failed: bool) {
+    unsafe {
+        uu_viewer_ui_set_proxy(crate::auth::proxy_enabled().into(), crate::auth::proxy_override().is_none().into(), failed.into());
+    }
+}
 
 fn refresh_host_status(server: &std::path::Path) {
     let service_active = super::host::active();
@@ -100,6 +107,7 @@ pub fn device_rows(devices: &[Value], current: Option<&str>) -> String {
 }
 
 pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, String>) -> Result<(), String> {
+    refresh_proxy_status(false);
     if unsafe { uu_viewer_ui_start() } != 0 { return Err("Cannot open the window (GTK3 and a graphical session are required)".into()); }
     let exe = std::env::current_exe().map_err(|_| "Cannot locate executable")?;
     let server = exe.with_file_name("uuremote-server");
@@ -176,6 +184,12 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                     let _ = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).exec();
                     toast(crate::i18n::s("请重新启动控制端以切换语言","Restart the viewer to switch the language"));
                 }
+                ["proxy", state @ ("on" | "off")] => {
+                    let result = super::proxy::set(*state == "on");
+                    if let Err(error) = &result { log::warn!("Cannot save viewer proxy setting: {:?}", error.kind()); }
+                    else { next_refresh = Instant::now(); }
+                    refresh_proxy_status(result.is_err());
+                }
                 ["host-status"] => refresh_host_status(&server),
                 ["host-open"] => {
                     use crate::host_show::{self, BinaryMatch, Outcome};
@@ -193,7 +207,7 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                     }
                     refresh_host_status(&server);
                 }
-                ["host", state @ ("on" | "off")] => {
+                ["host", state @ ("on" | "off")] if super::host::managed() => {
                     let result = if *state == "on" { super::host::enable(&exe) } else { super::host::disable() };
                     match result {
                         Ok(()) if *state == "on" => next_host_refresh = Instant::now() + Duration::from_secs(1),
@@ -216,6 +230,7 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
                 }
                 ["login"] if login.is_none() => {
                     login = tokio::process::Command::new(&server).args(["login", "--no-gui"])
+                        .env("UU_USE_PROXY", super::proxy::login_env())
                         .env("UU_LOGIN_QR_PNG", &qr).stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
                         .kill_on_drop(true).spawn().ok();

@@ -24,17 +24,17 @@ fn valid_key(key: &str) -> bool {
 }
 
 /// Loads `env.conf` into the process environment; returns per-line rejections as key-only text.
-pub fn load() -> Vec<String> {
+pub fn load(report_count: bool) -> Vec<String> {
     let p = path();
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => return vec![format!("cannot read {}: {e}", p.display())],
+        Err(e) => return vec![format!("cannot read env.conf ({:?})", e.kind())],
     };
-    apply(&text)
+    apply(&text, report_count)
 }
 
-fn apply(text: &str) -> Vec<String> {
+fn apply(text: &str, report_count: bool) -> Vec<String> {
     let mut applied = 0;
     let mut problems = Vec::new();
     for (number, line) in text.lines().enumerate() {
@@ -45,13 +45,14 @@ fn apply(text: &str) -> Vec<String> {
             Some(pair) => (pair.0.trim(), pair.1.trim()),
             None => { problems.push(format!("line {}: missing KEY=VALUE", number + 1)); continue; }
         };
-        if !valid_key(key) { problems.push(format!("line {}: {key:?} is not a UU_* setting name", number + 1)); continue; }
+        if !valid_key(key) { problems.push(format!("line {}: invalid UU_* setting name", number + 1)); continue; }
         if reserved(key) { problems.push(format!("line {}: {key} is refused here, it would point config.json somewhere else than this file; set it in the real environment", number + 1)); continue; }
         if credential(key) { problems.push(format!("line {}: {key} is a credential, put it in config.json instead", number + 1)); continue; }
+        if value.contains('\0') { problems.push(format!("line {}: {key} contains a NUL byte", number + 1)); continue; }
         if std::env::var_os(key).is_none() { std::env::set_var(key, value); applied += 1; }
     }
     // /proc/<pid>/environ only shows the exec-time environment, so this count (logged by main) is the proof of injection.
-    if applied > 0 || !problems.is_empty() { eprintln!("env.conf: applied {applied} setting(s), {} refused", problems.len()); }
+    if report_count && (applied > 0 || !problems.is_empty()) { eprintln!("env.conf: applied {applied} setting(s), {} refused", problems.len()); }
     problems
 }
 
@@ -66,10 +67,11 @@ mod tests {
         std::env::remove_var("UU_CONFIG");
         std::env::remove_var("UU_ENV_CONF_PROBE");
         std::env::set_var("UU_ENV_CONF_PROBE", "keep");
-        let problems = apply("# full-line comment\nPATH=/evil\nUU_CONFIG=/elsewhere/config.json\nUU_TOKEN=secret\nUU_SYSTEM_ID=42\nno_equals\nUU_DESKTOP_BACKEND=none # part of the value\nUU_DESKTOP_BACKEND=x11");
+        let problems = apply("# full-line comment\nPATH=/evil\nUU_CONFIG=/elsewhere/config.json\nUU_TOKEN=secret\nUU_SYSTEM_ID=42\nno_equals\nUU_DESKTOP_BACKEND=none # part of the value\nUU_DESKTOP_BACKEND=x11\ninvalid-private-text=ignored\nUU_ENV_CONF_NUL=value\0suffix", false);
+        assert!(problems.iter().all(|p| !p.contains("invalid-private-text") && !p.contains("secret") && !p.contains("suffix")));
         assert_eq!(std::env::var("UU_DESKTOP_BACKEND").unwrap(), "none # part of the value", "a '#' inside a value survives; the first line wins, the duplicate falls through as already set");
         assert_eq!(std::env::var("UU_ENV_CONF_PROBE").unwrap(), "keep");
-        assert_eq!(problems.len(), 5, "bad key, reserved UU_CONFIG, two credentials, missing =");
+        assert_eq!(problems.len(), 7, "two bad keys, reserved UU_CONFIG, two credentials, missing =, NUL");
         assert!(std::env::var_os("UU_TOKEN").is_none() && std::env::var_os("UU_SYSTEM_ID").is_none() && std::env::var_os("UU_CONFIG").is_none() && !std::env::var("PATH").unwrap().starts_with("/evil"));
         std::env::remove_var("UU_DESKTOP_BACKEND");
         std::env::remove_var("UU_ENV_CONF_PROBE");

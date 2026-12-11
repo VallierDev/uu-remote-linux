@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 #[path = "auth.rs"] mod auth;
 #[path = "config.rs"] mod config;
+mod env_conf;
 #[cfg(uu_gtk)] mod host_show;
 #[path = "i18n.rs"] mod i18n;
 #[path = "protocol.rs"] mod protocol;
@@ -23,14 +24,17 @@ const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.4
  "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
  "codecs":[{"video_codec":1,"chroma_sampling":1,"codec_impl":34,"bit_depth":8,"width":3840,"height":2160}],
  "feature_flag":[[1,6],[2,2],[3,1],[4,2],[6,2],[7,2],[8,3],[9,1]]}"#;
-#[tokio::main]
-async fn main() {
+fn main() {
     // Do not inherit broad RUST_LOG filters that could expose third-party wire diagnostics.
     let args:Vec<String>=std::env::args().skip(1).collect();
     // The terminal tool owns the TTY: diagnostics would interleave with the remote shell's screen.
     let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
     env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
-    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
+    // Apply the shared file before starting any worker threads or reading preferences.
+    for problem in env_conf::load(false) { log::warn!("env.conf: {problem}"); }
+    viewer::proxy::restore();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("Cannot start viewer runtime");
+    match runtime.block_on(run(&args)) {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
 }
 async fn run(args:&[String])->Result<(),String> {
     match args.first().map(String::as_str) {
@@ -232,7 +236,8 @@ fn credentials()->Result<auth::Credentials,String> {auth::Credentials::load(conf
 fn api()->Result<Api,String> {let creds=credentials()?;Ok(Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base()))}
 
 async fn login_command(executable:&std::path::Path,options:&[String])->Result<(),String> {
-    let status=tokio::process::Command::new(executable).arg("login").args(options).status().await.map_err(|_|"Build sibling uuremote-server to reuse QR login")?;
+    let status=tokio::process::Command::new(executable).arg("login").args(options)
+        .env("UU_USE_PROXY", viewer::proxy::login_env()).status().await.map_err(|_|"Build sibling uuremote-server to reuse QR login")?;
     if status.success(){Ok(())}else{Err("QR login did not complete".into())}
 }
 #[cfg(test)]

@@ -170,7 +170,7 @@ fn redact_urls(text: &str) -> String {
 
 /// Cloud API and signaling clients ignore ambient HTTP/HTTPS proxy settings by default: a local
 /// proxy that intercepts TLS breaks login and signaling. `UU_USE_PROXY=1` opts back
-/// into reqwest's standard proxy environment handling.
+/// into reqwest's standard proxy environment handling. The viewer can set its own default.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
     if proxy_enabled() {
@@ -179,8 +179,13 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
         builder.no_proxy()
     }
 }
+pub(crate) static PROXY_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn proxy_enabled() -> bool {
-    std::env::var("UU_USE_PROXY").ok().as_deref().is_some_and(proxy_requested)
+    proxy_override().unwrap_or_else(|| PROXY_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+pub(crate) fn proxy_override() -> Option<bool> {
+    std::env::var_os("UU_USE_PROXY").map(|value| value.to_str().is_some_and(proxy_requested))
 }
 fn proxy_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")

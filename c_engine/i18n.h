@@ -3,6 +3,7 @@
 #ifndef UU_I18N_H
 #define UU_I18N_H
 int uu_i18n_english(void);
+int uu_i18n_overridden(void);
 int uu_i18n_save(int english);
 #define L(zh, en) (uu_i18n_english() ? (en) : (zh))
 #endif
