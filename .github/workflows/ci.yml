@@ -52,6 +52,10 @@ jobs:
           uuremote-server --help | head -1
           test -f /usr/lib/uu-remote-linux/libuu-wayland.so
           systemd-analyze verify /usr/lib/systemd/user/uuremote-native.service
+      - name: Omarchy launcher icon setup and repair
+        run: |
+          shellcheck contrib/omarchy/install-icons.sh tests/omarchy-icons.sh
+          sh tests/omarchy-icons.sh
       # The tarball installer must bring FFmpeg back on a machine without it (no FFmpeg = no picture).
       - name: Tarball install script
         run: |

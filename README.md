@@ -24,8 +24,13 @@
 
 启动器图标使用系统主题的符号图标，避免缺少 emoji 字体时显示方框。
 
-Omarchy 4.6 用户可以将 [Papercraft 或 Arcade 图标模板](contrib/omarchy/icons)复制到 `~/.config/omarchy/icons/<图标包>/`（目录名为 `papercraft` 或 `arcade`），再用 `omarchy icons set <图标包>` 刷新。两个启动项共用同一个图标，并随当前配色换色。
-如果旧安装在 `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg` 留下了普通文件，先将它移到备份位置，再把仓库里的[默认图标](packaging/common/desktop/uu-remote-linux.svg)复制到 `~/.config/omarchy/icons/original/`，让 Omarchy 接管原路径并保留 Original 图标。
+Omarchy 4.6 或更新版本可在解压后的发行包或源码目录中运行以下命令，安装或修复启动图标：
+
+```sh
+./contrib/omarchy/install-icons.sh
+```
+
+脚本会补齐 Papercraft、Arcade 和 Original 的启动图标，保留已有的自定义模板。若启动项已有自定义图标，脚本只补齐缺少的变体。通过 `./install.sh` 升级旧版前，可先运行图标脚本来备份现有的发行包图标。备份保存在 `~/.local/state/uu-remote-linux/icon-backups/`（如设置了 `XDG_STATE_HOME`，则使用该目录），渲染失败时会还原。如果当前图标集没有这个应用的图标，可切换至 Papercraft、Arcade 或 Original 后重试。
 
 已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。WebP 壁纸在上传前用 FFmpeg 转成 JPEG。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
 
