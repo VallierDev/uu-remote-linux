@@ -152,12 +152,12 @@ Locked black video requires FFmpeg's libx264/libx265 encoder for the negotiated 
 The native Wayland backend needs `wlr-output-power-management` from the compositor to wake a turned-off screen; without it only wake is unavailable — capture and encoding are unaffected. Display-wake failures at video startup or during streaming are logged and retried at the next interval without ending the video stream; capture, encoder and send errors retain their existing handling.
 
 Native Wayland experiments: `UU_WAYLAND_PIPELINE=0` disables pipelining for comparison.
-`UU_WAYLAND_DMABUF=1` explicitly tries dma-buf → GBM CPU mapping (off by default;
-requires runtime libgbm; `UU_WAYLAND_DMABUF_DEVICE` overrides `/dev/dri/renderD128`).
-Only single-plane 8-bit RGB with an advertised linear modifier is supported;
-failure falls back to SHM. The virgl VM verified fallback only: successful import,
-mapping and hardware acceleration remain unverified. This is not zero-copy VAAPI;
-`UU_VIDEO_ENCODER=vaapi` still uploads CPU frames through FFmpeg.
+`UU_WAYLAND_DMABUF=1` enables optional DMA-BUF capture with runtime libgbm.
+`UU_WAYLAND_DMABUF_DEVICE` overrides `/dev/dri/renderD128`. The capture supports
+single-plane 8-bit RGB with an advertised linear modifier and falls back to SHM
+on failure. The FFmpeg pipeline maps captured DMA-BUFs through GBM. The optional
+[in-process VAAPI path](docs/wayland-vaapi.md) imports them directly. H.264 encoding
+and fallback were verified on a Radeon 680M using Sway and a Hyprland virtual output.
 
 ### Monitor switching (experimental)
 

@@ -21,6 +21,10 @@ locked until VA completion; only the compressed packet is copied to host memory.
 There is no raw-video pipe, CPU pixel mapping or FFmpeg video subprocess on this
 path. This is zero **CPU pixel copying**, not a promise that the compositor/VPP
 never performs GPU copies. Startup still checks FFmpeg for other paths and tools.
+The capture engine requests `DRM_FORMAT_MOD_LINEAR` explicitly when the loaded
+GBM library supports this allocation. With older GBM or a failed explicit
+allocation it retries the legacy linear usage flag. In either case it checks the
+exported modifier, plane count and stride before handing the buffer to Wayland.
 
 Confirm `pipeline=in-process` followed by
 `Native Wayland VAAPI pipeline=dma-buf zero_cpu_copy=true`. Unsupported layouts,
@@ -65,7 +69,8 @@ sh tests/run-wayland-dmabuf-tests.sh
 
 The native C test uses controlled protocol/GBM endpoints and executes the actual
 capture code under ASan/UBSan. It checks lease ordering, consumer failure, timeout
-followed by readiness, damage request selection, unsupported layouts and cleanup.
+followed by readiness, damage request selection, explicit linear allocation,
+legacy GBM fallback, unsupported layouts and cleanup.
 Rust tests cover FFI error/panic containment, idle/IDR pacing and RTP timestamps.
 
 On an unlocked wlroots desktop, with a static test scene, build and run the
@@ -93,3 +98,50 @@ had different distinct-picture counts and are not used to claim a speedup.
 
 Full-client lock/unlock, multi-monitor switching, HEVC, long-running resource
 behavior and non-Intel drivers are not covered by that measurement.
+
+### Radeon 680M measurements
+
+The legacy GBM allocation with `GBM_BO_USE_LINEAR` reported
+`DRM_FORMAT_MOD_INVALID` on Radeon 680M (Rembrandt, `1002:1681`). The capture
+engine rejected that buffer and fell back. Explicitly requesting the linear
+modifier with the rendering usage flag enabled in-process capture on the same
+render node.
+
+In a private Sway 1.12 session on that GPU with Mesa 26.3.1, we compared three
+runs of each path, alternating the run order. Each run sought to the start of
+the same eight-second synthetic moving clip and captured 240 pictures at
+1920×1080, 30 fps, H.264 and the 2 Mbps quality preset. Dynamic FPS was off.
+
+| Pipeline | First picture, median (range) | CPU, median (range) | Output fps after first picture | Decoded / distinct pictures per run |
+| --- | ---: | ---: | ---: | ---: |
+| In-process DMA-BUF VAAPI | 131.5 ms (110.0–270.8) | 2.7% (2.5–5.1%) | 29.8–30.0 | 240 / 240 |
+| SHM + FFmpeg VAAPI | 247.1 ms (224.7–256.0) | 68.8% (68.5–69.2%) | 30.3 | 240 / 239–240 |
+
+First picture measures process launch to the first encoded bytes written by the
+probe. CPU was sampled from the probe and its child processes over each run, with
+100% equal to one logical CPU. The measurements exclude the compositor, scene
+player and post-run decoding. The two paths target the same rate and view the same
+scene. They can sample different source pictures and produce different encodings.
+
+To repeat the comparison, play the same moving scene on an isolated 1920×1080
+output. Use the probe settings below and restart playback before each trial.
+
+```sh
+export UU_DESKTOP_BACKEND=wayland UU_VIDEO_ENCODER=vaapi UU_VIDEO_CODEC=h264
+export UU_VAAPI_DEVICE=/dev/dri/renderD128 UU_WAYLAND_DMABUF_DEVICE=/dev/dri/renderD128
+export UU_WAYLAND_FPS=30 UU_PROBE_FPS=30 UU_PROBE_QUALITY=2 UU_PROBE_FRAMES=240
+export UU_WAYLAND_DYNAMIC_FPS=0
+UU_WAYLAND_DMABUF=1 UU_WAYLAND_VAAPI_INPROC=1 uuremote-server desktop-video-probe native.h264
+UU_WAYLAND_DMABUF=0 UU_WAYLAND_VAAPI_INPROC=0 uuremote-server desktop-video-probe ffmpeg.h264
+```
+
+Pointing only `UU_WAYLAND_DMABUF_DEVICE` at a missing node triggered SHM +
+FFmpeg VAAPI fallback, with all 240 pictures decoded. The static-scene hardware
+test on Sway completed ten in-process restarts with an idle IDR in each cycle,
+bounded cancellation, and no file-descriptor growth after warm-up.
+
+On a private Hyprland 0.57.2 headless output at the same resolution, the
+in-process path, the explicit FFmpeg path, and the missing-node fallback each
+produced 120 distinct and decodable H.264 pictures. All started with an IDR.
+The Hyprland test scene continued to report damage during the idle test window,
+so the ten-cycle idle result applies to Sway.

@@ -40,6 +40,7 @@ static int add_listener(struct zwlr_screencopy_frame_v1 *f,const struct zwlr_scr
 static uint64_t now_ms;
 static int fail_flush, map_calls, destroy_calls, cancel_calls, consume_calls;
 static int consume_code, copies, damaged_copies, pending_event;
+static int explicit_allocations, legacy_allocations, fail_explicit_allocation, destroy_bo_calls;
 static uint32_t protocol_version=3,test_stride=16,test_offset;
 static int test_planes=1;
 static uint64_t test_modifier;
@@ -78,6 +79,22 @@ static uint32_t stride(struct gbm_bo *b) { (void)b; return test_stride; }
 static uint32_t offset(struct gbm_bo *b,int plane) { (void)b; assert(plane==0); return test_offset; }
 static uint64_t modifier(struct gbm_bo *b) { (void)b; return test_modifier; }
 static int planes(struct gbm_bo *b) { (void)b; return test_planes; }
+static struct gbm_bo *allocate_linear(struct gbm_device *device,uint32_t width,uint32_t height,
+                                      uint32_t format,const uint64_t *modifiers,uint32_t count,uint32_t usage) {
+    assert(device==(void*)1 && width==4 && height==2 && format==0x34325258);
+    assert(count==1 && modifiers[0]==0 && usage==(1u<<2));
+    assert(!legacy_allocations);
+    explicit_allocations++;
+    return fail_explicit_allocation ? NULL:(void*)2;
+}
+static struct gbm_bo *allocate_legacy(struct gbm_device *device,uint32_t width,uint32_t height,
+                                      uint32_t format,uint32_t usage) {
+    assert(device==(void*)1 && width==4 && height==2 && format==0x34325258);
+    assert(usage==((1u<<2)|(1u<<4)));
+    legacy_allocations++;
+    return (void*)3;
+}
+static void destroy_bo(struct gbm_bo *bo) { assert(bo==(void*)3); destroy_bo_calls++; }
 static void *map(struct gbm_bo *b,uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint32_t f,uint32_t *s,void **d) {
     (void)b;(void)x;(void)y;(void)w;(void)h;(void)f;(void)s;(void)d;map_calls++;return NULL;
 }
@@ -96,6 +113,9 @@ static void setup(void) {
     initialized=dmabuf_requested=1;dmabuf_disabled=dma_direct_capture=0;
     now_ms=0;fail_flush=map_calls=destroy_calls=cancel_calls=consume_calls=consume_code=0;
     copies=damaged_copies=pending_event=0;test_stride=16;test_offset=0;test_planes=1;test_modifier=0;protocol_version=3;
+    explicit_allocations=legacy_allocations=fail_explicit_allocation=destroy_bo_calls=0;
+    gbm.device=(void*)1;
+    gbm.bo_create=allocate_legacy;gbm.bo_create_with_modifiers2=allocate_linear;gbm.bo_destroy=destroy_bo;
     gbm.bo_get_stride=stride;gbm.bo_get_offset=offset;gbm.bo_get_modifier=modifier;
     gbm.bo_get_plane_count=planes;gbm.bo_map=map;
 }
@@ -157,9 +177,24 @@ static void failures_do_not_consume_or_hold_the_lock(void) {
         assert(!consume_calls && !map_calls);unlocked();
     }
 }
+static void explicit_linear_bo_allocation_and_legacy_fallback(void) {
+    struct frame frame={.dma_width=4,.dma_height=2,.dma_format=0x34325258,.shm_buffer=(void*)1,.bo_fd=-1};
+    setup();
+    assert(dma_allocate(&frame)==(void*)2 && explicit_allocations==1 && !legacy_allocations);
+    setup();fail_explicit_allocation=1;
+    assert(dma_allocate(&frame)==(void*)3 && explicit_allocations==1 && legacy_allocations==1);
+    setup();gbm.bo_create_with_modifiers2=NULL;
+    assert(dma_allocate(&frame)==(void*)3 && !explicit_allocations && legacy_allocations==1);
+
+    setup();gbm.bo_create_with_modifiers2=NULL;
+    dmabuf_linear_formats=dma_format_bit(frame.dma_format);
+    test_modifier=UINT64_C(0x00ffffffffffffff); /* DRM_FORMAT_MOD_INVALID from a legacy allocation. */
+    assert(!dma_start(&frame) && dmabuf_disabled && !frame.bo && destroy_bo_calls==1);
+}
 int main(void) {
     lease_success_and_consumer_failure();damage_timeout_then_ready_and_cancel();
     restart_and_capture_request_policy();failures_do_not_consume_or_hold_the_lock();
-    puts("PASS: DMA-BUF leases, idle timeout/resume, restart/cancel and unsupported-layout failures");
+    explicit_linear_bo_allocation_and_legacy_fallback();
+    puts("PASS: DMA-BUF leases, pacing, cleanup and explicit linear allocation with legacy fallback");
     return 0;
 }
