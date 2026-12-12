@@ -28,8 +28,9 @@ elif [ -x "$HOME/.local/share/omarchy/bin/omarchy" ]; then
 else
   fail 'Omarchy 4.6 or later is required to render these icons.'
 fi
-[ -f "$original" ] && [ -f "$src/icons/papercraft/$name.tpl" ] && [ -f "$src/icons/arcade/$name.tpl" ] ||
+if [ ! -f "$original" ] || [ ! -f "$src/icons/papercraft/$name.tpl" ] || [ ! -f "$src/icons/arcade/$name.tpl" ]; then
   fail 'The original SVG and both templates are required. Run this from the release tarball or source tree.'
+fi
 
 mkdir -p "$state"
 exec 9>"$state/.icon-setup.lock"
@@ -96,8 +97,9 @@ fi
 
 # Omarchy reads the current palette and icon set under its own render lock.
 "$omarchy" theme set icons || fail 'Omarchy could not render the current icon set.'
-omarchy_link && [ -f "$launcher" ] ||
+if ! omarchy_link || [ ! -f "$launcher" ]; then
   fail 'The current Omarchy icon set did not generate a launcher icon. Try Papercraft, Arcade or Original.'
+fi
 if [ -n "$backup" ]; then
   printf 'Previous icon backed up at %s\n' "$backup"
   backup=
