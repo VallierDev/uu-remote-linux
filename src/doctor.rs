@@ -102,6 +102,7 @@ fn startup_version(record: &str, started: u64) -> Option<String> {
 
 pub async fn upgrade_status() {
     use crate::host_show::{host_pid, BinaryMatch};
+    use crate::i18n::s;
     // This check can itself have started just before the installer replaced its executable.
     let installed = std::env::current_exe().ok().filter(|exe| exe.is_file());
     let process = command_output("systemctl", &[
@@ -126,19 +127,24 @@ pub async fn upgrade_status() {
         _ => None,
     };
     let window_target = installed.as_deref().is_some_and(|exe| host_pid(exe, BinaryMatch::Exact).is_some());
-    println!("-- host upgrade status ({UNIT})");
-    line("installed version", if installed.is_some() { version } else { "unknown" });
-    line("running version", running_version.as_deref().unwrap_or(if state == ServiceBinary::Stopped { "not running" } else { "unknown" }));
-    line("service binary", match state {
-        ServiceBinary::Stopped => "not running",
-        ServiceBinary::Current => "matches this installation",
-        ServiceBinary::Replaced => "running the replaced executable",
-        ServiceBinary::Different => "running from a different installation path",
-        ServiceBinary::Unknown => "could not verify",
+    let unknown = s("未知", "unknown");
+    let stopped = s("未运行", "not running");
+    println!("-- {} ({UNIT})", s("主机升级状态", "host upgrade status"));
+    line(s("已安装版本", "installed version"), if installed.is_some() { version } else { unknown });
+    line(s("运行中的版本", "running version"),
+        running_version.as_deref().unwrap_or(if state == ServiceBinary::Stopped { stopped } else { unknown }));
+    line(s("服务程序", "service binary"), match state {
+        ServiceBinary::Stopped => stopped,
+        ServiceBinary::Current => s("与当前安装一致", "matches this installation"),
+        ServiceBinary::Replaced => s("仍在运行升级前的程序", "running the replaced executable"),
+        ServiceBinary::Different => s("正在使用另一安装路径的程序", "running from a different installation path"),
+        ServiceBinary::Unknown => s("无法确认", "could not verify"),
     });
-    line("host window target", if window_target { "verified" } else { "no matching host recorded" });
+    line(s("主机窗口进程", "host window target"),
+        if window_target { s("已确认", "verified") } else { s("未找到匹配的主机进程", "no matching host recorded") });
     if state == ServiceBinary::Replaced {
-        println!("  ! Restart after current sessions end to use the installed binary: systemctl --user restart {UNIT}");
+        let restart = s("请在当前会话结束后重启服务，以使用新版", "Restart after current sessions end to use the installed binary");
+        println!("  ! {restart}: systemctl --user restart {UNIT}");
     }
 }
 

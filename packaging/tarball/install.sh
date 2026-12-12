@@ -81,7 +81,8 @@ else
 fi
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload 2>/dev/null || true; fi
 if ! "$bin/uuremote-server" doctor --upgrade-status; then
-  echo "Upgrade status unavailable. Run uuremote-server doctor --upgrade-status to check again." >&2
+  printf '%s\n' '无法获取升级状态。请运行 uuremote-server doctor --upgrade-status 再检查一次。' \
+    'Upgrade status unavailable. Run uuremote-server doctor --upgrade-status to check again.' >&2
 fi
 
 # FFmpeg with libx264 is required: without it the viewer waits on 正在传输画面 forever.
