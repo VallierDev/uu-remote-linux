@@ -556,6 +556,27 @@ enough to take over installation or development.
 
 For local encoding diagnostics, `desktop-video-probe [output.h264]` accepts `UU_PROBE_FPS`, `UU_PROBE_FRAMES` (default 5), and `UU_PROBE_QUALITY` (1–5); set `UU_PROBE_INPUT=clip.y4m` (also `.mp4` or `frames/%05d.png`) to bypass desktop capture and measure fixed input with the same production FFmpeg encoding options, printing dimensions and encoding statistics, and optionally `UU_PROBE_LOOP=1` to repeat until the requested frame count (unreadable or short input exits nonzero; fixed input always uses the external FFmpeg pipeline).
 
+### Host session hooks
+
+Merge the following `hooks` block into `~/.config/uuremote/host_settings.json` (mode 0600).
+For example, on Omarchy, use `notify-send` to announce desktop connections and disconnections:
+
+```json
+{
+  "hooks": {
+    "session_begin": ["notify-send 'UU Remote' 'Remote desktop connected'"],
+    "session_end": ["notify-send 'UU Remote' 'Remote desktop disconnected'"],
+    "lock": []
+  }
+}
+```
+
+- The first connected desktop runs `session_begin` and the last desktop to end runs `session_end` in the background. File transfer, terminal, and port mapping count only after taking the desktop role. The first frame waits for any previous cleanup, then gives its begin commands up to five seconds.
+- A nonempty `lock` list replaces `loginctl lock-session` for the viewer's Lock action and auto-lock on disconnect. Auto-lock runs before the end commands.
+- Commands run in order through `sh -c` as the local host user. Each command gets up to three seconds. The end and lock lists each get up to ten seconds. Failures and timeouts log the index, exit status, and elapsed time. Both output streams are discarded. Later commands still run within the time budget.
+- `UU_SESSION_TYPE` is `account`, `assist`, or `unknown`. On a signed-in host with a recent assist challenge, an offer that cannot be matched to the challenge is labeled `unknown`. Begin, end, and auto-lock use the first desktop's type. The viewer's Lock action uses the requesting desktop's type.
+- Begin, end, and auto-lock commands are read when the first desktop connects. The Lock action reads them when requested. The capture backend determines whether it can select a virtual output created by a hook.
+
 ## How it works
 
 ```mermaid

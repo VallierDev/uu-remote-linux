@@ -22,6 +22,7 @@ mod env_conf;
 mod i18n;
 mod login;
 mod login_ui;
+mod session_hooks;
 mod session_lock;
 mod capture;
 mod kms;
@@ -87,10 +88,11 @@ fn superseded_peer_ids(sessions: &HashMap<String, WebRtcSession>, ice: &str, des
 
 /// A peer whose transport is already broken can leave `PeerConnection::close`
 /// waiting indefinitely; signaling must keep flowing without it.
-async fn close_peer(pc: &::webrtc::peer_connection::RTCPeerConnection) {
-    if tokio::time::timeout(std::time::Duration::from_secs(5), pc.close()).await.is_err() {
+async fn close_peer(peer: &WebRtcSession) {
+    if tokio::time::timeout(std::time::Duration::from_secs(5), peer.pc.close()).await.is_err() {
         log::warn!("Peer connection close timed out; continuing");
     }
+    peer.wait_for_desktop_end().await;
 }
 fn released_peer_ids<T>(sessions: &HashMap<String, T>, ice: Option<&serde_json::Value>) -> Vec<String> {
     let ice = ice.map(|id| id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string()));
@@ -693,7 +695,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     input.release_held(); // recover stale input before accepting any peer
     let _pointer_worker = input.start_pointer_worker();
     let (shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
-    let shutdown_input = input.clone();
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         #[cfg(target_os="linux")]
@@ -703,7 +704,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(not(target_os="linux"))]
         let _ = tokio::signal::ctrl_c().await;
-        if !assist_enabled { privacy_screen::shutdown(); shutdown_input.shutdown(); microphone::shutdown().await; virtual_audio::disable(); terminal::shutdown_all(); std::process::exit(0); }
         let _ = signal_tx.send(true);
     });
     let mut assist = if assist_enabled { Some(assist::Assist::start(&mut shutdown, unified).await?) } else { None };
@@ -733,7 +733,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = command_task { task.abort(); }
     // One exit path for commands, signals, transport failures and UI failures.
     if let Some(session) = assist.as_mut() { session.allowed = false; }
-    for (_, old) in webrtc_sessions.lock().await.drain() { close_peer(&old.pc).await; }
+    let closing: Vec<_> = webrtc_sessions.lock().await.drain().map(|(_, peer)| peer).collect();
+    for peer in &closing { close_peer(peer).await; }
+    webrtc::wait_for_desktop_trackers().await;
+    system_actions::wait_for_session_hooks().await;
     privacy_screen::shutdown(); microphone::shutdown().await; virtual_audio::disable(); input.shutdown(); terminal::shutdown_all();
     // Switching identity (signed in / out) restarts at once and the new identity republishes the same
     // device share: logout already withdrew it, and after a QR login the cloud moved it to the account
@@ -846,6 +849,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
 
         log::info!("Acquired room signaling credentials");
 
+        let mut session_kinds = session_hooks::SessionKinds::default();
         let (tx_event, mut rx_event) = mpsc::channel::<SignalingEvent>(64);
         let tx_timer = tx_event.clone();
         let connected = tokio::select! {
@@ -924,7 +928,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed |
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed)).map(|(id, _)| id.clone()).collect();
                     let mut desktop_ended = false;
-                    for id in ended { if let Some(s) = sessions.remove(&id) { desktop_ended |= s.role.is_desktop(); close_peer(&s.pc).await; } }
+                    for id in ended { if let Some(s) = sessions.remove(&id) { desktop_ended |= s.role.is_desktop(); close_peer(&s).await; } }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
                     // The controller left: stop sharing now; reconnecting reopens silently with the saved consent.
                     if !sessions.values().any(|s| s.role.is_desktop()) { if let Some(portal) = &portal_desktop { portal.end_idle(); } }
@@ -972,8 +976,10 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     }
                     if val.get("type").and_then(serde_json::Value::as_str) == Some("remote_control") {
                         if let Some(s) = assist.as_mut() {
-                            if let Err(error) = s.challenge(val.get("data").unwrap_or(&serde_json::Value::Null)).await {
-                                log::warn!("Assist challenge failed: {error}");
+                            match s.challenge(val.get("data").unwrap_or(&serde_json::Value::Null)).await {
+                                Ok(Some(id)) => session_kinds.approved_assist(id),
+                                Ok(None) => {}
+                                Err(error) => log::warn!("Assist challenge failed: {error}"),
                             }
                             if s.renewed { break; }
                         }
@@ -1014,7 +1020,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed |
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed)).map(|(k, _)| k.clone()).collect();
                     let mut desktop_ended = false;
-                    for k in ended { if let Some(old) = sessions.remove(&k) { desktop_ended |= old.role.is_desktop(); close_peer(&old.pc).await; } }
+                    for k in ended { if let Some(old) = sessions.remove(&k) { desktop_ended |= old.role.is_desktop(); close_peer(&old).await; } }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
                     if let Some(s) = assist.as_mut() { s.tick()?; }
 
@@ -1029,7 +1035,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         if desktop { video::warm_auto_probe(); video::check_ffmpeg_usable(); }
                         // Replace only this ICE id or a previous desktop, never tool peers.
                         for id in superseded_peer_ids(&sessions, &ice, desktop) {
-                            if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; }
+                            if let Some(old) = sessions.remove(&id) { close_peer(&old).await; }
                         }
                         // A tool peer promoted by capture_desktop stops its desktop but keeps its tools.
                         if desktop { for old in sessions.values() { old.demote(); } }
@@ -1052,8 +1058,12 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         // current desktop's authorized Portal input session.
                         if desktop && portal_desktop.is_none() { input.bind_portal(session_capture.portal.clone()); }
                         if desktop { if let Some(portal) = &portal_desktop { portal.begin(); } }
+                        let session_kind = session_kinds.classify(
+                            assist.as_ref().is_some_and(|s| !s.is_account()),
+                            soac.app_control_id.as_ref().and_then(serde_json::Value::as_str),
+                        );
                         match WebRtcSession::new(session_capture, input.clone(), signaling_client.clone(), desktop, transport,
-                            if desktop { portal_desktop.clone() } else { None }, controller).await {
+                            if desktop { portal_desktop.clone() } else { None }, controller, session_kind).await {
                             Ok(sess) => {
                                 if desktop { crate::privacy_screen::set_viewer_controller(controller); }
                                 if !desktop {
@@ -1082,7 +1092,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                                 }
                                 Err(_) => {
                                     log::error!("Failed to handle offer (details omitted)");
-                                    if let Some(session) = sessions.remove(&ice) { close_peer(&session.pc).await; }
+                                    if let Some(session) = sessions.remove(&ice) { close_peer(&session).await; }
                                 }
                             }},
                             Err(_) => log::error!("Create peer failed (details omitted)"),
@@ -1105,7 +1115,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     for k in targets {
                         if let Some(old) = sessions.remove(&k) {
                             desktop_ended |= old.role.is_desktop();
-                            close_peer(&old.pc).await;
+                            close_peer(&old).await;
                         }
                     }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
@@ -1144,7 +1154,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let superseded: Vec<String> = sessions.iter().filter(|(id, old)| id.as_str() != ice && old.role.is_desktop())
                         .map(|(id, _)| id.clone()).collect();
                     for id in superseded {
-                        if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; } }
+                        if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old).await; } }
                         else { sessions[&id].demote(); }
                     }
                     if let Some(peer) = sessions.get(&ice) { peer.promote(screen); }

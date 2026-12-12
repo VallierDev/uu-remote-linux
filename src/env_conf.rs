@@ -11,7 +11,7 @@
 fn path() -> std::path::PathBuf { crate::config::path().with_file_name("env.conf") }
 
 /// Account secrets never belong in this file.
-fn credential(key: &str) -> bool { matches!(key, "UU_USER_ID" | "UU_TOKEN" | "UU_CSRF" | "UU_SIGN_KEY" | "UU_SECRET" | "UU_SYSTEM_ID") }
+pub(crate) fn credential(key: &str) -> bool { matches!(key, "UU_USER_ID" | "UU_TOKEN" | "UU_CSRF" | "UU_SIGN_KEY" | "UU_SECRET" | "UU_SYSTEM_ID") }
 
 /// Rejected although it looks like a knob: env.conf is found through the default config path,
 /// so re-pointing `UU_CONFIG` from inside it would make later `config::path()` reads (and the
