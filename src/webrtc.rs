@@ -199,6 +199,69 @@ async fn shutdown_waits_for_a_removed_desktop_tracker() {
     crate::session_hooks::wait(Some(accounting.await.unwrap())).await;
 }
 
+fn desktop_connection_ended(state: RTCPeerConnectionState) -> bool {
+    matches!(state, RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed)
+}
+
+/// Returns true on peer close and false on demotion, including while begin hooks are pending.
+async fn track_desktop_activity(
+    begin: Option<crate::session_hooks::Completion>,
+    end: impl std::future::Future<Output = bool>,
+    begin_ready: &tokio::sync::watch::Sender<bool>,
+) -> bool {
+    tokio::pin!(end);
+    // Reuse the same waiter after opening the gate. A demotion observed before
+    // then ends this activation even if the peer has become the desktop again.
+    tokio::select! {
+        biased;
+        terminal = &mut end => terminal,
+        _ = crate::session_hooks::wait(begin) => {
+            begin_ready.send_replace(true);
+            end.await
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn repromotion_can_open_video_after_a_pending_begin_was_demoted() {
+    let (connection, mut states) = tokio::sync::watch::channel(RTCPeerConnectionState::Connected);
+    let (role, mut active) = tokio::sync::watch::channel(true);
+    let (begin_ready, mut readiness) = tokio::sync::watch::channel(false);
+
+    let (old_begin, old_done) = tokio::sync::watch::channel(());
+    {
+        let demoted = async {
+            active.wait_for(|desktop| !*desktop).await.unwrap();
+            role.send_replace(true); // Re-promotion before the tracker handles cancellation.
+            false
+        };
+        let activity = track_desktop_activity(Some(old_done), demoted, &begin_ready);
+        tokio::pin!(activity);
+        assert!(futures_util::poll!(&mut activity).is_pending());
+        role.send_replace(false);
+        assert!(!activity.await);
+    }
+    assert!(!*readiness.borrow_and_update());
+    assert!(*role.borrow());
+
+    let (new_begin, new_done) = tokio::sync::watch::channel(());
+    let closed = async {
+        states.wait_for(|state| desktop_connection_ended(*state)).await.unwrap();
+        true
+    };
+    let activity = track_desktop_activity(Some(new_done), closed, &begin_ready);
+    tokio::pin!(activity);
+    drop(old_begin);
+    assert!(futures_util::poll!(&mut activity).is_pending());
+    assert!(!*readiness.borrow_and_update());
+    drop(new_begin);
+    assert!(futures_util::poll!(&mut activity).is_pending());
+    assert!(*readiness.borrow_and_update());
+    connection.send_replace(RTCPeerConnectionState::Closed);
+    assert!(activity.await);
+}
+
 /// Counts a desktop session once it is connected (a failed offer is not a session), while the
 /// peer is the desktop. Started once per peer, so a quick demote and re-promote cannot end the
 /// count of a session that is still streaming.
@@ -211,32 +274,27 @@ fn track_session(actions: Arc<crate::system_actions::PeerActions>, role: &Deskto
     let tracker = DesktopTracker::new();
     *tracking = Some(tokio::spawn(async move {
         let _tracker = tracker;
-        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
-        let closed = |state| matches!(state, State::Closed | State::Failed);
         loop {
             loop {
                 let state = *connection.borrow_and_update();
                 let desktop = *active.borrow_and_update();
-                if closed(state) { return; }
-                if state == State::Connected && desktop { break; }
+                if desktop_connection_ended(state) { return; }
+                if state == RTCPeerConnectionState::Connected && desktop { break; }
                 tokio::select! {
                     result = connection.changed() => if result.is_err() { return; },
                     result = active.changed() => if result.is_err() { return; },
                 }
             }
             let starting = actions.clone();
-            if let Ok(Some(done)) = tokio::task::spawn_blocking(move || starting.session_started()).await {
+            let begin = tokio::task::spawn_blocking(move || starting.session_started()).await.ok().flatten();
+            let end = async {
                 tokio::select! {
-                    _ = crate::session_hooks::wait(Some(done)) => {},
-                    _ = connection.wait_for(|state| closed(*state)) => {},
-                    _ = active.wait_for(|desktop| !*desktop) => {},
+                    biased;
+                    _ = connection.wait_for(|state| desktop_connection_ended(*state)) => true,
+                    _ = active.wait_for(|desktop| !*desktop) => false,
                 }
-            }
-            begin_ready.send_replace(!closed(*connection.borrow()) && *active.borrow());
-            let terminal = tokio::select! {
-                _ = connection.wait_for(|state| closed(*state)) => true,
-                _ = active.wait_for(|desktop| !*desktop) => false,
             };
+            let terminal = track_desktop_activity(begin, end, &begin_ready).await;
             begin_ready.send_replace(false);
             let ending = actions.clone();
             let _ = tokio::task::spawn_blocking(move || ending.session_ended()).await;
