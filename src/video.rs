@@ -685,15 +685,36 @@ impl DependencyGate{
 }
 
 // Aborting the owner task drops Child, whose kill_on_drop kills only this encoder.
-struct EncoderTask(tokio::task::JoinHandle<Result<(), String>>);
-impl Drop for EncoderTask { fn drop(&mut self) { self.0.abort(); } }
+struct EncoderTask(Option<tokio::task::JoinHandle<Result<(), String>>>);
+impl Drop for EncoderTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 { task.abort(); }
+    }
+}
 impl EncoderTask {
-    async fn restart(&mut self, future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) {
+    fn spawn(future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(future)))
+    }
+
+    async fn join(&mut self) -> Result<Result<(), String>, tokio::task::JoinError> {
+        // Keep the handle in place if a competing select branch cancels this wait.
+        let result = self.0.as_mut().expect("encoder task is missing").await;
+        self.0 = None;
+        result
+    }
+
+    async fn stop(&mut self) {
         // abort() alone can leave the old producer running until its next yield.
         // Finish it before a new IDR can be followed by an old encoder's P-frame.
-        self.0.abort();
-        let _ = (&mut self.0).await;
-        self.0 = tokio::spawn(future);
+        if let Some(task) = self.0.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn restart(&mut self, future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) {
+        self.stop().await;
+        *self = Self::spawn(future);
     }
 }
 
@@ -1008,7 +1029,7 @@ async fn read_encoder_with(
     // Scope capture to this encoder. Dropping either task kills its child.
     let _capture=if let Some(capture)=kms_capture {
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps())));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1023,10 +1044,10 @@ async fn read_encoder_with(
                 }).await.map_err(|_|"KMS worker failed")??;
                 sink.write_all(&bytes).await.map_err(|_|"KMS encoder pipe failed")?;
             }
-        })))
+        }))
     } else if let Some(session)=portal {
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let interval=Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps()));
             let mut tick=tokio::time::interval(interval);
@@ -1055,10 +1076,10 @@ async fn read_encoder_with(
                     (fresh,repeated)=(0,0); window=std::time::Instant::now();
                 }
             }
-        })))
+        }))
     } else if let Some(mut capture)=native_capture {
         let mut demand=capture.stdin.take().ok_or("Capture stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             tokio::select! {
                 result=async {
@@ -1078,7 +1099,7 @@ async fn read_encoder_with(
                     Err(format!("Wayland capture exited: {status}"))
                 },
             }
-        })))
+        }))
     } else { None };
     let mut stdout = child.stdout.take().ok_or("Encoder stdout missing")?;
     let mut pending = Vec::new();
@@ -1246,7 +1267,7 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let (tx,mut rx)=mpsc::channel(4);
     let sequence=Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (selection, settings)=probe_plan()?;
-    let _reader=EncoderTask(tokio::spawn(read_encoder(size,display,portal,tx,settings,sequence,Arc::new(AtomicBool::new(false)),Arc::new(Semaphore::new(4)),selection)));
+    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,Arc::new(AtomicBool::new(false)),Arc::new(Semaphore::new(4)),selection));
     let mut count=0;
     let mut bytes=0;
     // UU_PROBE_FRAMES lengthens the sample for baseline measurements; default is 5 frames.
@@ -1323,7 +1344,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             read_encoder(size, display.clone(), portal.clone(), latest.clone(), settings, sequence.clone(), idr.clone(), budget.clone(), selection)
         }
     };
-    let mut reader = EncoderTask(tokio::spawn(open(size, live_selection, current)));
+    let mut reader = EncoderTask::spawn(open(size, live_selection, current));
     // The privacy screen swaps the portal stream to a virtual output that can have another size.
     let mut portal_size = portal.as_ref().map(|p| p.size());
     let mut previous = None;
@@ -1368,7 +1389,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     }
                     // In-process engines honor this on the first frame; the process pipeline starts on an IDR.
                     idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                    reader.restart(open(size, live_selection, current)).await;
+                    if reader.0.is_some() { reader.restart(open(size, live_selection, current)).await; }
             } else if plan.is_some() {
                     log::info!("Codec preference changed; takes effect the next time a desktop connection starts");
                     seen_codec_pref = fresh.codec_pref;
@@ -1383,23 +1404,22 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             // A viewer resolution choice may have changed the X11 display mode (desktop_mode).
             if let Some(resized) = x11_resized(&display, portal_stream, size) { size = resized; }
             if discard {
-                reader.0.abort();
-                let _ = (&mut reader.0).await;
+                reader.stop().await;
                 while receiver.try_recv().is_ok() {}
-                reader.0 = tokio::spawn(open(size, live_selection, next));
+                reader = EncoderTask::spawn(open(size, live_selection, next));
             } else {
                 reader.restart(open(size, live_selection, next)).await;
             }
             send_interrupted=false;
         }
         tokio::select! {
-            result = &mut reader.0 => {
+            result = reader.join() => {
                 let result = result.map_err(|e| format!("Encoder reader task: {e}"))?;
                 if let Some(resized) = result.as_ref().err().and_then(|_| x11_resized(&display, portal_stream, size)) {
                     log::info!("Desktop geometry changed during the stream ({}x{} -> {}x{}); restarting capture", size.0, size.1, resized.0, resized.1);
                     size = resized;
                     while receiver.try_recv().is_ok() {}
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                     continue;
                 }
                 if live_outputs && *settings.borrow()!=current {
@@ -1411,7 +1431,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     applied.send_modify(|value| value.codec = VideoCodec::H264);
                     current = *settings.borrow_and_update();
                     while receiver.try_recv().is_ok() {}
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                     continue;
                 }
                 if live_outputs || (result.is_err() && !crate::wayland::outputs().is_empty() && !crate::wayland::input_ready()) {
@@ -1435,11 +1455,10 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 if now != portal_size {
                     log::info!("Portal stream size changed; restarting capture");
                     portal_size = now;
-                    reader.0.abort();
-                    let _ = (&mut reader.0).await;
+                    reader.stop().await;
                     while receiver.try_recv().is_ok() {}
                     idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                 }
             },
             changed = settings.changed(), if settings_open => {
@@ -1448,7 +1467,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             },
             frame = receiver.recv() => {
                 // A closed queue means the reader ended; its JoinHandle carries the reason.
-                let Some(frame) = frame else { return (&mut reader.0).await.map_err(|e| format!("Encoder reader task: {e}"))?; };
+                let Some(frame) = frame else { return reader.join().await.map_err(|e| format!("Encoder reader task: {e}"))?; };
                 if !frame.matches(&current) { continue; }
                 if let Some(last) = previous { skipped += frame.sequence.saturating_sub(last + 1); }
                 max_age_ms = max_age_ms.max(frame.completed_at.elapsed().as_millis());
@@ -1799,14 +1818,14 @@ mod tests {
             sequence, codec: VideoCodec::H264, completed_at: Instant::now(), is_new: true,
             data: vec![0, 0, 1, 9, 240, 0, 0, 1, if idr { 5 } else { 1 }, 42].into(),
         });
-        let mut reader = EncoderTask(tokio::spawn(async move {
+        let mut reader = EncoderTask::spawn(async move {
             let _stopped = MarkStopped(old_stopped);
             let mut gate = DependencyGate::default();
             gate.submit(&old_tx, frame(1, true));
             gate.submit(&old_tx, frame(2, false));
             started_tx.send(()).unwrap();
             std::future::pending::<Result<(), String>>().await
-        }));
+        });
         started_rx.await.unwrap();
         let replacement_stopped = stopped.clone();
         reader.restart(async move {
@@ -1817,7 +1836,7 @@ mod tests {
         // On this current-thread runtime, abort without awaiting cannot drop the old
         // future before returning here. No sleep or scheduler race is needed.
         assert!(stopped.load(Ordering::SeqCst), "old producer is still alive after restart");
-        (&mut reader.0).await.unwrap().unwrap();
+        reader.join().await.unwrap().unwrap();
         for (sequence, idr) in [(1, true), (2, false), (3, true)] {
             let queued = rx.recv().await.unwrap();
             assert_eq!(queued.sequence, sequence);
@@ -1825,16 +1844,17 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn encoder_restart_replaces_an_already_failed_producer() {
-        let mut reader = EncoderTask(tokio::spawn(async { Err("encoder ended".into()) }));
-        while !reader.0.is_finished() { tokio::task::yield_now().await; }
+    async fn encoder_restart_after_join_does_not_poll_the_consumed_handle() {
+        let mut reader = EncoderTask::spawn(async { Err("encoder ended".into()) });
+        let error = tokio::select! { result = reader.join() => result.unwrap().unwrap_err() };
+        assert_eq!(error, "encoder ended");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         reader.restart(async move {
             started_tx.send(()).unwrap();
             Ok(())
         }).await;
         started_rx.await.unwrap();
-        (&mut reader.0).await.unwrap().unwrap();
+        reader.join().await.unwrap().unwrap();
     }
     #[test]
     fn boundaries_accept_complete_idr_and_reject_dependent_frames() {
