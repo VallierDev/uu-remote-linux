@@ -28,8 +28,13 @@
 
 Launcher icons use the system icon theme instead of emoji glyphs, so they do not depend on emoji font coverage.
 
-On Omarchy 4.6, copy the [Papercraft or Arcade icon template](contrib/omarchy/icons) into `~/.config/omarchy/icons/<set>/` (`papercraft` or `arcade`), then run `omarchy icons set <set>`. The host and viewer share the icon and follow the active palette.
-If an earlier user install left a regular file at `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg`, move it to a backup location and copy the repository's [default icon](packaging/common/desktop/uu-remote-linux.svg) into `~/.config/omarchy/icons/original/` before refreshing the set. Omarchy can then manage the original path and render the default artwork when you select Original.
+On Omarchy 4.6 or later, run this from the extracted release tarball or source tree to install or repair the launcher icons.
+
+```sh
+./contrib/omarchy/install-icons.sh
+```
+
+The helper adds missing icons for Papercraft, Arcade and Original and keeps custom templates. If the launcher already uses custom artwork directly, the helper only adds missing variants. Run the helper before upgrading with `./install.sh` to back up the existing packaged icon. The backup lives in `~/.local/state/uu-remote-linux/icon-backups/` (under `XDG_STATE_HOME` when set) and is restored if rendering fails. If your current set has no icon for this app, select Papercraft, Arcade or Original and run the helper again.
 
 Signed-in graphical hosts report the system wallpaper for disconnected device cards in official clients
 (no desktop-window screenshot). GNOME/Cinnamon, KDE, Xfce and Omarchy on Hyprland are supported (following the current wallpaper); checks run every 60 seconds
