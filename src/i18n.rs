@@ -14,8 +14,10 @@ fn saved_path() -> std::path::PathBuf {
     crate::config::path().parent().map_or_else(|| "language".into(), |dir| dir.join("language"))
 }
 
+fn environment_choice() -> Option<bool> { std::env::var("UU_LANG").ok().as_deref().and_then(parse) }
+
 fn detect() -> bool {
-    if let Some(english) = std::env::var("UU_LANG").ok().as_deref().and_then(parse) { return english; }
+    if let Some(english) = environment_choice() { return english; }
     if let Some(english) = std::fs::read_to_string(saved_path()).ok().as_deref().and_then(parse) { return english; }
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()));
@@ -44,6 +46,7 @@ macro_rules! tr {
 
 // The GTK windows (c_engine/i18n.h) ask the same question so both halves always agree.
 #[no_mangle] pub extern "C" fn uu_i18n_english() -> std::os::raw::c_int { english().into() }
+#[no_mangle] pub extern "C" fn uu_i18n_overridden() -> std::os::raw::c_int { environment_choice().is_some().into() }
 #[no_mangle] pub extern "C" fn uu_i18n_save(english: std::os::raw::c_int) -> std::os::raw::c_int {
     save(english != 0).is_ok().into()
 }

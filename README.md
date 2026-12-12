@@ -664,6 +664,9 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   `~/.config/uuremote/config.json`（可用 `UU_CONFIG` 另指定），因此**不能用同一身份连接本机上的主机**；控制其他设备不受影响。
 - `uuremote-viewer ui`：启动窗口，列出账号下的设备，可进入桌面、只看模式、文件传输、终端、端口映射、重启/关机、远程协助。
   「全部设备」和「远程协助」中的本机卡片可打开正在运行的主机窗口。被控服务停用时，点「前往设置」可在「安全」里主动启用。
+  「设置 → 安全」也可打开主机窗口，在那里管理是否允许协助、验证方式和验证码。设置中的键盘页列出 SDL 远控窗口的现有快捷键。
+- 「设置 → 网络」默认直连，也可选择使用代理环境变量。此选项保存在配置文件旁的 `viewer-proxy`，应用于控制端的新连接和扫码登录。
+  控制端的命令行与启动窗口都会在启动时读取同一目录的 `env.conf`。实际环境或 `env.conf` 中的 `UU_USE_PROXY` 优先，设置页此时只显示生效的选项。
 - 命令行：`connect DEVICE false - echo legacy [--view-only]`（桌面）、`files DEVICE ls|get|put …`、`terminal DEVICE [SESSION]`、
   `terminal-ui DEVICE NAME`、`portmap DEVICE LOCAL_PORT HOST PORT`（只监听 127.0.0.1）、`power DEVICE reboot|shutdown`、`unbind DEVICE`（从账号删除设备，启动窗口「更多工具」里也有）、
   `assist CONNECT_ID`（验证码从 stdin 读取一行，不能作为参数传入）。`uuremote-viewer --help` 查看全部参数。

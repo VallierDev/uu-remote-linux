@@ -315,14 +315,16 @@ static LocalCard all_local, assist_local;
 static atomic_int next_local_host = LOCAL_HOST_CHECKING;
 static int local_host_state = LOCAL_HOST_CHECKING;
 static void open_settings_at(const char *page);
+static void update_security_host(void);
 
-static void on_local_action(GtkButton *b, gpointer d) {
+static void on_open_host(GtkButton *b, gpointer d) {
     (void)b; (void)d;
-    if (local_host_state == LOCAL_HOST_STOPPED) {
-        open_settings_at("security");
-    } else if (local_host_state == LOCAL_HOST_RUNNING && !push("host-open")) {
+    if (local_host_state == LOCAL_HOST_RUNNING && !push("host-open"))
         show_toast(L("请求过多，请稍后重试", "Too many requests, try again later"));
-    }
+}
+static void on_local_action(GtkButton *b, gpointer d) {
+    if (local_host_state == LOCAL_HOST_STOPPED) open_settings_at("security");
+    else on_open_host(b, d);
 }
 static void on_local_info(GtkButton *b, gpointer d) {
     (void)b;
@@ -374,6 +376,7 @@ static gboolean local_host_idle(gpointer d) {
     local_host_state = atomic_load(&next_local_host);
     update_local_host(&all_local);
     update_local_host(&assist_local);
+    update_security_host();
     return G_SOURCE_REMOVE;
 }
 void uu_viewer_ui_set_local_host(int state) {
@@ -695,7 +698,6 @@ static GtkWidget *settings_card(GtkWidget **rows, int n) {
     return card;
 }
 static GtkWidget *settings_page(void) { GtkWidget *p = vbox(14); gtk_container_set_border_width(GTK_CONTAINER(p), 22); return p; }
-static GtkWidget *edit_button(const char *what) { GtkWidget *b = button(L("编辑", "Edit"), "secondary"); g_signal_connect(b, "clicked", G_CALLBACK(unsupported), (gpointer)what); return b; }
 static gboolean settings_hidden(GtkWidget *w, GdkEvent *e, gpointer d) { (void)e; (void)d; gtk_widget_hide(w); return TRUE; }
 static gboolean settings_key(GtkWidget *w, GdkEventKey *e, gpointer d) { (void)d; if (e->keyval == GDK_KEY_Escape) { gtk_widget_hide(w); return TRUE; } return FALSE; }
 // Compositors such as Hyprland draw no title bar, so windows carry their own (with a close button).
@@ -707,8 +709,14 @@ static GtkHeaderBar *own_titlebar(GtkWidget *w, const char *title) {
     return GTK_HEADER_BAR(bar);
 }
 static atomic_int host_active;
-static GtkWidget *host_switch;
+static GtkWidget *host_switch, *security_host_action;
 static gulong host_switch_handler;
+
+static void update_security_host(void) {
+    if (!security_host_action) return;
+    gtk_widget_set_sensitive(security_host_action, local_host_state == LOCAL_HOST_RUNNING);
+    gtk_widget_set_sensitive(host_switch, local_host_state != LOCAL_HOST_UNMANAGED && local_host_state != LOCAL_HOST_CHECKING);
+}
 static gboolean host_idle(gpointer d) {
     (void)d;
     if (host_switch) {
@@ -721,7 +729,48 @@ static gboolean host_idle(gpointer d) {
 void uu_viewer_ui_set_host(int active) { atomic_store(&host_active, active != 0); g_idle_add(host_idle, NULL); }
 static void on_host(GObject *o, GParamSpec *p, gpointer d) {
     (void)p; (void)d; int on = gtk_switch_get_active(GTK_SWITCH(o));
-    if (on != atomic_load(&host_active)) { atomic_store(&host_active, on); push(on ? "host\ton" : "host\toff"); }
+    if (on == atomic_load(&host_active)) return;
+    if (local_host_state != LOCAL_HOST_UNMANAGED && local_host_state != LOCAL_HOST_CHECKING &&
+        push(on ? "host\ton" : "host\toff")) atomic_store(&host_active, on);
+    else host_idle(NULL);
+}
+
+enum { PROXY_ENABLED = 1, PROXY_EDITABLE = 2, PROXY_SAVE_FAILED = 4 };
+static atomic_int proxy_state = -1;
+static GtkWidget *proxy_combo, *proxy_note;
+static gulong proxy_handler;
+static gboolean proxy_idle(gpointer data) {
+    (void)data;
+    if (!proxy_combo) return G_SOURCE_REMOVE;
+    int state = atomic_load(&proxy_state);
+    g_signal_handler_block(proxy_combo, proxy_handler);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(proxy_combo), state < 0 ? -1 : !!(state & PROXY_ENABLED));
+    g_signal_handler_unblock(proxy_combo, proxy_handler);
+    gtk_widget_set_sensitive(proxy_combo, state >= 0 && (state & PROXY_EDITABLE));
+    const char *hint = L("适用于新建连接；仅使用当前进程已有的代理环境变量。", "Applies to new connections using the process's proxy environment variables.");
+    if (state < 0) hint = L("正在读取代理设置…", "Reading proxy settings…");
+    else if (state & PROXY_SAVE_FAILED) hint = L("无法保存代理设置", "Could not save the proxy setting");
+    else if (!(state & PROXY_EDITABLE)) hint = L("由 UU_USE_PROXY 配置。", "Configured by UU_USE_PROXY.");
+    gtk_label_set_text(GTK_LABEL(proxy_note), hint);
+    return G_SOURCE_REMOVE;
+}
+void uu_viewer_ui_set_proxy(int enabled, int editable, int failed) {
+    atomic_store(&proxy_state, (enabled ? PROXY_ENABLED : 0) | (editable ? PROXY_EDITABLE : 0) |
+        (failed ? PROXY_SAVE_FAILED : 0));
+    g_idle_add(proxy_idle, NULL);
+}
+static void on_proxy(GtkComboBox *combo, gpointer data) {
+    (void)data;
+    int state = atomic_load(&proxy_state), choice = gtk_combo_box_get_active(combo);
+    if (state < 0 || !(state & PROXY_EDITABLE) || !gtk_widget_get_sensitive(GTK_WIDGET(combo))) {
+        proxy_idle(NULL);
+    } else if (choice >= 0 && choice != !!(state & PROXY_ENABLED)) {
+        if (push(choice ? "proxy\ton" : "proxy\toff")) gtk_widget_set_sensitive(GTK_WIDGET(combo), FALSE);
+        else {
+            proxy_idle(NULL);
+            gtk_label_set_text(GTK_LABEL(proxy_note), L("请求过多，请稍后重试", "Too many requests, try again later"));
+        }
+    }
 }
 static void on_language(GtkComboBox *c, gpointer d) {
     (void)d; int english = gtk_combo_box_get_active(c) == 1;
@@ -756,57 +805,56 @@ static void build_settings(void) {
     GtkWidget *g0[] = { acct };
     gtk_box_pack_start(GTK_BOX(general), settings_card(g0, 1), FALSE, FALSE, 0);
     const char *languages[] = {"中文", "English"}; GtkWidget *language = combo(languages, 2);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(language), uu_i18n_english()); g_signal_connect(language, "changed", G_CALLBACK(on_language), NULL);
-    GtkWidget *g4[] = { setting_row("语言 / Language", NULL, language), uu_theme_selector() };
+    gtk_combo_box_set_active(GTK_COMBO_BOX(language), uu_i18n_english());
+    atk_object_set_name(gtk_widget_get_accessible(language), L("语言", "Language"));
+    gboolean lang_override = uu_i18n_overridden();
+    gtk_widget_set_sensitive(language, !lang_override);
+    if (!lang_override) g_signal_connect(language, "changed", G_CALLBACK(on_language), NULL);
+    GtkWidget *g4[] = { setting_row("语言 / Language", lang_override ? L("由 UU_LANG 配置。", "Configured by UU_LANG.") : NULL, language), uu_theme_selector() };
     gtk_box_pack_start(GTK_BOX(general), settings_card(g4, 2), FALSE, FALSE, 0);
-    const char *wake[] = {L("永不", "Never"), L("接通电源时", "When plugged in"), L("始终", "Always")}, *close_opts[] = {L("最小化", "Minimize"), L("退出程序", "Quit")};
-    GtkWidget *g1[] = { setting_row(L("开机自启动", "Start at login"), NULL, gtk_switch_new()),
-        setting_row(L("保持唤醒状态", "Stay awake"), L("防止电脑进入睡眠状态，导致无法远程访问。", "Keep the computer from sleeping so it stays reachable."), combo(wake, 3)),
-        setting_row(L("关闭窗口时", "When closing the window"), NULL, combo(close_opts, 2)) };
-    gtk_box_pack_start(GTK_BOX(general), settings_card(g1, 3), FALSE, FALSE, 0);
-    GtkWidget *path = hbox(8); GtkWidget *change = button(L("修改路径", "Change path"), "secondary"), *open = button(L("打开文件夹", "Open folder"), "secondary");
-    g_signal_connect(change, "clicked", G_CALLBACK(unsupported), L("修改路径", "Change path")); g_signal_connect(open, "clicked", G_CALLBACK(unsupported), L("打开文件夹", "Open folder"));
-    gtk_box_pack_end(GTK_BOX(path), open, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(path), change, FALSE, FALSE, 0);
-    GtkWidget *g2[] = { setting_row(L("传输文件存储路径", "Received files folder"), "~/Downloads", path) };
-    gtk_box_pack_start(GTK_BOX(general), settings_card(g2, 1), FALSE, FALSE, 0);
-    GtkWidget *real = button(L("在手机 App 中查看", "View in the mobile app"), "secondary"); gtk_widget_set_sensitive(real, FALSE);
-    GtkWidget *g3[] = { setting_row(L("实名认证", "Identity verification"), NULL, real) };
-    gtk_box_pack_start(GTK_BOX(general), settings_card(g3, 1), FALSE, FALSE, 0);
     GtkWidget *gscroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(gscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(gscroll), general);
     gtk_stack_add_titled(GTK_STACK(tabs), gscroll, "general", L("常规", "General"));
     // 安全
     GtkWidget *security = settings_page();
-    const char *verify[] = {L("仅使用临时验证码", "Temporary code only"), L("仅使用自定义验证码", "Custom code only"), L("临时与自定义验证码", "Temporary and custom codes")};
     host_switch = gtk_switch_new(); gtk_switch_set_active(GTK_SWITCH(host_switch), atomic_load(&host_active));
     host_switch_handler = g_signal_connect(host_switch, "notify::active", G_CALLBACK(on_host), NULL);
-    GtkWidget *s1[] = { setting_row(L("允许同账号控制本设备", "Allow the same account to control this device"), L("默认关闭。开启后本机会出现在你的设备列表中，可被远程控制（uuremote-server 用户服务）", "Off by default. When on, this computer appears in your device list and can be controlled (uuremote-server user service)"), host_switch), setting_row(L("允许他人远程协助", "Allow remote assistance"), NULL, gtk_switch_new()) };
-    GtkWidget *s2[] = { setting_row(L("远程协助连接本设备的验证方式", "Verification for remote assistance"), NULL, combo(verify, 3)) };
-    GtkWidget *s3[] = { setting_row(L("客户端锁定", "Lock client"), L("防止客户端设置被修改，保障数据与使用安全。", "Prevents client settings from being changed, keeping data and usage safe."), gtk_switch_new()) };
+    security_host_action = button(L("打开主机窗口", "Open host window"), "secondary");
+    g_signal_connect(security_host_action, "clicked", G_CALLBACK(on_open_host), NULL);
+    update_security_host();
+    GtkWidget *s1[] = {
+        setting_row(L("允许同账号控制本设备", "Allow the same account to control this device"),
+            L("开启后，本机的被控服务将在登录时启动。", "Enable the host service and start it at sign-in."), host_switch),
+        setting_row(L("远程协助", "Remote assistance"),
+            L("协助权限和验证码由主机窗口管理。", "Manage assistance permissions and verification codes in the host window."), security_host_action),
+    };
     gtk_box_pack_start(GTK_BOX(security), settings_card(s1, 2), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(security), settings_card(s2, 1), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(security), settings_card(s3, 1), FALSE, FALSE, 0);
     gtk_stack_add_titled(GTK_STACK(tabs), security, "security", L("安全", "Security"));
     // 键盘
     GtkWidget *keys = settings_page();
-    gtk_box_pack_start(GTK_BOX(keys), label(L("仅控制端响应的快捷键", "Viewer-only shortcuts"), "h2"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(keys), label(L("远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端。", "These shortcuts are handled locally on the viewer and are not sent to the remote device."), "hint"), FALSE, FALSE, 0);
-    GtkWidget *addk = button(L("添加控制端快捷键", "Add viewer shortcut"), "secondary"); g_signal_connect(addk, "clicked", G_CALLBACK(unsupported), L("添加快捷键", "Add shortcut"));
-    GtkWidget *k1[] = { setting_row(L("当前暂无设置", "Nothing set yet"), NULL, NULL), setting_row("", NULL, addk) };
-    gtk_box_pack_start(GTK_BOX(keys), settings_card(k1, 2), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(keys), label(L("功能快捷键", "Function shortcuts"), "h2"), FALSE, FALSE, 6);
-    gtk_box_pack_start(GTK_BOX(keys), label(L("按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。", "These shortcuts trigger local functions only and are not sent to the remote device."), "hint"), FALSE, FALSE, 0);
-    const char *fns[] = {L("使用被控端鼠标/解锁鼠标", "Use remote mouse / release mouse"), L("被控时解除防窥模式", "Turn off privacy screen while controlled"), L("切换上一个屏幕", "Previous screen"), L("切换下一个屏幕", "Next screen"), L("显示/隐藏悬浮球", "Show/hide floating ball"), L("静音/取消静音", "Mute/unmute"), L("老板键（隐藏/显示所有客户端窗口）", "Boss key (hide/show all client windows)"), L("发送 Ctrl+Alt+Delete 组合键", "Send Ctrl+Alt+Delete")};
-    GtkWidget *k2[8];
-    for (int i = 0; i < 8; i++) k2[i] = setting_row(fns[i], NULL, edit_button(fns[i]));
-    gtk_box_pack_start(GTK_BOX(keys), settings_card(k2, 8), FALSE, FALSE, 0);
-    GtkWidget *kscroll = gtk_scrolled_window_new(NULL, NULL); gtk_container_add(GTK_CONTAINER(kscroll), keys);
-    gtk_stack_add_titled(GTK_STACK(tabs), kscroll, "keys", L("键盘", "Keyboard"));
+    gtk_box_pack_start(GTK_BOX(keys), label(L("SDL 远控窗口快捷键", "SDL desktop shortcuts"), "h2"), FALSE, FALSE, 0);
+    GtkWidget *k1[] = {
+        setting_row(L("切换控制中心", "Toggle control center"), NULL, label("Ctrl+Alt+M", "hint")),
+        setting_row(L("切换网络状态", "Toggle network status"), NULL, label("Ctrl+Alt+G", "hint")),
+        setting_row(L("切换键盘捕获", "Toggle keyboard grab"), NULL, label("Ctrl+Alt+K", "hint")),
+        setting_row(L("打开文件传输", "Open file transfer"), NULL, label("Ctrl+Alt+F", "hint")),
+        setting_row(L("切换全屏", "Toggle fullscreen"), NULL, label("Ctrl+Alt+Enter", "hint")),
+    };
+    gtk_box_pack_start(GTK_BOX(keys), settings_card(k1, G_N_ELEMENTS(k1)), FALSE, FALSE, 0);
+    gtk_stack_add_titled(GTK_STACK(tabs), page_scroll(keys), "keys", L("键盘", "Keyboard"));
     // 网络
     GtkWidget *network = settings_page();
-    const char *proxy[] = {L("使用系统环境代理", "Use system proxy"), L("不使用代理", "No proxy")};
-    GtkWidget *n1[] = { setting_row(L("代理设置", "Proxy"), NULL, combo(proxy, 2)) };
+    const char *proxy[] = {L("直连", "Direct"), L("使用代理环境变量", "Use proxy environment variables")};
+    proxy_combo = combo(proxy, G_N_ELEMENTS(proxy));
+    atk_object_set_name(gtk_widget_get_accessible(proxy_combo), L("代理设置", "Proxy"));
+    proxy_note = label("", "hint");
+    proxy_handler = g_signal_connect(proxy_combo, "changed", G_CALLBACK(on_proxy), NULL);
+    proxy_idle(NULL);
+    GtkWidget *proxy_settings = vbox(6);
+    gtk_box_pack_start(GTK_BOX(proxy_settings), setting_row(L("代理设置", "Proxy"), NULL, proxy_combo), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(proxy_settings), proxy_note, FALSE, FALSE, 0);
+    GtkWidget *n1[] = { proxy_settings };
     gtk_box_pack_start(GTK_BOX(network), settings_card(n1, 1), FALSE, FALSE, 0);
     gtk_stack_add_titled(GTK_STACK(tabs), network, "network", L("网络", "Network"));
     gtk_box_pack_start(GTK_BOX(root), tabs, TRUE, TRUE, 0);

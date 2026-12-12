@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 int uu_i18n_english(void) { return g_strcmp0(g_getenv("UU_LANG"), "zh") != 0; }
+int uu_i18n_overridden(void) { return g_getenv("UU_LANG") != NULL; }
 int uu_i18n_save(int english) { (void)english; return 1; }
 #if defined(UI_HOST)
 #include "../c_engine/assist_window.c"
@@ -131,6 +132,75 @@ static void verify_settings_tab(void) {
     g_assert_cmpfloat_with_epsilon(border.green, expected.green, 0.005);
     g_assert_cmpfloat_with_epsilon(border.blue, expected.blue, 0.005);
 }
+static GtkWidget *named_control(GtkWidget *w, GType type, const char *name) {
+    if (G_TYPE_CHECK_INSTANCE_TYPE(w, type) && !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(w)), name)) return w;
+    if (!GTK_IS_CONTAINER(w)) return NULL;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(w));
+    GtkWidget *found = NULL;
+    for (GList *c = children; c && !found; c = c->next) found = named_control(c->data, type, name);
+    g_list_free(children);
+    return found;
+}
+
+static void verify_supported_security_controls(void) {
+    GtkWidget *security = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "security");
+    GtkWidget *open = named_control(security, GTK_TYPE_BUTTON, L("打开主机窗口", "Open host window"));
+    g_assert_nonnull(open);
+    g_assert_null(named_control(security, GTK_TYPE_LABEL, L("客户端锁定", "Lock client")));
+    g_assert_false(gtk_widget_get_sensitive(open));
+
+    uu_viewer_ui_set_local_host(1);
+    local_host_idle(NULL);
+    g_assert_true(gtk_widget_get_sensitive(open));
+    char command[200];
+    gtk_button_clicked(GTK_BUTTON(open));
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "host-open");
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_local_host(3);
+    local_host_idle(NULL);
+    g_assert_false(gtk_widget_get_sensitive(open));
+    g_assert_false(gtk_widget_get_sensitive(host_switch));
+    gtk_button_clicked(GTK_BUTTON(open));
+    gtk_switch_set_active(GTK_SWITCH(host_switch), FALSE);
+    g_assert_true(gtk_switch_get_active(GTK_SWITCH(host_switch)));
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+}
+
+static void verify_proxy_control(void) {
+    GtkWidget *network = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "network");
+    GtkWidget *proxy = named_control(network, GTK_TYPE_COMBO_BOX, L("代理设置", "Proxy"));
+    g_assert_nonnull(proxy);
+    char command[200];
+
+    uu_viewer_ui_set_proxy(0, 1, 0);
+    proxy_idle(NULL);
+    g_assert_true(gtk_widget_get_sensitive(proxy));
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(proxy)), ==, 0);
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    gtk_combo_box_set_active(GTK_COMBO_BOX(proxy), 1);
+    g_assert_false(gtk_widget_get_sensitive(proxy));
+    g_assert_true(uu_viewer_ui_take_command(command, sizeof command));
+    g_assert_cmpstr(command, ==, "proxy\ton");
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+
+    uu_viewer_ui_set_proxy(0, 1, 1);
+    proxy_idle(NULL);
+    g_assert_true(gtk_widget_get_sensitive(proxy));
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(proxy)), ==, 0);
+    g_assert_nonnull(named_control(network, GTK_TYPE_LABEL, L("无法保存代理设置", "Could not save the proxy setting")));
+
+    uu_viewer_ui_set_proxy(1, 0, 0);
+    proxy_idle(NULL);
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(proxy)), ==, 1);
+    g_assert_false(gtk_widget_get_sensitive(proxy));
+    gtk_combo_box_set_active(GTK_COMBO_BOX(proxy), 0);
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(proxy)), ==, 1);
+    g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+}
+
 static void verify_local_cards(void) {
     char command[200];
 
@@ -198,6 +268,13 @@ static void verify_local_cards(void) {
     host_idle(NULL);
     g_assert_true(gtk_switch_get_active(GTK_SWITCH(host_switch)));
     g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
+    verify_supported_security_controls();
+    verify_proxy_control();
+    GtkWidget *general = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "general");
+    GtkWidget *language = named_control(general, GTK_TYPE_COMBO_BOX, L("语言", "Language"));
+    g_assert_nonnull(language);
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(language)), ==, uu_i18n_english());
+    g_assert_false(gtk_widget_get_sensitive(language));
 }
 
 static GtkWidget *assist_id_entry(GtkWidget *w) {

@@ -763,6 +763,11 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
   machine with the same identity**; other devices are fine.
 - `uuremote-viewer ui`: launcher listing your devices: desktop, view-only, files, terminal, port mapping, reboot/shutdown, assistance.
   The This device card in All devices and Remote assistance opens the running host window. If the host service is stopped, Open settings takes you to the opt-in switch under Security.
+  **Settings → Security** can also open the host window, where you manage assistance permissions, verification method, and codes.
+  The Keyboard tab lists shortcuts available in SDL desktop sessions.
+- **Settings → Network** defaults to direct connections and can opt into proxy environment variables. The choice is saved in `viewer-proxy`
+  beside the config and applies to new viewer connections and QR sign-in. Both the viewer CLI and the launcher read `env.conf` from the
+  same directory on startup. `UU_USE_PROXY` in the process environment or `env.conf` takes precedence and makes the GUI choice read-only.
 - CLI: `connect DEVICE false - echo legacy [--view-only]` (desktop), `files DEVICE ls|get|put …`, `terminal DEVICE [SESSION]`,
   `terminal-ui DEVICE NAME`, `portmap DEVICE LOCAL_PORT HOST PORT` (listens on 127.0.0.1 only), `power DEVICE reboot|shutdown`, `unbind DEVICE` (remove a device from the account; also under "More tools" in the launcher),
   `assist CONNECT_ID` (the code is read from one stdin line, never an argument). See `uuremote-viewer --help`.
