@@ -1041,7 +1041,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             // Compare with this capture, not the engine: a live stream may already have refreshed it.
                             && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size!=(capture.width,capture.height));
                         if resized { log::info!("Desktop geometry changed since startup; reinitializing capture"); }
-                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized) {
+                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland::live_hyprland()) {
                             match tokio::task::spawn_blocking(ScreenCapture::new).await {
                                 Ok(Ok(screen))=>{ capture=Arc::new(screen);capture.clone() },
                                 Ok(Err(error))=>{ log::warn!("Desktop connection unavailable: {error}"); continue; },

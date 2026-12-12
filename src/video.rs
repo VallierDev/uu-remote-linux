@@ -685,15 +685,36 @@ impl DependencyGate{
 }
 
 // Aborting the owner task drops Child, whose kill_on_drop kills only this encoder.
-struct EncoderTask(tokio::task::JoinHandle<Result<(), String>>);
-impl Drop for EncoderTask { fn drop(&mut self) { self.0.abort(); } }
+struct EncoderTask(Option<tokio::task::JoinHandle<Result<(), String>>>);
+impl Drop for EncoderTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 { task.abort(); }
+    }
+}
 impl EncoderTask {
-    async fn restart(&mut self, future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) {
+    fn spawn(future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(future)))
+    }
+
+    async fn join(&mut self) -> Result<Result<(), String>, tokio::task::JoinError> {
+        // Keep the handle in place if a competing select branch cancels this wait.
+        let result = self.0.as_mut().expect("encoder task is missing").await;
+        self.0 = None;
+        result
+    }
+
+    async fn stop(&mut self) {
         // abort() alone can leave the old producer running until its next yield.
         // Finish it before a new IDR can be followed by an old encoder's P-frame.
-        self.0.abort();
-        let _ = (&mut self.0).await;
-        self.0 = tokio::spawn(future);
+        if let Some(task) = self.0.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn restart(&mut self, future: impl std::future::Future<Output = Result<(), String>> + Send + 'static) {
+        self.stop().await;
+        *self = Self::spawn(future);
     }
 }
 
@@ -920,12 +941,15 @@ async fn read_encoder_with(
     selection: crate::video_select::Selection,
 )->Result<(),String>{
     let selected_output=crate::wayland::capture_source(&display,portal.is_some(),settings.source_id);
+    if display=="wayland:native" && crate::wayland::live_hyprland() && selected_output.is_none() {
+        return Err("No capturable Hyprland output".into());
+    }
     // Portal frames come from the session's current monitor, whatever the advertised mode says.
-    let size=portal.as_ref().map(|p|p.size()).or(selected_output.map(|s|(s.width,s.height))).unwrap_or(size);
+    let size=portal.as_ref().map(|p|p.size()).or(selected_output.as_ref().map(|s|(s.width,s.height))).unwrap_or(size);
     let kms=display.starts_with("kms:");
     let wayland=kms || display.starts_with("wayland:");
     // X11 multi-screen: x11grab reads only the selected monitor's region of the root.
-    let x11_region=selected_output.filter(|_|!wayland);
+    let x11_region=selected_output.as_ref().filter(|_|!wayland);
     let (permits_tx,mut permits_rx)=mpsc::channel::<OwnedSemaphorePermit>(4);
     let kms_capture=if kms {
         let capture=tokio::task::spawn_blocking(crate::kms::Capture::open).await.map_err(|_|"KMS worker failed")??;
@@ -985,6 +1009,7 @@ async fn read_encoder_with(
         let mut capture_command=wayland_capture_command(&executable,settings.effective_fps());
         if let Some(output)=selected_output {capture_command.env("UU_WAYLAND_OUTPUT",&output.name);}
         let mut capture=capture_command
+            .env("UU_WAYLAND_CAPTURE_SIZE",&size)
             .env("UU_WAYLAND_DEMAND","1")
             .kill_on_drop(true).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
             .spawn().map_err(|e|format!("Start Wayland capture: {e}"))?;
@@ -1004,7 +1029,7 @@ async fn read_encoder_with(
     // Scope capture to this encoder. Dropping either task kills its child.
     let _capture=if let Some(capture)=kms_capture {
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let mut tick=tokio::time::interval(Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps())));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1019,10 +1044,10 @@ async fn read_encoder_with(
                 }).await.map_err(|_|"KMS worker failed")??;
                 sink.write_all(&bytes).await.map_err(|_|"KMS encoder pipe failed")?;
             }
-        })))
+        }))
     } else if let Some(session)=portal {
         let mut sink=child.stdin.take().ok_or("Encoder stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let interval=Duration::from_nanos(1_000_000_000/u64::from(settings.effective_fps()));
             let mut tick=tokio::time::interval(interval);
@@ -1051,10 +1076,10 @@ async fn read_encoder_with(
                     (fresh,repeated)=(0,0); window=std::time::Instant::now();
                 }
             }
-        })))
+        }))
     } else if let Some(mut capture)=native_capture {
         let mut demand=capture.stdin.take().ok_or("Capture stdin missing")?;
-        Some(EncoderTask(tokio::spawn(async move {
+        Some(EncoderTask::spawn(async move {
             use tokio::io::AsyncWriteExt;
             tokio::select! {
                 result=async {
@@ -1074,7 +1099,7 @@ async fn read_encoder_with(
                     Err(format!("Wayland capture exited: {status}"))
                 },
             }
-        })))
+        }))
     } else { None };
     let mut stdout = child.stdout.take().ok_or("Encoder stdout missing")?;
     let mut pending = Vec::new();
@@ -1242,7 +1267,7 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let (tx,mut rx)=mpsc::channel(4);
     let sequence=Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (selection, settings)=probe_plan()?;
-    let _reader=EncoderTask(tokio::spawn(read_encoder(size,display,portal,tx,settings,sequence,Arc::new(AtomicBool::new(false)),Arc::new(Semaphore::new(4)),selection)));
+    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,Arc::new(AtomicBool::new(false)),Arc::new(Semaphore::new(4)),selection));
     let mut count=0;
     let mut bytes=0;
     // UU_PROBE_FRAMES lengthens the sample for baseline measurements; default is 5 frames.
@@ -1269,16 +1294,32 @@ fn keep_stream_display_awake() {
     if result.is_err() { log::warn!("Display wake failed; continuing desktop stream and retrying next interval"); }
 }
 
+pub(crate) type HyprlandRefresh = mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+
+async fn hyprland_can_fall_back(
+    refresh: &HyprlandRefresh, settings: &tokio::sync::watch::Receiver<VideoSettings>, current: VideoSettings,
+) -> bool {
+    let (reply, refreshed) = tokio::sync::oneshot::channel();
+    let check = async {
+        refresh.send(reply).await.ok()?;
+        refreshed.await.ok()
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Some(())))
+        && *settings.borrow() == current
+}
+
 /// `sync_tx` receives a Message 25 payload when a live encoder switch changes the encoded chroma.
 pub async fn stream_desktop(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_track::VideoTrack>, size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     settings: tokio::sync::watch::Receiver<VideoSettings>, applied: Arc<tokio::sync::watch::Sender<VideoSettings>>, idr: Arc<AtomicBool>,
     selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>) -> Result<(), String> {
-    stream_desktop_at(pc, track, size, display, portal, settings, applied, idr, selection, sync_tx, crate::video_select::reload_generation_value()).await
+    stream_desktop_at(pc, track, size, display, portal, settings, applied, idr, selection, sync_tx,
+        crate::video_select::reload_generation_value(), None).await
 }
 
 pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_track::VideoTrack>, mut size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     mut settings: tokio::sync::watch::Receiver<VideoSettings>, applied: Arc<tokio::sync::watch::Sender<VideoSettings>>, idr: Arc<AtomicBool>,
-    selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64) -> Result<(), String> {
+    selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64,
+    refresh_output: Option<HyprlandRefresh>) -> Result<(), String> {
     let _desktop_mode = crate::desktop_mode::StreamGuard::new();
     loop {
         if transport_closed(&pc) { return Ok(()); }
@@ -1290,6 +1331,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // including when video has no frames or the user locks manually.
     if portal.is_none() { keep_stream_display_awake(); }
     let portal_stream = portal.is_some();
+    let live_outputs=display=="wayland:native" && crate::wayland::live_hyprland();
     let (latest, mut receiver) = mpsc::channel(4);
     let budget=Arc::new(Semaphore::new(4));
     let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1318,7 +1360,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             read_encoder(size, display.clone(), portal.clone(), latest.clone(), settings, sequence.clone(), idr.clone(), budget.clone(), selection)
         }
     };
-    let mut reader = EncoderTask(tokio::spawn(open(size, live_selection, current)));
+    let mut reader = EncoderTask::spawn(open(size, live_selection, current));
     // The privacy screen swaps the portal stream to a virtual output that can have another size.
     let mut portal_size = portal.as_ref().map(|p| p.size());
     let mut previous = None;
@@ -1363,7 +1405,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     }
                     // In-process engines honor this on the first frame; the process pipeline starts on an IDR.
                     idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                    reader.restart(open(size, live_selection, current)).await;
+                    if reader.0.is_some() { reader.restart(open(size, live_selection, current)).await; }
             } else if plan.is_some() {
                     log::info!("Codec preference changed; takes effect the next time a desktop connection starts");
                     seen_codec_pref = fresh.codec_pref;
@@ -1378,34 +1420,63 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             // A viewer resolution choice may have changed the X11 display mode (desktop_mode).
             if let Some(resized) = x11_resized(&display, portal_stream, size) { size = resized; }
             if discard {
-                reader.0.abort();
-                let _ = (&mut reader.0).await;
+                reader.stop().await;
                 while receiver.try_recv().is_ok() {}
-                reader.0 = tokio::spawn(open(size, live_selection, next));
+                reader = EncoderTask::spawn(open(size, live_selection, next));
             } else {
                 reader.restart(open(size, live_selection, next)).await;
             }
             send_interrupted=false;
         }
         tokio::select! {
-            result = &mut reader.0 => {
+            result = reader.join() => {
                 let result = result.map_err(|e| format!("Encoder reader task: {e}"))?;
                 if let Some(resized) = result.as_ref().err().and_then(|_| x11_resized(&display, portal_stream, size)) {
                     log::info!("Desktop geometry changed during the stream ({}x{} -> {}x{}); restarting capture", size.0, size.1, resized.0, resized.1);
                     size = resized;
                     while receiver.try_recv().is_ok() {}
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                     continue;
                 }
-                if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, track.supports(VideoCodec::H264)) {
+                if live_outputs && *settings.borrow()!=current {
+                    send_interrupted=true;
+                    continue;
+                }
+                let can_use_h264 = track.supports(VideoCodec::H264)
+                    && (!live_outputs || crate::wayland::source(current.source_id).is_some());
+                if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, can_use_h264) {
+                    // Capture can fail before the periodic watcher sees a monitor change.
+                    if let Some(refresh) = &refresh_output {
+                        if !hyprland_can_fall_back(refresh, &settings, current).await {
+                            // Retry the same codec at the poll rate if the query was unavailable.
+                            let unchanged = *settings.borrow() == current;
+                            if unchanged
+                                && matches!(tokio::time::timeout(crate::wayland::HYPRLAND_MONITOR_POLL, settings.changed()).await, Ok(Err(_))) {
+                                return result;
+                            }
+                            if transport_closed(&pc) { return Ok(()); }
+                            send_interrupted = true;
+                            continue;
+                        }
+                    }
+                    if !applied.send_if_modified(|value| {
+                        if (value.source_id, value.source_generation, value.codec)
+                            != (current.source_id, current.source_generation, current.codec) {
+                            return false;
+                        }
+                        value.codec = VideoCodec::H264;
+                        true
+                    }) {
+                        send_interrupted = true;
+                        continue;
+                    }
                     log::warn!("HEVC stream failed ({error}); falling back to negotiated H264");
-                    applied.send_modify(|value| value.codec = VideoCodec::H264);
                     current = *settings.borrow_and_update();
                     while receiver.try_recv().is_ok() {}
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                     continue;
                 }
-                if result.is_err() && !crate::wayland::outputs().is_empty() && !crate::wayland::input_ready() {
+                if live_outputs || (result.is_err() && !crate::wayland::outputs().is_empty() && !crate::wayland::input_ready()) {
                     // Leave the stream task alive so the request worker can roll back
                     // a failed capture/encoder and restart the previous source.
                     crate::wayland::failed(current.source_id,current.source_generation);
@@ -1426,11 +1497,10 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 if now != portal_size {
                     log::info!("Portal stream size changed; restarting capture");
                     portal_size = now;
-                    reader.0.abort();
-                    let _ = (&mut reader.0).await;
+                    reader.stop().await;
                     while receiver.try_recv().is_ok() {}
                     idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                    reader.0 = tokio::spawn(open(size, live_selection, current));
+                    reader = EncoderTask::spawn(open(size, live_selection, current));
                 }
             },
             changed = settings.changed(), if settings_open => {
@@ -1439,7 +1509,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
             },
             frame = receiver.recv() => {
                 // A closed queue means the reader ended; its JoinHandle carries the reason.
-                let Some(frame) = frame else { return (&mut reader.0).await.map_err(|e| format!("Encoder reader task: {e}"))?; };
+                let Some(frame) = frame else { return reader.join().await.map_err(|e| format!("Encoder reader task: {e}"))?; };
                 if !frame.matches(&current) { continue; }
                 if let Some(last) = previous { skipped += frame.sequence.saturating_sub(last + 1); }
                 max_age_ms = max_age_ms.max(frame.completed_at.elapsed().as_millis());
@@ -1490,6 +1560,26 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn hevc_fallback_requires_a_fresh_unchanged_hyprland_source() {
+        use super::{hyprland_can_fall_back, VideoCodec, VideoSettings};
+        let current = VideoSettings { codec: VideoCodec::H265, ..Default::default() };
+        let (settings, observed) = tokio::sync::watch::channel(current);
+        let (refresh, mut requests) = tokio::sync::mpsc::channel(1);
+        for changed in [false, true] {
+            let watcher = async {
+                let reply: tokio::sync::oneshot::Sender<()> = requests.recv().await.unwrap();
+                if changed { settings.send_modify(|value| value.source_generation += 1); }
+                reply.send(()).unwrap();
+            };
+            let (allowed, ()) = tokio::join!(hyprland_can_fall_back(&refresh, &observed, current), watcher);
+            assert_eq!(allowed, !changed);
+        }
+        drop(requests);
+        let latest = *settings.borrow();
+        assert!(!hyprland_can_fall_back(&refresh, &observed, latest).await);
+    }
+
     #[test]
     fn cpu_gop_defaults_to_half_a_second() {
         assert_eq!(super::gop_frames_with_override(60, false, None), 30);
@@ -1790,14 +1880,14 @@ mod tests {
             sequence, codec: VideoCodec::H264, completed_at: Instant::now(), is_new: true,
             data: vec![0, 0, 1, 9, 240, 0, 0, 1, if idr { 5 } else { 1 }, 42].into(),
         });
-        let mut reader = EncoderTask(tokio::spawn(async move {
+        let mut reader = EncoderTask::spawn(async move {
             let _stopped = MarkStopped(old_stopped);
             let mut gate = DependencyGate::default();
             gate.submit(&old_tx, frame(1, true));
             gate.submit(&old_tx, frame(2, false));
             started_tx.send(()).unwrap();
             std::future::pending::<Result<(), String>>().await
-        }));
+        });
         started_rx.await.unwrap();
         let replacement_stopped = stopped.clone();
         reader.restart(async move {
@@ -1808,7 +1898,7 @@ mod tests {
         // On this current-thread runtime, abort without awaiting cannot drop the old
         // future before returning here. No sleep or scheduler race is needed.
         assert!(stopped.load(Ordering::SeqCst), "old producer is still alive after restart");
-        (&mut reader.0).await.unwrap().unwrap();
+        reader.join().await.unwrap().unwrap();
         for (sequence, idr) in [(1, true), (2, false), (3, true)] {
             let queued = rx.recv().await.unwrap();
             assert_eq!(queued.sequence, sequence);
@@ -1816,16 +1906,17 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn encoder_restart_replaces_an_already_failed_producer() {
-        let mut reader = EncoderTask(tokio::spawn(async { Err("encoder ended".into()) }));
-        while !reader.0.is_finished() { tokio::task::yield_now().await; }
+    async fn encoder_restart_after_join_does_not_poll_the_consumed_handle() {
+        let mut reader = EncoderTask::spawn(async { Err("encoder ended".into()) });
+        let error = tokio::select! { result = reader.join() => result.unwrap().unwrap_err() };
+        assert_eq!(error, "encoder ended");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         reader.restart(async move {
             started_tx.send(()).unwrap();
             Ok(())
         }).await;
         started_rx.await.unwrap();
-        (&mut reader.0).await.unwrap().unwrap();
+        reader.join().await.unwrap().unwrap();
     }
     #[test]
     fn boundaries_accept_complete_idr_and_reject_dependent_frames() {

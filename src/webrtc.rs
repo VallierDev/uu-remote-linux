@@ -130,6 +130,7 @@ struct DesktopStream {
     idr_request: Arc<std::sync::atomic::AtomicBool>,
     selection: crate::video_select::Selection,
     chroma_sync: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    control_sequence: Arc<std::sync::atomic::AtomicU64>,
     reload_at_session: u64,
 }
 
@@ -451,12 +452,82 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
     Ok(target)
 }
 
+async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
+    settings:Arc<tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>>,
+    sequence:Arc<std::sync::atomic::AtomicU64>,
+    mut refresh:tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>) {
+    use crate::wayland::TopologyChange;
+    let mut interval=tokio::time::interval(crate::wayland::HYPRLAND_MONITOR_POLL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (mut screens_pending,mut source_pending)=(false,false);
+    loop {
+        let reply=tokio::select! {
+            _=interval.tick()=>None,
+            request=refresh.recv()=>match request {Some(reply)=>Some(reply),None=>return},
+        };
+        if !owner.is_current() {return;}
+        let update=tokio::task::spawn_blocking({
+            let owner=owner.clone();
+            let settings=settings.clone();
+            move || {
+                let outputs=crate::wayland::query_hyprland().ok()?;
+                let mut update=None;
+                owner.with_current(|| {
+                    let change=crate::wayland::refresh_hyprland(outputs,||owner.release_input(),false);
+                    if let TopologyChange::Source {reset_resolution}=change {
+                        sync_hyprland_source(&settings,reset_resolution);
+                    }
+                    update=Some(change);
+                });
+                update
+            }
+        }).await;
+        let Ok(update)=update else {return;};
+        if let (Some(reply),Some(_))=(reply,update) {let _=reply.send(());}
+        let update=update.unwrap_or(TopologyChange::Unchanged);
+        screens_pending |= update!=TopologyChange::Unchanged;
+        source_pending |= matches!(update,TopologyChange::Source {..});
+        if !screens_pending || !owner.is_current() || !crate::wayland::input_ready() {continue;}
+        let Some(role)=role.upgrade() else {return;};
+        let channel=role.control.lock().unwrap().clone();
+        let Some(channel)=channel.filter(|channel|channel.ready_state()==webrtc::data_channel::data_channel_state::RTCDataChannelState::Open)
+            else {continue;};
+        let current=*settings.borrow();
+        let Some(output)=crate::wayland::source(current.source_id) else {continue;};
+        if crate::wayland::selection()!=(current.source_id,current.source_generation) {continue;}
+        let size=(output.width,output.height);
+        let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let next=||sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let sources=crate::capture_setting::screen_sources(next(),timestamp,size,current.output,"Linux desktop").ok();
+        let capture=source_pending.then(||crate::initialization::encode_capture_change(next(),timestamp,0,current.source_id as i32,"Linux desktop").ok()).flatten();
+        let sync=source_pending.then(||crate::initialization::envelope(next(),timestamp,25,&crate::capture_setting::sync_payload(&current,size)));
+        for message in [sources,capture,sync].into_iter().flatten() {
+            if channel.send(&bytes::Bytes::from(message)).await.is_err() {return;}
+        }
+        screens_pending=false;
+        source_pending=false;
+    }
+}
+
+fn sync_hyprland_source(settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,reset_resolution:bool) {
+    let (id,generation)=crate::wayland::selection();
+    settings.send_if_modified(|s| {
+        if (s.source_id,s.source_generation)==(id,generation) {return false;}
+        s.source_id=id;s.source_generation=generation;
+        if reset_resolution {s.output=None;}
+        true
+    });
+}
+
 impl DesktopStream {
     /// Encode current frames only while the peer is connected and still the desktop.
-    fn spawn(self, screen: Option<Arc<ScreenCapture>>, owner: Option<Arc<crate::input::DesktopInputSession>>, mut active: tokio::sync::watch::Receiver<bool>) -> Option<tokio::task::AbortHandle> {
+    fn spawn(self, screen: Option<Arc<ScreenCapture>>, role:&Arc<DesktopRole>) -> Option<tokio::task::AbortHandle> {
         let streaming_pc = self.pc.upgrade()?;
+        let owner=role.input();
+        let mut active=role.active.subscribe();
+        let role=Arc::downgrade(role);
         let DesktopStream { track: video_track, portal_desktop, capture_size, capture_display, portal,
-            settings_rx, settings, idr_request, selection, chroma_sync, reload_at_session, .. } = self;
+            settings_rx, settings, idr_request, selection, chroma_sync, control_sequence, reload_at_session, .. } = self;
         let (capture_size, capture_display, portal) = screen.map_or((capture_size, capture_display, portal),
             |screen| ((screen.width, screen.height), screen.display.clone(), screen.portal.clone()));
         Some(tokio::spawn(async move { tokio::select! {
@@ -482,11 +553,23 @@ impl DesktopStream {
                 (capture_size, capture_display, portal),
                 |screen| ((screen.width, screen.height), screen.display.clone(), screen.portal.clone()));
             if portal.is_some() {
-                let Some(owner) = owner else { return; };
+                let Some(owner) = &owner else { return; };
                 owner.with_current(|| crate::wayland::bind_portal_settings(&settings));
             }
             let state_pc = streaming_pc.clone();
-            if let Err(e) = crate::video::stream_desktop_at(streaming_pc, video_track, capture_size, capture_display, portal, settings_rx, settings, idr_request, selection, chroma_sync, reload_at_session).await {
+            let (refresh_output, refresh_requests)=
+                (capture_display=="wayland:native" && crate::wayland::live_hyprland() && owner.is_some())
+                    .then(||tokio::sync::mpsc::channel(1)).unzip();
+            let watcher=async {
+                if let (Some(owner),Some(requests))=(owner,refresh_requests) {
+                    owner.with_current(||sync_hyprland_source(&settings,true));
+                    watch_hyprland(role,owner,settings.clone(),control_sequence,requests).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let stream=crate::video::stream_desktop_at(streaming_pc, video_track, capture_size, capture_display.clone(), portal, settings_rx, settings.clone(), idr_request, selection, chroma_sync, reload_at_session, refresh_output);
+            let result=tokio::select! {result=stream=>result,_=watcher=>return};
+            if let Err(e) = result {
                 // A send racing the viewer's close fails with a misleading track error.
                 if matches!(state_pc.connection_state(), RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed) {
                     log::info!("Live desktop stream ended: peer connection closed ({})", e);
@@ -774,21 +857,21 @@ impl WebRtcSession {
         let (chroma_sync_tx, chroma_sync_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let chroma_sync_rx = Arc::new(std::sync::Mutex::new((!cfg!(test)).then_some(chroma_sync_rx)));
         // File/terminal/port-mapping connections carry no desktop video until capture_desktop.
+        let control_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let control_video_track = video_track.clone();
         let stream = DesktopStream {
             pc: Arc::downgrade(&streaming_pc), track: video_track, portal_desktop: portal_desktop.clone(),
             capture_size, capture_display, portal: capture.portal.clone(), settings_rx: video_settings_rx,
             settings: video_settings.clone(), idr_request, selection: video_selection,
-            chroma_sync: (!cfg!(test)).then_some(chroma_sync_tx), reload_at_session,
+            chroma_sync: (!cfg!(test)).then_some(chroma_sync_tx), control_sequence:control_sequence.clone(), reload_at_session,
         };
         drop(streaming_pc);
         if cfg!(test) { drop(stream); }
-        else if desktop { let _ = stream.spawn(None, role.input(), role.active.subscribe()); }
+        else if desktop { let _ = stream.spawn(None, &role); }
         else { *role.stream.lock().unwrap() = Some(stream); }
         let input_clone = input.clone();
         let control_capture = capture.clone();
         let desktop_pc = Arc::downgrade(&pc);
-        let control_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
         // Capability belongs to the granted session, including while GNOME is
         // locked. Echo can precede TEXT readiness and CONTROL auto-unlock;
         // advertising false here would disable clipboard for the entire peer.
@@ -1040,8 +1123,11 @@ impl WebRtcSession {
                             let mut switched=None;
                             if desktop && !crate::wayland::outputs().is_empty() {
                                 if let Some(id)=crate::wayland::requested_output(&request) {
-                                    if crate::wayland::source(id).is_none() {reject("Unknown screen");continue;}
-                                    if id!=source_before.0 {
+                                    // A legacy settings request may omit screen_id (protobuf's default is zero).
+                                    // While connector 0 is disconnected, keep applying those requests to the live source.
+                                    let connected=crate::wayland::source(id).is_some();
+                                    if !connected && (id!=0 || !crate::wayland::live_hyprland()) {reject("Unknown screen");continue;}
+                                    if connected && id!=source_before.0 {
                                         let Some(owner)=switch_owner.clone() else {continue;};
                                         let settings=settings.clone();
                                         match tokio::task::spawn_blocking(move || switch_screen(id, source_before, &owner, &settings, None)).await {
@@ -1094,7 +1180,11 @@ impl WebRtcSession {
                                         || switch_owner.as_ref().is_none_or(|owner|!owner.is_current()) {return;}
                                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 }
-                                if switch_owner.as_ref().is_none_or(|owner|!owner.is_current()) || crate::wayland::selection()!=target {continue;}
+                                if switch_owner.as_ref().is_none_or(|owner|!owner.is_current()) {continue;}
+                                if crate::wayland::selection()!=target {
+                                    reject(crate::i18n::s("切屏时桌面来源已变更","Desktop source changed during the switch"));
+                                    continue;
+                                }
                                 if !crate::wayland::input_ready() {
                                     if let Some(owner)=switch_owner.clone() {
                                         let settings=settings.clone();
@@ -2104,7 +2194,7 @@ impl WebRtcSession {
             }
         }
         let stream = self.role.stream.lock().unwrap().clone();
-        let task = stream.and_then(|stream| stream.spawn(self.role.screen.lock().unwrap().clone(), self.role.input(), self.role.active.subscribe()));
+        let task = stream.and_then(|stream| stream.spawn(self.role.screen.lock().unwrap().clone(), &self.role));
         if let Some(old) = std::mem::replace(&mut *self.role.stream_task.lock().unwrap(), task) { old.abort(); }
         if restart { log::info!("Desktop video restarted on a tool connection after its stream ended"); return; }
         if !cfg!(test) { track_session(self.pc.clone(), self.actions.clone(), &self.role); }
