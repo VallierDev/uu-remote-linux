@@ -189,6 +189,8 @@ cd uu-remote-linux-<版本>-x86_64-linux
 ```
 
 脚本把程序和插件装到 `~/.local`，写入用户级 systemd 服务（已有则保留），并检查 FFmpeg（需带 libx264，否则客户端会一直停在「正在传输画面」）。
+安装器会报告磁盘上的版本、默认用户服务中运行的版本（可识别时）和「本机」窗口的进程匹配状态。若提示服务仍在运行升级前的程序，
+请等远控会话结束后执行 `systemctl --user restart uuremote-native.service`。可随时用 `uuremote-server doctor --upgrade-status` 复查。
 在 Omarchy 上升级时，脚本会保留已有的主题图标链接。
 在 Omarchy 上安装或升级同时包含主机和控制端的 tarball 时，应用菜单默认只显示控制端。要打开主机窗口，
 可点控制端的「本机 → 打开主机窗口」，或运行 `uuremote-server show`。安装或升级时加 `--show-host-launcher` 可同时显示两个入口。

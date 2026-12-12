@@ -65,6 +65,14 @@ jobs:
           cp -r contrib "$pkg/"
           install_home=$(mktemp -d)
           HOME=$install_home XDG_CONFIG_HOME=$install_home/.config "$pkg/install.sh" --yes
+          for language in en zh; do
+            report=$(HOME=$install_home XDG_CONFIG_HOME=$install_home/.config UU_LANG=$language \
+              "$install_home/.local/bin/uuremote-server" doctor --upgrade-status)
+            case "$language" in
+              en) printf '%s\n' "$report" | grep -E '^installed version +v[0-9.]+' ;;
+              zh) printf '%s\n' "$report" | grep -E '^已安装版本 +v[0-9.]+' ;;
+            esac
+          done
           ffmpeg -hide_banner -encoders | grep -qw libx264
           test -x "$install_home/.local/bin/uuremote-server" && test -f "$install_home/.local/lib/uu-remote-linux/libuu-wayland.so"
           grep -q '^ExecStart=%h/.local/bin/uuremote-server$' "$install_home/.config/systemd/user/uuremote-native.service"
@@ -121,6 +129,18 @@ jobs:
           mv "$pkg/uuremote-viewer" "$omarchy_bin/previous-viewer"
           install_launchers Hyprland
           cmp "$desktop_src/uu-remote-linux.desktop" "$apps/uu-remote-linux.desktop"
+
+          # The installer runs the new binary's lightweight check and tolerates its failure.
+          cat > "$pkg/uuremote-server" <<'EOF'
+          #!/bin/sh
+          [ "$#" -eq 2 ] && [ "$1" = doctor ] && [ "$2" = --upgrade-status ] || exit 2
+          [ "${UU_TEST_UPGRADE_CHECK_FAIL:-0}" = 0 ] || exit 1
+          echo 'upgrade status fixture ran'
+          EOF
+          report=$(install_launchers Hyprland 2>&1)
+          printf '%s\n' "$report" | grep -Fx 'upgrade status fixture ran'
+          report=$(UU_TEST_UPGRADE_CHECK_FAIL=1 install_launchers Hyprland 2>&1)
+          printf '%s\n' "$report" | grep -Fx 'Upgrade status unavailable. Run uuremote-server doctor --upgrade-status to check again.'
 
   test-viewer:
     runs-on: ubuntu-22.04

@@ -218,11 +218,20 @@ pub(crate) fn reject_cli(arg: Option<&str>, argc: usize, value_ok: bool) -> Opti
     if matches!(arg, Some("help" | "-h" | "--help")) { return Some(0); }
     if arg.is_some_and(|a| !SUBCOMMANDS.contains(&a)) { return Some(2); }
     if matches!(arg, Some("set-encoder" | "set-codec" | "set-unlock")) && (argc != 3 || !value_ok) { return Some(2); }
+    if arg == Some("doctor") && argc != 2 && (argc != 3 || !value_ok) { return Some(2); }
     None
 }
 
 #[cfg(test)]
 mod cli_exit_tests {
+    #[test]
+    fn doctor_accepts_only_the_upgrade_status_option() {
+        assert_eq!(super::reject_cli(Some("doctor"), 2, false), None);
+        assert_eq!(super::reject_cli(Some("doctor"), 3, true), None);
+        assert_eq!(super::reject_cli(Some("doctor"), 3, false), Some(2));
+        assert_eq!(super::reject_cli(Some("doctor"), 4, true), Some(2));
+    }
+
     #[test]
     fn unknown_and_illegal_subcommand_exit_2() {
         assert_eq!(super::reject_cli(Some("not-a-command"), 2, true), Some(2));
@@ -410,10 +419,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg1 = std::env::args().nth(1);
     let value_ok = match arg1.as_deref() {
         Some(which @ ("set-encoder" | "set-codec" | "set-unlock")) => cli_pref_ok(which, &std::env::args().nth(2).unwrap_or_default()),
+        Some("doctor") => std::env::args().nth(2).as_deref() == Some("--upgrade-status"),
         _ => true,
     };
     if let Some(code) = reject_cli(arg1.as_deref(), std::env::args().len(), value_ok) {
-        let usage = format!("usage: uuremote-server [{}]\n  (no argument: run the host)", SUBCOMMANDS.join(" | "));
+        let usage = format!("usage: uuremote-server [{}]\n  (no argument: run the host)\n  doctor [--upgrade-status]", SUBCOMMANDS.join(" | "));
         if code == 0 { println!("{usage}"); return Ok(()); }
         eprintln!("unknown argument\n{usage}");
         std::process::exit(code);
@@ -581,6 +591,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("doctor") {
         // Report tool: end quietly like other CLI tools when piped into `head` (#16).
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+        if std::env::args().nth(2).is_some() {
+            doctor::upgrade_status().await;
+            return Ok(());
+        }
         return doctor::run().await.map_err(|e| e.into());
     }
     if std::env::args().nth(1).as_deref() == Some("wayland-capture") {

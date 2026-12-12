@@ -211,6 +211,9 @@ cd uu-remote-linux-<version>-x86_64-linux
 The script installs the binaries and plugins under `~/.local`, writes the systemd user unit (an existing one is kept) and checks
 FFmpeg with libx264 (without it the viewer stays on 正在传输画面). A missing FFmpeg is installed through sudo with apt or pacman;
 Fedora needs RPM Fusion and openSUSE needs Packman first, and the script only prints the command instead of adding third-party repositories.
+The installer reports the installed version, the version running in the default user service when known, and the process match for
+opening the host window from **This device**. If the service is still running the previous executable, finish any remote sessions and
+then run `systemctl --user restart uuremote-native.service`. Run `uuremote-server doctor --upgrade-status` to check again.
 On Omarchy, upgrades preserve an existing theme-managed launcher icon link.
 When an Omarchy tarball install or upgrade includes both the host and viewer, the app menu shows the viewer by default.
 Open the host window from **This device → Open host window** in the viewer or run `uuremote-server show`.
