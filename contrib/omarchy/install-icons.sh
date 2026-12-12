@@ -2,14 +2,35 @@
 # Install or repair the UU Remote Linux launcher icons on Omarchy 4.6 or later.
 set -eu
 
-fail() { printf '%s\n' "$1" >&2; exit 1; }
+# Match the application's language precedence without requiring an installed binary.
+language() {
+  language_file=$(dirname -- "${UU_CONFIG-${XDG_CONFIG_HOME:-$HOME/.config}/uuremote/config.json}")/language
+  saved=
+  if [ -r "$language_file" ]; then read -r saved < "$language_file" || :; fi
+  for choice in "${UU_LANG:-}" "$saved" "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"; do
+    case $choice in
+      [zZ][hH]*) printf 'zh\n'; return ;;
+      [eE][nN]*) printf 'en\n'; return ;;
+    esac
+  done
+  printf 'en\n'
+}
+lang=$(language)
+say() {
+  if [ "$lang" = zh ]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi
+}
+fail() { say "$@" >&2; exit 1; }
 if [ "$#" -ne 0 ]; then
   case $1 in
-    -h|--help) printf 'Usage: %s\nInstall or repair the UU Remote Linux icon sets on Omarchy 4.6 or later.\n' "$0"; exit 0 ;;
-    *) fail "Unknown option: $1 (see --help)" ;;
+    -h|--help)
+      say "用法：$0" "Usage: $0"
+      say '在 Omarchy 4.6 或更高版本上安装或修复 UU 远程 Linux 图标。' \
+        'Install or repair the UU Remote Linux icon sets on Omarchy 4.6 or later.'
+      exit 0 ;;
+    *) fail "未知选项：$1（请查看 --help）" "Unknown option: $1 (see --help)" ;;
   esac
 fi
-[ "$(id -u)" != 0 ] || fail 'Run this as your Omarchy desktop user.'
+[ "$(id -u)" != 0 ] || fail '请以 Omarchy 桌面用户身份运行此命令。' 'Run this as your Omarchy desktop user.'
 
 src=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 name=uu-remote-linux.svg
@@ -26,10 +47,11 @@ elif [ -x "${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy" ]; then
 elif [ -x "$HOME/.local/share/omarchy/bin/omarchy" ]; then
   omarchy=$HOME/.local/share/omarchy/bin/omarchy
 else
-  fail 'Omarchy 4.6 or later is required to render these icons.'
+  fail '渲染这些图标需要 Omarchy 4.6 或更高版本。' 'Omarchy 4.6 or later is required to render these icons.'
 fi
 if [ ! -f "$original" ] || [ ! -f "$src/icons/papercraft/$name.tpl" ] || [ ! -f "$src/icons/arcade/$name.tpl" ]; then
-  fail 'The original SVG and both templates are required. Run this from the release tarball or source tree.'
+  fail '需要原始 SVG 和两个模板。请从解压后的发行包或源码目录运行此命令。' \
+    'The original SVG and both templates are required. Run this from the release tarball or source tree.'
 fi
 
 mkdir -p "$state"
@@ -60,7 +82,7 @@ install_variant() {
   # Publish a complete SVG without replacing a template created in the meantime.
   if ! install -m644 "$2" "$temp" || ! mv -n "$temp" "$variant_dir/${2##*/}"; then
     rm -f "$temp"
-    fail "Could not install icon in $variant_dir"
+    fail "无法将图标安装到 $variant_dir" "Could not install icon in $variant_dir"
   fi
   rm -f "$temp"
 }
@@ -75,18 +97,19 @@ restore_icon() {
   if ! exists "$launcher" || omarchy_link; then
     if mv -f "$backup" "$launcher"; then
       rmdir "$(dirname "$backup")"
-      printf 'Restored icon at %s\n' "$launcher" >&2
+      say "已恢复图标 $launcher" "Restored icon at $launcher" >&2
       return
     fi
   fi
-  printf 'Previous icon backed up at %s\n' "$backup" >&2
+  say "原图标已备份到 $backup" "Previous icon backed up at $backup" >&2
 }
 trap restore_icon EXIT
 trap 'exit 1' HUP INT TERM
 
 if exists "$launcher" && ! omarchy_link; then
   if ! project_icon; then
-    printf 'Installed missing Omarchy variants. Kept custom launcher icon at %s\n' "$launcher"
+    say "已补齐 Omarchy 图标，保留了自定义启动图标 $launcher" \
+      "Installed missing Omarchy variants. Kept custom launcher icon at $launcher"
     exit 0
   fi
   mkdir -p "$state/icon-backups"
@@ -96,12 +119,13 @@ if exists "$launcher" && ! omarchy_link; then
 fi
 
 # Omarchy reads the current palette and icon set under its own render lock.
-"$omarchy" theme set icons || fail 'Omarchy could not render the current icon set.'
+"$omarchy" theme set icons || fail 'Omarchy 无法渲染当前图标集。' 'Omarchy could not render the current icon set.'
 if ! omarchy_link || [ ! -f "$launcher" ]; then
-  fail 'The current Omarchy icon set did not generate a launcher icon. Try Papercraft, Arcade or Original.'
+  fail '当前 Omarchy 图标集未生成启动图标。可尝试 Papercraft、Arcade 或 Original。' \
+    'The current Omarchy icon set did not generate a launcher icon. Try Papercraft, Arcade or Original.'
 fi
 if [ -n "$backup" ]; then
-  printf 'Previous icon backed up at %s\n' "$backup"
+  say "原图标已备份到 $backup" "Previous icon backed up at $backup"
   backup=
 fi
-printf 'Rendered the UU Remote Linux launcher icon at %s\n' "$launcher"
+say "已生成 UU 远程 Linux 启动图标 $launcher" "Rendered the UU Remote Linux launcher icon at $launcher"

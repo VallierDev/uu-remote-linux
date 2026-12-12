@@ -26,6 +26,13 @@ cp "$src" "$dst"
 EOF
 chmod +x "$profile/bin/omarchy"
 
+helper=$repo/contrib/omarchy/install-icons.sh
+printf 'zh\n' > "$profile/language"
+UU_LANG=en UU_CONFIG="$profile/config.json" LC_ALL=zh_CN.UTF-8 "$helper" --help | grep -Fq 'Usage:'
+UU_LANG='' UU_CONFIG="$profile/config.json" LC_ALL=C "$helper" --help | grep -Fq '用法：'
+UU_LANG=zh UU_CONFIG="$profile/missing/config.json" LC_ALL=C "$helper" --help | grep -Fq '用法：'
+UU_LANG='' UU_CONFIG="$profile/missing/config.json" LC_ALL=zh_CN.UTF-8 "$helper" --help | grep -Fq '用法：'
+
 new_profile() {
   user_dir=$profile/$1
   icon_sets=$user_dir/.config/omarchy/icons
@@ -39,7 +46,7 @@ new_profile() {
 setup_icons() {
   env HOME="$user_dir" XDG_DATA_HOME="$app_data" XDG_STATE_HOME="$user_dir/app-state" \
     PATH="$profile/bin:$PATH" TEST_SET="$1" TEST_RENDER="${2:-ok}" \
-    "$repo/contrib/omarchy/install-icons.sh"
+    "$helper"
 }
 
 new_profile 'fresh profile'
@@ -96,10 +103,11 @@ for render in fail partial no-icon; do
   cp "$default_icon" "$app_icon"
   selected=papercraft
   [ "$render" != no-icon ] || selected=unrelated
-  if setup_icons "$selected" "$render"; then
+  if report=$(UU_LANG=zh setup_icons "$selected" "$render" 2>&1); then
     echo "Expected render failure in $render" >&2
     exit 1
   fi
+  printf '%s\n' "$report" | grep -Fq '已恢复图标'
   test ! -L "$app_icon"
   cmp "$default_icon" "$app_icon"
   setup_icons arcade
