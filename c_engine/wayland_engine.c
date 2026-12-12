@@ -41,6 +41,8 @@ static struct {
     struct gbm_device *(*create_device)(int);
     void (*device_destroy)(struct gbm_device*);
     struct gbm_bo *(*bo_create)(struct gbm_device*,uint32_t,uint32_t,uint32_t,uint32_t);
+    struct gbm_bo *(*bo_create_with_modifiers2)(struct gbm_device*,uint32_t,uint32_t,uint32_t,
+                                               const uint64_t*,uint32_t,uint32_t);
     void (*bo_destroy)(struct gbm_bo*);
     int (*bo_get_fd)(struct gbm_bo*);
     int (*bo_get_plane_count)(struct gbm_bo*);
@@ -365,6 +367,7 @@ static void dma_init(void) {
     GBM_LOAD(bo_get_stride,"gbm_bo_get_stride"); GBM_LOAD(bo_get_offset,"gbm_bo_get_offset");
     GBM_LOAD(bo_get_modifier,"gbm_bo_get_modifier"); GBM_LOAD(bo_map,"gbm_bo_map"); GBM_LOAD(bo_unmap,"gbm_bo_unmap");
 #undef GBM_LOAD
+    *(void**)(&gbm.bo_create_with_modifiers2)=dlsym(gbm.library,"gbm_bo_create_with_modifiers2");
     const char *device=getenv("UU_WAYLAND_DMABUF_DEVICE");
     gbm.fd=open(device && *device ? device:"/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
     if(gbm.fd<0 || !(gbm.device=gbm.create_device(gbm.fd))) dma_disable("render-device");
@@ -484,6 +487,17 @@ static void dma_failed(void*d,struct zwp_linux_buffer_params_v1*params) {
     dma_disable("import"); dma_clear(frame); submit_shm(frame);
 }
 static const struct zwp_linux_buffer_params_v1_listener dma_params_listener={dma_created,dma_failed};
+static struct gbm_bo *dma_allocate(const struct frame *frame) {
+    /* Keep libgbm optional. radeonsi may report INVALID for an implicitly linear allocation. */
+    const uint32_t rendering=1u<<2, use_linear=1u<<4; /* GBM_BO_USE_RENDERING, GBM_BO_USE_LINEAR */
+    const uint64_t linear=0; /* DRM_FORMAT_MOD_LINEAR */
+    if(gbm.bo_create_with_modifiers2) {
+        struct gbm_bo *bo=gbm.bo_create_with_modifiers2(gbm.device,frame->dma_width,frame->dma_height,
+                                                       frame->dma_format,&linear,1,rendering);
+        if(bo) return bo;
+    }
+    return gbm.bo_create(gbm.device,frame->dma_width,frame->dma_height,frame->dma_format,rendering|use_linear);
+}
 static int dma_start(struct frame *frame) {
     if(!dmabuf_requested || dmabuf_disabled || !gbm.device || frame->failed || !frame->shm_buffer ||
        !(dmabuf_linear_formats&dma_format_bit(frame->dma_format))) return 0;
@@ -498,7 +512,7 @@ static int dma_start(struct frame *frame) {
     dma_clear(frame);
     /* Single-plane linear RGB only; unsupported imports are asynchronous failures,
        never create_immed protocol errors. No privilege or device probing changes. */
-    frame->bo=gbm.bo_create(gbm.device,frame->dma_width,frame->dma_height,frame->dma_format,(1u<<2)|(1u<<4));
+    frame->bo=dma_allocate(frame);
     frame->bo_fd=-1;
     if(!frame->bo) {dma_disable("allocation"); return 0;}
     uint32_t stride=gbm.bo_get_stride(frame->bo);

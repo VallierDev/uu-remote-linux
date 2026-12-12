@@ -136,7 +136,7 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 原生 Wayland 后端需要合成器提供 `wlr-output-power-management` 才能唤醒已关闭的屏幕；缺少该协议不影响采集和编码。视频启动及运行期间，屏幕保活失败仅记录警告并在下轮重试，不终止视频；实际采集、编码或发送错误仍按原逻辑处理。
 
-原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 显式尝试 dma-buf→GBM CPU 映射（默认关闭，需要运行时 libgbm；可用 `UU_WAYLAND_DMABUF_DEVICE` 指定 render node，默认 `/dev/dri/renderD128`）。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM；virgl VM 中只验证了回退，成功导入/映射和硬件加速均未验证。这不是零拷贝 VAAPI 路径；选择 `UU_VIDEO_ENCODER=vaapi` 时仍由 FFmpeg 上传 CPU 帧。
+原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 启用可选的 DMA-BUF 采集，需要运行时 libgbm。`UU_WAYLAND_DMABUF_DEVICE` 可指定渲染节点，默认 `/dev/dri/renderD128`。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM。FFmpeg 管线通过 GBM 映射读取采集帧，另可启用[进程内 VAAPI](docs/wayland-vaapi.md)直接导入 DMA-BUF。Radeon 680M 已用 Sway 和 Hyprland 虚拟输出验证 H.264 编码及回退。
 首次连接时，桌面会弹窗请求「远程桌面 / 屏幕共享」授权，同意后会记住授权。
 
 ### 多显示器切换（实验性）
