@@ -296,6 +296,8 @@ pub fn query_hyprland()->Result<Vec<Output>,&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyChange { Unchanged, Screens, Source { reset_resolution:bool } }
 
+pub(crate) const HYPRLAND_MONITOR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 static OUTPUTS: std::sync::OnceLock<Inventory> = std::sync::OnceLock::new();
 type SettingsSender = tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>;
 #[derive(Default)]

@@ -1294,16 +1294,32 @@ fn keep_stream_display_awake() {
     if result.is_err() { log::warn!("Display wake failed; continuing desktop stream and retrying next interval"); }
 }
 
+pub(crate) type HyprlandRefresh = mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+
+async fn hyprland_can_fall_back(
+    refresh: &HyprlandRefresh, settings: &tokio::sync::watch::Receiver<VideoSettings>, current: VideoSettings,
+) -> bool {
+    let (reply, refreshed) = tokio::sync::oneshot::channel();
+    let check = async {
+        refresh.send(reply).await.ok()?;
+        refreshed.await.ok()
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Some(())))
+        && *settings.borrow() == current
+}
+
 /// `sync_tx` receives a Message 25 payload when a live encoder switch changes the encoded chroma.
 pub async fn stream_desktop(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_track::VideoTrack>, size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     settings: tokio::sync::watch::Receiver<VideoSettings>, applied: Arc<tokio::sync::watch::Sender<VideoSettings>>, idr: Arc<AtomicBool>,
     selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>) -> Result<(), String> {
-    stream_desktop_at(pc, track, size, display, portal, settings, applied, idr, selection, sync_tx, crate::video_select::reload_generation_value()).await
+    stream_desktop_at(pc, track, size, display, portal, settings, applied, idr, selection, sync_tx,
+        crate::video_select::reload_generation_value(), None).await
 }
 
 pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_track::VideoTrack>, mut size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     mut settings: tokio::sync::watch::Receiver<VideoSettings>, applied: Arc<tokio::sync::watch::Sender<VideoSettings>>, idr: Arc<AtomicBool>,
-    selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64) -> Result<(), String> {
+    selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64,
+    refresh_output: Option<HyprlandRefresh>) -> Result<(), String> {
     let _desktop_mode = crate::desktop_mode::StreamGuard::new();
     loop {
         if transport_closed(&pc) { return Ok(()); }
@@ -1426,9 +1442,35 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     send_interrupted=true;
                     continue;
                 }
-                if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, track.supports(VideoCodec::H264)) {
+                let can_use_h264 = track.supports(VideoCodec::H264)
+                    && (!live_outputs || crate::wayland::source(current.source_id).is_some());
+                if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, can_use_h264) {
+                    // Capture can fail before the periodic watcher sees a monitor change.
+                    if let Some(refresh) = &refresh_output {
+                        if !hyprland_can_fall_back(refresh, &settings, current).await {
+                            // Retry the same codec at the poll rate if the query was unavailable.
+                            let unchanged = *settings.borrow() == current;
+                            if unchanged
+                                && matches!(tokio::time::timeout(crate::wayland::HYPRLAND_MONITOR_POLL, settings.changed()).await, Ok(Err(_))) {
+                                return result;
+                            }
+                            if transport_closed(&pc) { return Ok(()); }
+                            send_interrupted = true;
+                            continue;
+                        }
+                    }
+                    if !applied.send_if_modified(|value| {
+                        if (value.source_id, value.source_generation, value.codec)
+                            != (current.source_id, current.source_generation, current.codec) {
+                            return false;
+                        }
+                        value.codec = VideoCodec::H264;
+                        true
+                    }) {
+                        send_interrupted = true;
+                        continue;
+                    }
                     log::warn!("HEVC stream failed ({error}); falling back to negotiated H264");
-                    applied.send_modify(|value| value.codec = VideoCodec::H264);
                     current = *settings.borrow_and_update();
                     while receiver.try_recv().is_ok() {}
                     reader = EncoderTask::spawn(open(size, live_selection, current));
@@ -1518,6 +1560,26 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn hevc_fallback_requires_a_fresh_unchanged_hyprland_source() {
+        use super::{hyprland_can_fall_back, VideoCodec, VideoSettings};
+        let current = VideoSettings { codec: VideoCodec::H265, ..Default::default() };
+        let (settings, observed) = tokio::sync::watch::channel(current);
+        let (refresh, mut requests) = tokio::sync::mpsc::channel(1);
+        for changed in [false, true] {
+            let watcher = async {
+                let reply: tokio::sync::oneshot::Sender<()> = requests.recv().await.unwrap();
+                if changed { settings.send_modify(|value| value.source_generation += 1); }
+                reply.send(()).unwrap();
+            };
+            let (allowed, ()) = tokio::join!(hyprland_can_fall_back(&refresh, &observed, current), watcher);
+            assert_eq!(allowed, !changed);
+        }
+        drop(requests);
+        let latest = *settings.borrow();
+        assert!(!hyprland_can_fall_back(&refresh, &observed, latest).await);
+    }
+
     #[test]
     fn cpu_gop_defaults_to_half_a_second() {
         assert_eq!(super::gop_frames_with_override(60, false, None), 30);

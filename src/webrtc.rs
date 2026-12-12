@@ -454,30 +454,37 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
 
 async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
     settings:Arc<tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>>,
-    sequence:Arc<std::sync::atomic::AtomicU64>) {
+    sequence:Arc<std::sync::atomic::AtomicU64>,
+    mut refresh:tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>) {
     use crate::wayland::TopologyChange;
-    let mut interval=tokio::time::interval(std::time::Duration::from_millis(500));
+    let mut interval=tokio::time::interval(crate::wayland::HYPRLAND_MONITOR_POLL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut screens_pending,mut source_pending)=(false,false);
     loop {
-        interval.tick().await;
+        let reply=tokio::select! {
+            _=interval.tick()=>None,
+            request=refresh.recv()=>match request {Some(reply)=>Some(reply),None=>return},
+        };
         if !owner.is_current() {return;}
         let update=tokio::task::spawn_blocking({
             let owner=owner.clone();
             let settings=settings.clone();
             move || {
-                let Ok(outputs)=crate::wayland::query_hyprland() else {return TopologyChange::Unchanged;};
-                let mut update=TopologyChange::Unchanged;
+                let outputs=crate::wayland::query_hyprland().ok()?;
+                let mut update=None;
                 owner.with_current(|| {
-                    update=crate::wayland::refresh_hyprland(outputs,||owner.release_input(),false);
-                    if let TopologyChange::Source {reset_resolution}=update {
+                    let change=crate::wayland::refresh_hyprland(outputs,||owner.release_input(),false);
+                    if let TopologyChange::Source {reset_resolution}=change {
                         sync_hyprland_source(&settings,reset_resolution);
                     }
+                    update=Some(change);
                 });
                 update
             }
         }).await;
         let Ok(update)=update else {return;};
+        if let (Some(reply),Some(_))=(reply,update) {let _=reply.send(());}
+        let update=update.unwrap_or(TopologyChange::Unchanged);
         screens_pending |= update!=TopologyChange::Unchanged;
         source_pending |= matches!(update,TopologyChange::Source {..});
         if !screens_pending || !owner.is_current() || !crate::wayland::input_ready() {continue;}
@@ -550,16 +557,17 @@ impl DesktopStream {
                 owner.with_current(|| crate::wayland::bind_portal_settings(&settings));
             }
             let state_pc = streaming_pc.clone();
+            let (refresh_output, refresh_requests)=
+                (capture_display=="wayland:native" && crate::wayland::live_hyprland() && owner.is_some())
+                    .then(||tokio::sync::mpsc::channel(1)).unzip();
             let watcher=async {
-                if capture_display=="wayland:native" && crate::wayland::live_hyprland() {
-                    if let Some(owner)=owner {
-                        owner.with_current(||sync_hyprland_source(&settings,true));
-                        watch_hyprland(role,owner,settings.clone(),control_sequence).await;
-                    }
+                if let (Some(owner),Some(requests))=(owner,refresh_requests) {
+                    owner.with_current(||sync_hyprland_source(&settings,true));
+                    watch_hyprland(role,owner,settings.clone(),control_sequence,requests).await;
                 }
                 std::future::pending::<()>().await;
             };
-            let stream=crate::video::stream_desktop_at(streaming_pc, video_track, capture_size, capture_display.clone(), portal, settings_rx, settings.clone(), idr_request, selection, chroma_sync, reload_at_session);
+            let stream=crate::video::stream_desktop_at(streaming_pc, video_track, capture_size, capture_display.clone(), portal, settings_rx, settings.clone(), idr_request, selection, chroma_sync, reload_at_session, refresh_output);
             let result=tokio::select! {result=stream=>result,_=watcher=>return};
             if let Err(e) = result {
                 // A send racing the viewer's close fails with a misleading track error.
