@@ -613,10 +613,12 @@ int uu_wl_init(int32_t *w,int32_t *h) {
     pthread_mutex_lock(&lock);
     if(initialized) { *w=width; *h=height; pthread_mutex_unlock(&lock); return 0; }
     int result=-1;
-    niri=getenv("NIRI_SOCKET")!=NULL;
-    hyprland=!niri && getenv("HYPRLAND_INSTANCE_SIGNATURE")!=NULL;
+    const char *niri_sock=getenv("NIRI_SOCKET");
+    const char *hypr_sig=getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    niri=niri_sock && *niri_sock;
+    hyprland=!niri && hypr_sig && *hypr_sig;
     const char *multi=getenv("UU_WAYLAND_MULTISCREEN");
-    live_outputs=hyprland && multi && !strcmp(multi,"1");
+    live_outputs=(hyprland || niri) && multi && !strcmp(multi,"1");
     const char *dma=getenv("UU_WAYLAND_DMABUF"); dmabuf_requested=dma && !strcmp(dma,"1");
     display=wl_display_connect(NULL); if (!display) goto end;
     registry=wl_display_get_registry(display);

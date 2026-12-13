@@ -452,12 +452,12 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
     Ok(target)
 }
 
-async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
+async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
     settings:Arc<tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>>,
     sequence:Arc<std::sync::atomic::AtomicU64>,
     mut refresh:tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>) {
     use crate::wayland::TopologyChange;
-    let mut interval=tokio::time::interval(crate::wayland::HYPRLAND_MONITOR_POLL);
+    let mut interval=tokio::time::interval(crate::wayland::WAYLAND_MONITOR_POLL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut screens_pending,mut source_pending)=(false,false);
     loop {
@@ -470,12 +470,12 @@ async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input
             let owner=owner.clone();
             let settings=settings.clone();
             move || {
-                let outputs=crate::wayland::query_hyprland().ok()?;
+                let outputs=crate::wayland::query_live().ok()?;
                 let mut update=None;
                 owner.with_current(|| {
-                    let change=crate::wayland::refresh_hyprland(outputs,||owner.release_input(),false);
+                    let change=crate::wayland::refresh_live(outputs,||owner.release_input(),false);
                     if let TopologyChange::Source {reset_resolution}=change {
-                        sync_hyprland_source(&settings,reset_resolution);
+                        sync_live_source(&settings,reset_resolution);
                     }
                     update=Some(change);
                 });
@@ -509,7 +509,7 @@ async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input
     }
 }
 
-fn sync_hyprland_source(settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,reset_resolution:bool) {
+fn sync_live_source(settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,reset_resolution:bool) {
     let (id,generation)=crate::wayland::selection();
     settings.send_if_modified(|s| {
         if (s.source_id,s.source_generation)==(id,generation) {return false;}
@@ -558,12 +558,12 @@ impl DesktopStream {
             }
             let state_pc = streaming_pc.clone();
             let (refresh_output, refresh_requests)=
-                (capture_display=="wayland:native" && crate::wayland::live_hyprland() && owner.is_some())
+                (capture_display=="wayland:native" && crate::wayland::live_outputs() && owner.is_some())
                     .then(||tokio::sync::mpsc::channel(1)).unzip();
             let watcher=async {
                 if let (Some(owner),Some(requests))=(owner,refresh_requests) {
-                    owner.with_current(||sync_hyprland_source(&settings,true));
-                    watch_hyprland(role,owner,settings.clone(),control_sequence,requests).await;
+                    owner.with_current(||sync_live_source(&settings,true));
+                    watch_wayland(role,owner,settings.clone(),control_sequence,requests).await;
                 }
                 std::future::pending::<()>().await;
             };
@@ -1126,7 +1126,7 @@ impl WebRtcSession {
                                     // A legacy settings request may omit screen_id (protobuf's default is zero).
                                     // While connector 0 is disconnected, keep applying those requests to the live source.
                                     let connected=crate::wayland::source(id).is_some();
-                                    if !connected && (id!=0 || !crate::wayland::live_hyprland()) {reject("Unknown screen");continue;}
+                                    if !connected && (id!=0 || !crate::wayland::live_outputs()) {reject("Unknown screen");continue;}
                                     if connected && id!=source_before.0 {
                                         let Some(owner)=switch_owner.clone() else {continue;};
                                         let settings=settings.clone();

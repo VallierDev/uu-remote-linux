@@ -45,9 +45,9 @@ pub fn release_all()->i32 {
 }
 pub fn init() -> Result<(u32,u32),String> {
     let size=engine_init()?;
-    if live_hyprland() {
-        refresh_hyprland(query_hyprland()?,||{},true);
-        return source(selected()).map(|o|(o.width,o.height)).ok_or("No capturable Hyprland output".into());
+    if live_outputs() {
+        refresh_live(query_live()?,||{},true);
+        return source(selected()).map(|o|(o.width,o.height)).ok_or("No capturable Wayland output".into());
     }
     // The compositor registry and inventory need not enumerate outputs in the same order.
     static BINDING: std::sync::OnceLock<Result<(),String>>=std::sync::OnceLock::new();
@@ -225,9 +225,9 @@ pub fn text_probe()->Result<(),String> {
     Ok(())
 }
 
-// Opt-in single-track monitor switching: Hyprland outputs (UU_WAYLAND_MULTISCREEN) or X11 RandR
-// monitors (UU_X11_MULTISCREEN). The existing engines own capture/pointer binding; X11 crops the
-// root to the selected monitor. No compositor layout or user credentials are modified.
+// Opt-in single-track monitor switching: Hyprland/niri outputs (UU_WAYLAND_MULTISCREEN) or X11
+// RandR monitors (UU_X11_MULTISCREEN). The existing engines own capture/pointer binding; X11 crops
+// the root to the selected monitor. No compositor layout or user credentials are modified.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
     pub id:usize, pub name:String, pub width:u32, pub height:u32, pub fps:i32, pub x:i32, pub y:i32,
@@ -235,13 +235,16 @@ pub struct Output {
 }
 struct Inventory { outputs:Arc<[Output]>, x11:bool, portal:bool }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveCompositor { Hyprland, Niri }
+
 #[derive(Default)]
-struct HyprlandTopology {
+struct LiveTopology {
     outputs: Arc<[Output]>,
     connectors: Vec<String>,
 }
 
-impl HyprlandTopology {
+impl LiveTopology {
     fn assign_ids(&mut self, mut outputs:Vec<Output>)->Vec<Output> {
         for output in &mut outputs {
             output.id=self.connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
@@ -257,23 +260,38 @@ fn selected_candidate(outputs:&[Output], id:usize)->Option<&Output> {
     outputs.iter().find(|o|o.id==id).or_else(||outputs.first())
 }
 
-fn hyprland_topology()->&'static std::sync::RwLock<HyprlandTopology> {
-    static TOPOLOGY: std::sync::OnceLock<std::sync::RwLock<HyprlandTopology>>=std::sync::OnceLock::new();
+fn live_topology()->&'static std::sync::RwLock<LiveTopology> {
+    static TOPOLOGY: std::sync::OnceLock<std::sync::RwLock<LiveTopology>>=std::sync::OnceLock::new();
     TOPOLOGY.get_or_init(Default::default)
 }
 
-pub fn live_hyprland()->bool {
-    static LIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *LIVE.get_or_init(||cfg!(all(target_os="linux",feature="wayland"))
-        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && std::env::var_os("NIRI_SOCKET").is_none()
-        && std::env::var("UU_WAYLAND_MULTISCREEN").as_deref()==Ok("1")
-        && crate::desktop_backend::detect().ok()==Some(crate::desktop_backend::DesktopBackend::Wayland))
+fn live_compositor()->Option<LiveCompositor> {
+    static LIVE:std::sync::OnceLock<Option<LiveCompositor>>=std::sync::OnceLock::new();
+    *LIVE.get_or_init(|| {
+        if !cfg!(all(target_os="linux",feature="wayland"))
+            || std::env::var("UU_WAYLAND_MULTISCREEN").as_deref()!=Ok("1")
+            || crate::desktop_backend::detect().ok()!=Some(crate::desktop_backend::DesktopBackend::Wayland) {
+            return None;
+        }
+        if std::env::var_os("NIRI_SOCKET").is_some_and(|v|!v.is_empty()) {Some(LiveCompositor::Niri)}
+        else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v|!v.is_empty()) {Some(LiveCompositor::Hyprland)}
+        else {None}
+    })
 }
 
-// hyprctl's read-only monitor query. Timeout keeps an unresponsive compositor from
+pub fn live_outputs()->bool { live_compositor().is_some() }
+
+// Compositor read-only monitor query. Bounded timeouts keep an unresponsive compositor from
 // stalling a connection or blocking an input lock. No output descriptions leave this call.
-pub fn query_hyprland()->Result<Vec<Output>,&'static str> {
+pub fn query_live()->Result<Vec<Output>,&'static str> {
+    match live_compositor() {
+        Some(LiveCompositor::Hyprland)=>query_hyprland(),
+        Some(LiveCompositor::Niri)=>query_niri(),
+        None=>Err("Live Wayland monitor query unavailable"),
+    }
+}
+
+fn query_hyprland()->Result<Vec<Output>,&'static str> {
     #[cfg(target_os="linux")]
     {
         use std::io::{Read,Write};
@@ -293,10 +311,35 @@ pub fn query_hyprland()->Result<Vec<Output>,&'static str> {
     Err("Hyprland monitor socket unavailable")
 }
 
+#[cfg(unix)]
+fn query_niri_socket(path:&std::path::Path, preferred:&str)->Result<Vec<Output>,&'static str> {
+    use std::io::{BufRead,BufReader,Read,Write};
+    let mut socket=std::os::unix::net::UnixStream::connect(path).map_err(|_|"Niri monitor socket unavailable")?;
+    let timeout=Some(std::time::Duration::from_millis(400));
+    socket.set_read_timeout(timeout).map_err(|_|"Monitor read timeout unavailable")?;
+    socket.set_write_timeout(timeout).map_err(|_|"Monitor write timeout unavailable")?;
+    socket.write_all(b"\"Outputs\"\n").map_err(|_|"Niri monitor query failed")?;
+    // Niri keeps the IPC socket open for subsequent requests; read one newline-terminated reply.
+    let mut line=String::new();
+    let read=BufReader::new(socket.take(512*1024)).read_line(&mut line).map_err(|_|"Niri monitor response unavailable")?;
+    if read==0 || !line.ends_with('\n') {return Err("Niri monitor response incomplete");}
+    parse_niri_ipc_response(line.as_bytes(),preferred,true)
+}
+
+fn query_niri()->Result<Vec<Output>,&'static str> {
+    #[cfg(target_os="linux")]
+    {
+        let path=std::env::var_os("NIRI_SOCKET").filter(|v|!v.is_empty()).ok_or("Missing niri socket")?;
+        query_niri_socket(std::path::Path::new(&path),&std::env::var("UU_WAYLAND_OUTPUT").unwrap_or_default())
+    }
+    #[cfg(not(target_os="linux"))]
+    Err("Niri monitor socket unavailable")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyChange { Unchanged, Screens, Source { reset_resolution:bool } }
 
-pub(crate) const HYPRLAND_MONITOR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const WAYLAND_MONITOR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 static OUTPUTS: std::sync::OnceLock<Inventory> = std::sync::OnceLock::new();
 type SettingsSender = tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>;
@@ -346,23 +389,23 @@ fn inventory() -> &'static Inventory {
             let outputs=portal_outputs();
             return Inventory {portal:!outputs.is_empty(),outputs:outputs.into(),x11:false};
         }
-        if live_hyprland() || !cfg!(all(target_os="linux",feature="wayland"))
+        if live_outputs() || !cfg!(all(target_os="linux",feature="wayland"))
             || std::env::var("UU_WAYLAND_MULTISCREEN").ok().as_deref()!=Some("1")
             || backend!=Some(crate::desktop_backend::DesktopBackend::Wayland) {return Inventory {outputs:Arc::from([]),x11:false,portal:false};}
-        let niri=std::env::var_os("NIRI_SOCKET").is_some();
+        let niri=std::env::var_os("NIRI_SOCKET").is_some_and(|v|!v.is_empty());
         let output=if niri {std::process::Command::new("niri").args(["msg","--json","outputs"]).output()}
             else {std::process::Command::new("hyprctl").args(["monitors","-j"]).output()};
         let result=output.map_err(|_|"monitor command unavailable").and_then(|output| {
             if !output.status.success() {return Err("monitor command failed");}
             let preferred=std::env::var("UU_WAYLAND_OUTPUT").unwrap_or_default();
-            if niri {parse_niri_outputs(&output.stdout,&preferred)} else {parse_wayland_outputs(&output.stdout,&preferred,false)}
+            if niri {parse_niri_outputs(&output.stdout,&preferred,false)} else {parse_wayland_outputs(&output.stdout,&preferred,false)}
         });
         let outputs=match result {Ok(outputs)=>outputs,Err(reason)=>{log::warn!("Wayland multi-screen disabled: {}",reason);Vec::new()}};
         Inventory {outputs:outputs.into(),x11:false,portal:false}
     })
 }
 pub fn outputs() -> Arc<[Output]> {
-    if live_hyprland() {return hyprland_topology().read().unwrap().outputs.clone();}
+    if live_outputs() {return live_topology().read().unwrap().outputs.clone();}
     inventory().outputs.clone()
 }
 /// GNOME portal grants one monitor per consent (multi-select is refused), so each monitor
@@ -446,19 +489,45 @@ fn parse_x11_monitors(text:&str,preferred:&str,fps:i32)->Result<Vec<Output>,&'st
     number_outputs(&mut outputs);
     Ok(outputs)
 }
-fn parse_niri_outputs(json:&[u8],preferred:&str)->Result<Vec<Output>,&'static str> {
+fn parse_niri_ipc_response(json:&[u8],preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
+    let reply=serde_json::from_slice::<serde_json::Value>(json).map_err(|_|"Invalid niri response")?;
+    let outputs=reply.get("Ok")
+        .and_then(|ok|ok.get("Outputs"))
+        .and_then(|outputs|outputs.as_object())
+        .ok_or("Niri monitor query rejected")?;
+    parse_niri_outputs_map(outputs,preferred,live)
+}
+fn parse_niri_outputs(json:&[u8],preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
     let inventory=serde_json::from_slice::<serde_json::Map<String,serde_json::Value>>(json).map_err(|_|"Invalid niri inventory")?;
-    let monitors:Vec<_>=inventory.values().filter_map(|m| {
+    parse_niri_outputs_map(&inventory,preferred,live)
+}
+fn parse_niri_outputs_map(inventory:&serde_json::Map<String,serde_json::Value>,preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
+    let mut seen=std::collections::HashSet::new();
+    let mut outputs:Vec<Output>=inventory.values().filter_map(|m| {
         let logical=m["logical"].as_object()?;
         let mode=m["modes"].as_array()?.get(usize::try_from(m["current_mode"].as_u64()?).ok()?)?;
-        let transform=logical.get("transform")?.as_str()?;
-        if !matches!(transform,"Normal"|"90"|"180"|"270") {return None;}
-        let (w,h)=(mode["width"].as_u64()?,mode["height"].as_u64()?);
-        let (w,h)=if matches!(transform,"90"|"270") {(h,w)} else {(w,h)};
-        Some(serde_json::json!({"name":m["name"],"width":w,"height":h,"transform":0,
-            "refreshRate":mode["refresh_rate"].as_f64()?/1000.0}))
+        let transform=match logical.get("transform")?.as_str()? {
+            "Normal"=>0, "90"=>1, "180"=>2, "270"=>3, _=>return None,
+        };
+        let name=m["name"].as_str()?;
+        let width=u32::try_from(mode["width"].as_u64()?).ok()?;
+        let height=u32::try_from(mode["height"].as_u64()?).ok()?;
+        if name.is_empty() || name.len()>127 || name.contains('\0')
+            || width<2 || height<2 || width>16384 || height>16384 || u64::from(width)*u64::from(height)*4>256*1024*1024 {return None;}
+        let (width,height)=if transform&1!=0 {(height,width)} else {(width,height)};
+        let scale=logical.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0);
+        if !(0.25..=16.0).contains(&scale) || !seen.insert(name.to_owned()) {return None;}
+        let x=logical.get("x").and_then(|v|v.as_i64()).and_then(|v|i32::try_from(v).ok()).unwrap_or_default();
+        let y=logical.get("y").and_then(|v|v.as_i64()).and_then(|v|i32::try_from(v).ok()).unwrap_or_default();
+        let refresh=mode["refresh_rate"].as_f64()? / 1000.0;
+        if !refresh.is_finite() {return None;}
+        Some(Output {name:name.into(),width,height,fps:refresh.round().clamp(1.0,240.0) as i32,x,y,scale,transform,..Default::default()})
     }).collect();
-    parse_wayland_outputs(&serde_json::to_vec(&monitors).map_err(|_|"Invalid niri inventory")?,preferred,false)
+    outputs.sort_by(|a,b|(a.name!=preferred,&a.name).cmp(&(b.name!=preferred,&b.name)));
+    outputs.truncate(16);
+    if !live && (outputs.is_empty() || (!preferred.is_empty() && outputs[0].name!=preferred)) {return Err("No capturable preferred output");}
+    number_outputs(&mut outputs);
+    Ok(outputs)
 }
 fn number_outputs(outputs:&mut [Output]) {
     for (id, output) in outputs.iter_mut().enumerate() {output.id=id;}
@@ -495,46 +564,64 @@ fn parse_wayland_outputs(json:&[u8],preferred:&str,hyprland:bool)->Result<Vec<Ou
     number_outputs(&mut outputs);
     Ok(outputs)
 }
-pub fn refresh_hyprland(outputs:Vec<Output>,release_input:impl FnOnce(),force:bool)->TopologyChange {
-    // The caller holds the desktop input owner's lock during a live transition.
-    let mut state=SELECTION.lock().unwrap();
-    let mut topology=hyprland_topology().write().unwrap();
+fn refresh_topology(
+    state:&mut Selection,
+    topology:&mut LiveTopology,
+    outputs:Vec<Output>,
+    binding_valid:bool,
+    release_input:impl FnOnce(),
+    mut bind:impl FnMut(&Output)->Result<(),String>,
+    force:bool,
+)->TopologyChange {
     let outputs=topology.assign_ids(outputs);
     let previous=topology.outputs.iter().find(|o|o.id==state.id);
     let candidate=selected_candidate(&outputs,state.id);
-    #[cfg(all(target_os="linux",feature="wayland"))]
-    let binding_valid=unsafe {uu_wl_output_valid()}!=0;
-    #[cfg(not(all(target_os="linux",feature="wayland")))]
-    let binding_valid=false;
     let changed=force || previous!=candidate || !binding_valid || state.unavailable;
     if !changed {
         if *topology.outputs==outputs {return TopologyChange::Unchanged;}
         topology.outputs=outputs.into();
-        log::info!("Hyprland monitor list updated: screens={}",topology.outputs.len());
+        log::info!("Wayland monitor list updated: screens={}",topology.outputs.len());
         return TopologyChange::Screens;
     }
     if state.unavailable && candidate.is_none() {return TopologyChange::Unchanged;}
     release_input();
     let target=candidate.into_iter().chain(outputs.iter().filter(|o|Some(*o)!=candidate))
-        .find(|o|bind_wayland(o).is_ok());
+        .find(|o|bind(o).is_ok());
     let frame_size=|o:&Output|(o.id,o.width,o.height);
     let reset_resolution=previous.map(frame_size)!=target.map(frame_size);
     if let Some(target)=target {
         state.begin(target.id);
         topology.outputs=outputs.into();
-        log::info!("Hyprland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
+        log::info!("Wayland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
     } else {
         if state.unavailable {return TopologyChange::Unchanged;}
         state.suspend();
         topology.outputs=Arc::from([]);
-        log::info!("Hyprland desktop paused: no capturable monitor");
+        log::info!("Wayland desktop paused: no capturable monitor");
     }
     TopologyChange::Source {reset_resolution}
+}
+pub fn refresh_live(outputs:Vec<Output>,release_input:impl FnOnce(),force:bool)->TopologyChange {
+    // The caller holds the desktop input owner's lock during a live transition.
+    let mut state=SELECTION.lock().unwrap();
+    let mut topology=live_topology().write().unwrap();
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    let binding_valid=unsafe {uu_wl_output_valid()}>0;
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    let binding_valid=false;
+    refresh_topology(&mut state,&mut topology,outputs,binding_valid,release_input,bind_wayland,force)
+}
+pub fn output_valid_for(id:usize)->bool {
+    if !live_outputs() || selected()!=id || source(id).is_none() {return false;}
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    { unsafe {uu_wl_output_valid() > 0} }
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    { false }
 }
 pub fn selection()->(usize,u64) {let s=SELECTION.lock().unwrap();(s.id,s.generation)}
 pub fn selected()->usize {selection().0}
 pub fn advertised_sources()->(Arc<[Output]>,usize) {
-    if live_hyprland() {
+    if live_outputs() {
         let state=SELECTION.lock().unwrap();
         return (outputs(),state.id);
     }
@@ -571,12 +658,12 @@ fn test_outputs()->&'static std::sync::Mutex<Option<&'static [Output]>> {
 pub fn sync_native(display:&str,source_id:usize,connection:(u32,u32))->(u32,u32) {
     if display.starts_with("wayland:") || (!display.starts_with("kms:") && x11_multiscreen()) {source_size(source_id,connection)} else {connection}
 }
-pub fn input_ready()->bool {(!live_hyprland() && outputs().is_empty()) || SELECTION.lock().unwrap().ready()}
+pub fn input_ready()->bool {(!live_outputs() && outputs().is_empty()) || SELECTION.lock().unwrap().ready()}
 pub fn switch_failed()->bool {SELECTION.lock().unwrap().failed}
 pub fn presented(id:usize,generation:u64) {SELECTION.lock().unwrap().sent(id,generation);}
 pub fn failed(id:usize,generation:u64) {
     let mut state=SELECTION.lock().unwrap();
-    if (state.id,state.generation)==(id,generation) {state.failed=true;if live_hyprland() {state.presented=None;}}
+    if (state.id,state.generation)==(id,generation) {state.failed=true;if live_outputs() {state.presented=None;}}
 }
 pub fn bind_portal_settings(settings:&std::sync::Arc<SettingsSender>) {
     let mut state=SELECTION.lock().unwrap();
@@ -627,7 +714,7 @@ fn bind_wayland(output:&Output)->Result<(),String> {
     {
         let name=std::ffi::CString::new(output.name.as_str()).map_err(|_|"Invalid output name")?;
         let status=unsafe {
-            if live_hyprland() {uu_wl_select_output_scaled(name.as_ptr(),output.width,output.height,output.scale)}
+            if live_outputs() {uu_wl_select_output_scaled(name.as_ptr(),output.width,output.height,output.scale)}
             else {uu_wl_select_output(name.as_ptr(),output.width,output.height)}
         };
         if status==0 {Ok(())} else {Err("Wayland output switch failed".into())}
@@ -747,12 +834,133 @@ mod selection_regressions {
     }
     #[test]
     fn niri_inventory_uses_active_mode_and_rotated_pixel_size() {
-        let json=br#"{"one":{"name":"DP-1","modes":[{"width":2240,"height":1400,"refresh_rate":60000}],"current_mode":0,"logical":{"transform":"90"}},
+        let json=br#"{"one":{"name":"DP-1","modes":[{"width":2240,"height":1400,"refresh_rate":60000}],"current_mode":0,"logical":{"x":10,"y":20,"scale":1.25,"transform":"90"}},
+          "upside_down":{"name":"HDMI-1","modes":[{"width":1920,"height":1080,"refresh_rate":143998}],"current_mode":0,"logical":{"transform":"180"}},
+          "flipped":{"name":"DP-9","modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"current_mode":0,"logical":{"transform":"Flipped"}},
           "off":{"name":"off","modes":[],"current_mode":null,"logical":null}}"#;
-        let outputs=parse_niri_outputs(json,"").unwrap();
-        assert_eq!((outputs.len(),outputs[0].width,outputs[0].height,outputs[0].fps),(1,1400,2240,60));
-        assert!(parse_niri_outputs(json,"off").is_err());
-        assert!(parse_niri_outputs(b"[]","").is_err());
+        let outputs=parse_niri_outputs(json,"",false).unwrap();
+        assert_eq!(outputs.len(),2);
+        assert_eq!((outputs[0].name.as_str(),outputs[0].width,outputs[0].height,outputs[0].fps,outputs[0].x,outputs[0].y,outputs[0].scale,outputs[0].transform),
+            ("DP-1",1400,2240,60,10,20,1.25,1));
+        assert_eq!((outputs[1].name.as_str(),outputs[1].width,outputs[1].height,outputs[1].fps,outputs[1].scale,outputs[1].transform),
+            ("HDMI-1",1920,1080,144,1.0,2));
+        assert!(parse_niri_outputs(json,"off",false).is_err());
+        assert_eq!(parse_niri_outputs(json,"off",true).unwrap()[0].name,"DP-1");
+        assert!(parse_niri_outputs(br#"{}"#,"",true).unwrap().is_empty());
+        assert!(parse_niri_outputs(b"[]","",false).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn niri_ipc_socket_reads_single_line_and_handles_errors() {
+        use std::io::{BufRead,BufReader,Write};
+        use std::os::unix::net::UnixListener;
+        struct TempPath(std::path::PathBuf);
+        impl Drop for TempPath { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+        let path=TempPath(std::env::temp_dir().join(format!("uu-niri-ipc-test-{}.sock",std::process::id())));
+        let _=std::fs::remove_file(&path.0);
+        let listener=UnixListener::bind(&path.0).unwrap();
+        let reply=br#"{"Ok":{"Outputs":{"DP-2":{"name":"DP-2","modes":[{"width":2560,"height":1440,"refresh_rate":179998}],"current_mode":0,"logical":{"x":0,"y":1067,"scale":1.2,"transform":"Normal"}},"eDP-1":{"name":"eDP-1","modes":[{"width":2560,"height":1600,"refresh_rate":240000}],"current_mode":0,"logical":{"x":0,"y":0,"scale":1.5,"transform":"Normal"}}}}}"#;
+        let server=std::thread::spawn(move || {
+            // 1. Valid reply kept open (real niri does not close the socket after one reply).
+            let (stream,_)=listener.accept().unwrap();
+            let mut reader=BufReader::new(stream.try_clone().unwrap());
+            let mut req=String::new();
+            reader.read_line(&mut req).unwrap();
+            assert_eq!(req,"\"Outputs\"\n");
+            let mut writer=stream;
+            writer.write_all(reply).unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+            // Hold open briefly to prove client returns on newline without waiting for EOF.
+            let _kept=writer;
+            // 2. Compositor error reply.
+            let (mut err_stream,_)=listener.accept().unwrap();
+            let mut req=String::new();
+            BufReader::new(err_stream.try_clone().unwrap()).read_line(&mut req).unwrap();
+            err_stream.write_all(b"{\"Err\":\"busy\"}\n").unwrap();
+            // 3. Truncated EOF without newline.
+            let (mut eof_stream,_)=listener.accept().unwrap();
+            let mut req=String::new();
+            BufReader::new(eof_stream.try_clone().unwrap()).read_line(&mut req).unwrap();
+            eof_stream.write_all(b"{\"Ok\":{\"Outputs\":{}}}").unwrap();
+            drop(eof_stream);
+            drop(_kept);
+        });
+        let outputs=query_niri_socket(&path.0,"").unwrap();
+        assert_eq!(outputs.len(),2);
+        assert_eq!((outputs[0].name.as_str(),outputs[0].width,outputs[0].height,outputs[0].fps,outputs[0].scale),("DP-2",2560,1440,180,1.2));
+        assert_eq!((outputs[1].name.as_str(),outputs[1].width,outputs[1].height,outputs[1].fps,outputs[1].scale),("eDP-1",2560,1600,240,1.5));
+        assert!(query_niri_socket(&path.0,"").is_err());
+        assert!(query_niri_socket(&path.0,"").is_err());
+        server.join().unwrap();
+    }
+    #[test]
+    fn live_topology_handles_unplug_primary_plug_primary_suspend_and_layout_changes() {
+        let mk=|name:&str,w:u32,h:u32,x:i32,y:i32,scale:f64,transform:u8| Output {
+            name:name.into(),width:w,height:h,fps:180,x,y,scale,transform,..Default::default()
+        };
+        let dp2=mk("DP-2",2560,1440,0,1067,1.2,0);
+        let edp1=mk("eDP-1",2560,1600,0,0,1.5,0);
+
+        // Scenario A: Dual monitors -> unplug primary DP-2 -> automatically switches to eDP-1.
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        let mut bound=Vec::new();
+        let mut released=0usize;
+        let change=refresh_topology(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],false,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},true);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert_eq!((state.id,released),(0,1));
+        assert_eq!(bound,vec!["DP-2"]);
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        let change=refresh_topology(&mut state,&mut topology,vec![edp1.clone()],false,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert_eq!((state.id,released),(1,2));
+        assert_eq!(bound,vec!["DP-2","eDP-1"]);
+        assert!(!state.ready());
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        // Replugging DP-2 while eDP-1 is active advertises both screens without interrupting eDP-1.
+        let change=refresh_topology(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false);
+        assert_eq!(change,TopologyChange::Screens);
+        assert_eq!((state.id,released),(1,2));
+        assert_eq!(topology.outputs.iter().map(|o|(o.name.as_str(),o.id)).collect::<Vec<_>>(),vec![("DP-2",0),("eDP-1",1)]);
+
+        // Scale or 180-degree rotation change on the selected monitor rebinds without resetting resolution.
+        let rotated=mk("eDP-1",2560,1600,0,0,1.5,2);
+        let change=refresh_topology(&mut state,&mut topology,vec![dp2.clone(),rotated.clone()],true,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:false});
+        assert_eq!((state.id,released),(1,3));
+
+        // All monitors removed -> suspend; repeated empty poll stays Unchanged; transient bind failure retries until ready.
+        let change=refresh_topology(&mut state,&mut topology,vec![],false,||{released+=1;},|_|Ok(()),false);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert!(state.unavailable && !state.ready() && topology.outputs.is_empty());
+        assert_eq!(refresh_topology(&mut state,&mut topology,vec![],false,||{released+=1;},|_|Ok(()),false),TopologyChange::Unchanged);
+        assert_eq!(refresh_topology(&mut state,&mut topology,vec![edp1.clone()],false,||{released+=1;},|_|Err("not ready".into()),false),TopologyChange::Unchanged);
+        assert!(state.unavailable);
+        assert_eq!(refresh_topology(&mut state,&mut topology,vec![edp1.clone()],false,||{released+=1;},|_|Ok(()),false),TopologyChange::Source {reset_resolution:true});
+        assert!(!state.unavailable && state.id==1);
+
+        // Scenario B: Single monitor eDP-1 -> plug in primary DP-2 -> advertises DP-2 with stable id=1.
+        let mut single_state=Selection::default();
+        let mut single_topology=LiveTopology::default();
+        assert_eq!(refresh_topology(&mut single_state,&mut single_topology,vec![edp1.clone()],false,||{},|_|Ok(()),true),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(single_state.id,0);
+        single_state.sent(single_state.id,single_state.generation);
+        let mut single_released=0;
+        let change=refresh_topology(&mut single_state,&mut single_topology,vec![dp2,edp1],true,
+            ||{single_released+=1;},|_|Ok(()),false);
+        assert_eq!(change,TopologyChange::Screens);
+        assert_eq!((single_state.id,single_released),(0,0));
+        assert_eq!(single_topology.outputs.iter().map(|o|(o.name.as_str(),o.id)).collect::<Vec<_>>(),vec![("DP-2",1),("eDP-1",0)]);
     }
     #[test]
     fn mixed_scale_inventory_preserves_pixel_sizes_and_preferred_output() {
@@ -771,7 +979,7 @@ mod selection_regressions {
             })).collect();
             parse_outputs(&serde_json::to_vec(&json).unwrap(),"DP-1").unwrap()
         };
-        let mut topology=HyprlandTopology::default();
+        let mut topology=LiveTopology::default();
         let internal=("eDP-1",1920,1080,0,1.0,0);
         let portrait=("DP-1",2560,1440,-1152,1.25,1);
         let before=topology.assign_ids(inventory(&[internal,portrait]));
