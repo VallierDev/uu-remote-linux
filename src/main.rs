@@ -1132,11 +1132,17 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size != (current.width, current.height));
                     if resized { log::info!("Desktop geometry changed since this connection opened; reinitializing capture"); }
                     let live = wayland::live_outputs();
-                    if live && !tokio::task::spawn_blocking(wayland::has_capturable_live_output).await.unwrap_or(false) {
-                        log::info!("Desktop request on a tool connection ignored: no capturable Wayland output");
-                        continue;
-                    }
-                    let screen = if !live && (current.init_error.is_some() || resized) {
+                    let screen = if live {
+                        let takeover_input = input.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let plan = wayland::prepare_live()?;
+                            takeover_input.try_takeover_desktop(|| wayland::activate_live(plan))
+                        }).await {
+                            Ok(Ok(size)) => { capture = Arc::new(ScreenCapture::from_wayland_live(size)); Some(capture.clone()) },
+                            Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
+                            Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
+                        }
+                    } else if current.init_error.is_some() || resized {
                         match tokio::task::spawn_blocking(ScreenCapture::new).await {
                             Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
@@ -1151,14 +1157,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; } }
                         else { sessions[&id].demote(); }
                     }
-                    input.release_desktop();
-                    let screen = if live {
-                        match tokio::task::spawn_blocking(ScreenCapture::new).await {
-                            Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
-                            Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
-                            Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
-                        }
-                    } else { screen };
+                    if !live { input.release_desktop(); }
                     video::warm_auto_probe(); video::check_ffmpeg_usable();
                     input.set_controller(controller);
                     crate::privacy_screen::set_viewer_controller(controller);

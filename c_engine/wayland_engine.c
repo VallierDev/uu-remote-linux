@@ -643,10 +643,6 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         }
     }
     if(selected==output_count) goto end;
-    const uint64_t revision=outputs[selected].revision;
-    width=outputs[selected].width; height=outputs[selected].height;
-    if(outputs[selected].transform&1) {uint32_t t=width;width=height;height=t;}
-    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
     if(power_manager) {
         power=zwlr_output_power_manager_v1_get_output_power(power_manager,outputs[selected].handle);
         zwlr_output_power_v1_add_listener(power,&power_listener,NULL);
@@ -675,8 +671,14 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         keymap_insert=symbols_close(keymap_text);
         spare_count=find_spare_codes(spare_codes,UU_TEXT_SPARE);
     }
-    if(!outputs[selected].handle || outputs[selected].revision!=revision) goto end;
-    selected_revision=revision;
+    /* Read dimensions and revision after the last sync_display() so they stay consistent
+       even if unrelated output metadata changed during keymap upload. */
+    const struct output *chosen=&outputs[selected];
+    if(!chosen->handle || !uu_output_transform_supported(chosen->transform,niri,hyprland,chosen->width,chosen->height)) goto end;
+    width=chosen->width; height=chosen->height;
+    if(chosen->transform&1) {uint32_t t=width;width=height;height=t;}
+    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
+    selected_revision=chosen->revision;
     initialized=1; *w=width; *h=height; result=0;
 end:
     if(result!=0) reset();

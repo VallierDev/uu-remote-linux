@@ -87,6 +87,11 @@ impl ScreenCapture {
             display: "wayland:portal".into(), width, height,
             portal: Some(session), kms: None, buffer: Mutex::new(Vec::new()) })
     }
+    pub fn from_wayland_live((width, height): (u32, u32)) -> Self {
+        Self { backend: crate::desktop_backend::DesktopBackend::Wayland, init_error: None, portal: None, kms: None,
+            display: "wayland:native".into(), width, height, buffer: Mutex::new(Vec::new()) }
+    }
+
     pub fn new() -> Result<Self, String> {
         let backend=crate::desktop_backend::detect()?;
         if backend == crate::desktop_backend::DesktopBackend::Kms {
@@ -102,8 +107,7 @@ impl ScreenCapture {
         }
         if backend == crate::desktop_backend::DesktopBackend::Wayland {
             let (width,height)=crate::wayland::init()?;
-            return Ok(Self { backend, init_error:None, portal:None, kms:None, display:"wayland:native".into(), width,height,
-                buffer:Mutex::new(Vec::new()) });
+            return Ok(Self::from_wayland_live((width,height)));
         }
         let ret = unsafe { x11_init(std::ptr::null()) };
         if ret != 0 {

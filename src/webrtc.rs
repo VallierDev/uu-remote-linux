@@ -477,7 +477,7 @@ async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input:
                 owner.with_current(|| {
                     let change=match queried {
                         Ok(outputs)=>crate::wayland::refresh_live(outputs,||owner.release_input(),false),
-                        Err(_)=>crate::wayland::invalidate_if_lost(||owner.release_input()),
+                        Err(_)=>crate::wayland::recover_or_invalidate_live(||owner.release_input()),
                     };
                     if let TopologyChange::Source {reset_resolution}=change {
                         sync_live_source(&settings,reset_resolution);
@@ -1136,18 +1136,20 @@ impl WebRtcSession {
                             };
                             let source_before=crate::wayland::selection();
                             let settings_before=*settings.borrow();
+                            let display_dependent=crate::capture_setting::is_display_dependent_rpc(&request);
                             let mut switched=None;
                             if desktop {
                                 let decision=crate::wayland::resolve_output_target(
                                     crate::wayland::live_outputs(),
                                     !crate::wayland::outputs().is_empty(),
+                                    display_dependent,
                                     source_before.0,
                                     crate::wayland::requested_output(&request),
                                     |id|crate::wayland::source(id).is_some(),
                                 );
                                 match decision {
                                     crate::wayland::OutputTargetDecision::KeepCurrent => {}
-                                    crate::wayland::OutputTargetDecision::Reject(reason) => {reject(reason);continue;}
+                                    crate::wayland::OutputTargetDecision::Reject(reason) => {reject(reason.message());continue;}
                                     crate::wayland::OutputTargetDecision::Switch(id) => {
                                         let Some(owner)=switch_owner.clone() else {continue;};
                                         let settings=settings.clone();
@@ -1193,7 +1195,10 @@ impl WebRtcSession {
                                 active_screen.portal.as_ref().map_or((active_screen.width, active_screen.height), |p| p.size())
                             } else { (1920, 1080) };
                             let input_size=crate::wayland::input_size(input_size);
-                            if let Some((target, _manual_guard))=switched {
+                            let expected_selection=switched.as_ref().map_or(source_before, |(target, _)| *target);
+                            let mut _manual_guard=None;
+                            if let Some((target, guard))=switched {
+                                _manual_guard=guard;
                                 let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(10);
                                 while crate::wayland::selection()==target && !crate::wayland::input_ready()
                                     && !crate::wayland::switch_failed() && tokio::time::Instant::now()<deadline {
@@ -1242,18 +1247,31 @@ impl WebRtcSession {
                                     None => None,
                                 }
                             } else { None };
-                            let input_size = resized.unwrap_or(input_size);
+                            let mut applied_size = resized.unwrap_or(input_size);
+                            let live_wayland = desktop && crate::wayland::live_outputs();
                             let before = *settings.borrow();
                             let output_before = before.output;
                             let revision = track.revision();
-                            let apply=|| crate::capture_setting::handle_rpc_for(
-                                &rpc_fields, &settings, input_size,
-                                track.supports(crate::capture_setting::VideoCodec::H264),
-                                track.supports(crate::capture_setting::VideoCodec::H265), capture_selection);
-                            let response=if let Some(owner)=&switch_owner {
-                                let mut response=None;owner.with_current(||response=apply());response
-                            } else {apply()};
-                            let Some(response)=response else {continue;};
+                            let mut apply_error: Option<&'static str> = None;
+                            let mut apply = || {
+                                let current_sel = crate::wayland::selection();
+                                let current_out = crate::wayland::source(current_sel.0).map(|o| (o.width, o.height));
+                                match crate::wayland::validate_live_apply(live_wayland, display_dependent, expected_selection, current_sel, current_out) {
+                                    Ok(Some(size)) => applied_size = size,
+                                    Ok(None) => {}
+                                    Err(err) => { apply_error = Some(err.message()); return None; }
+                                }
+                                crate::capture_setting::handle_rpc_for(
+                                    &rpc_fields, &settings, applied_size,
+                                    track.supports(crate::capture_setting::VideoCodec::H264),
+                                    track.supports(crate::capture_setting::VideoCodec::H265), capture_selection)
+                            };
+                            let response = if let Some(owner) = &switch_owner {
+                                let mut response = None; owner.with_current(|| response = apply()); response
+                            } else { apply() };
+                            if let Some(reason) = apply_error { reject(reason); continue; }
+                            let Some(response) = response else { continue; };
+                            let input_size = applied_size;
                             // Restart capture even when the encoded settings are unchanged (native size, no scaling).
                             if resized.is_some() { settings.send_modify(|s| s.source_generation = s.source_generation.wrapping_add(1)); }
                             let codec_changed = settings.borrow().codec != before.codec;
@@ -1265,6 +1283,9 @@ impl WebRtcSession {
                                 .unwrap_or_default().as_secs();
                             let next = || sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let _ = response_tx.send(crate::initialization::envelope(next(), timestamp, 22, &response));
+                            // While live topology is suspended, monitor-independent RPCs (FPS/quality)
+                            // still reply and persist settings, but must not broadcast stale monitor sizes.
+                            if live_wayland && crate::wayland::outputs().is_empty() { continue; }
                             let current = *settings.borrow();
                             if current.output != output_before || resized.is_some() {
                                 match crate::capture_setting::screen_sources(next(), timestamp, input_size, current.output, "Linux desktop") {

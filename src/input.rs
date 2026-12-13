@@ -1380,6 +1380,17 @@ impl InputInjector {
             self.release_held();
         }
     }
+    /// Runs `activate` under the desktop ownership lock. Only on `Ok` is the previous desktop
+    /// lease revoked and held input released; on `Err`, the existing desktop remains untouched.
+    pub fn try_takeover_desktop<T, E>(&self, activate:impl FnOnce()->Result<T, E>)->Result<T, E> {
+        let mut owner=self.owner.lock().unwrap();
+        let value=activate()?;
+        if owner.current!=0 {
+            owner.current=0; owner.active=false;
+            self.release_held();
+        }
+        Ok(value)
+    }
 }
 impl DesktopInputSession {
     pub fn is_current(&self) -> bool {
