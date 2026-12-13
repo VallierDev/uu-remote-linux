@@ -197,6 +197,8 @@ pub struct Config {
     pub vaapi: bool,
     /// Encoder::Cpu with H.264 on X11: the in-process libx264 engine (no FFmpeg child).
     pub cpu: bool,
+    /// Active live Wayland `(source_id, source_generation)` when using shared native DMA-BUF capture.
+    pub wayland_source: Option<(usize, u64)>,
 }
 
 pub fn disabled() -> bool {
@@ -1719,7 +1721,7 @@ mod portal_hardware_tests {
                 input: portal.size(), portal: Some(portal), display: "wayland:portal".into(),
                 output: None, fps: 60, gop: 120, cq: 18, abr: false, cpu: false, target_bps: 16_000_000,
                 max_bps: 30_000_000, buffer_bits: 500_000, codec,
-                chroma: crate::capture_setting::CHROMA_420, vaapi: true,
+                chroma: crate::capture_setting::CHROMA_420, vaapi: true, wayland_source: None,
             };
             let (tx, rx) = mpsc::channel(4);
             let stop = Arc::new(AtomicBool::new(false));
@@ -2017,6 +2019,7 @@ fn run_wayland_vaapi(
         let mut packet = None;
         let damage = pacing.wait_for_damage();
         let attempt = Instant::now();
+        crate::wayland::ensure_live_capture_source(config.wayland_source)?;
         let captured = crate::wayland::capture_dmabuf(damage, |frame| {
             if (frame.width,frame.height) != config.input { return Err("Wayland DMA-BUF size changed".into()); }
             let code = unsafe { vaapi_import_frame(engine.0, frame) };
@@ -2024,6 +2027,10 @@ fn run_wayland_vaapi(
             packet = Some(vaapi_packet(engine, &idr)?);
             Ok(())
         })?;
+        // Checked after the C capture lock is released so acquiring SELECTION.lock() cannot
+        // invert lock order with bind_wayland(), while guaranteeing happens-before visibility
+        // against any concurrent desktop takeover or monitor switch.
+        crate::wayland::ensure_live_capture_source(config.wayland_source)?;
         copy_timeout.observe(damage, captured, attempt, Instant::now())?;
         if captured {
             if !pacing.has_frame() {
@@ -2068,7 +2075,7 @@ mod wayland_hardware_tests {
             portal: None, display: "wayland:native".into(), input, output: None,
             fps: 30, gop: 15, cq: 26, abr: false, cpu: false, target_bps: 1_500_000, max_bps: 2_000_000,
             buffer_bits: 250_000, codec: crate::capture_setting::VideoCodec::H264,
-            chroma: crate::capture_setting::CHROMA_420, vaapi: true,
+            chroma: crate::capture_setting::CHROMA_420, vaapi: true, wayland_source: None,
         };
         let fd_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
         let mut warm_fds = 0;

@@ -248,17 +248,34 @@ enum LiveCompositor { Hyprland, Niri }
 struct LiveTopology {
     outputs: Arc<[Output]>,
     connectors: Vec<String>,
+    revision: u64,
+}
+
+fn assign_connector_ids(connectors:&mut Vec<String>, outputs:&mut [Output]) {
+    for output in outputs {
+        output.id=connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
+            connectors.push(output.name.clone());
+            connectors.len()-1
+        });
+    }
 }
 
 impl LiveTopology {
     fn assign_ids(&mut self, mut outputs:Vec<Output>)->Vec<Output> {
-        for output in &mut outputs {
-            output.id=self.connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
-                self.connectors.push(output.name.clone());
-                self.connectors.len()-1
-            });
-        }
+        assign_connector_ids(&mut self.connectors,&mut outputs);
         outputs
+    }
+    fn set_outputs(&mut self, outputs:Vec<Output>) {
+        if *self.outputs!=outputs {
+            self.outputs=outputs.into();
+            self.revision+=1;
+        }
+    }
+    fn clear_outputs(&mut self) {
+        if !self.outputs.is_empty() {
+            self.outputs=Arc::from([]);
+            self.revision+=1;
+        }
     }
 }
 
@@ -468,20 +485,33 @@ fn query_niri()->Result<Vec<Output>,&'static str> {
 }
 
 pub enum LivePlan {
-    Outputs(Vec<Output>),
-    KeepActive,
+    Outputs { outputs:Vec<Output>, expected_revision:u64, expected_selection:(usize,u64) },
+    KeepActive { expected_revision:u64, expected_selection:(usize,u64) },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActivateError {
+    Stale,
+    Failed(String),
+}
+
+fn live_snapshot()->(u64,(usize,u64)) {
+    let state=SELECTION.lock().unwrap();
+    let topology=live_topology().read().unwrap();
+    (topology.revision,(state.id,state.generation))
 }
 
 /// Phase 1 (read-only): initializes/verifies the Wayland engine and queries live outputs once
 /// without modifying global SELECTION, LIVE_TOPOLOGY, or any existing desktop lease.
 pub fn prepare_live()->Result<LivePlan,String> {
     engine_init()?;
+    let (expected_revision,expected_selection)=live_snapshot();
     match query_live() {
-        Ok(outputs) if !outputs.is_empty()=>Ok(LivePlan::Outputs(outputs)),
+        Ok(outputs) if !outputs.is_empty()=>Ok(LivePlan::Outputs {outputs,expected_revision,expected_selection}),
         Ok(_)=>Err("No capturable Wayland output".into()),
         Err(reason) if output_valid_for(selected())=>{
             log::warn!("Live Wayland monitor query failed ({reason}); keeping active output");
-            Ok(LivePlan::KeepActive)
+            Ok(LivePlan::KeepActive {expected_revision,expected_selection})
         }
         Err(reason)=>Err(reason.into()),
     }
@@ -491,51 +521,72 @@ fn try_activate_topology(
     state:&mut Selection,
     topology:&mut LiveTopology,
     mut outputs:Vec<Output>,
+    binding_valid:bool,
+    expected_revision:u64,
+    expected_selection:(usize,u64),
     mut bind:impl FnMut(&Output)->Result<(),String>,
-)->Result<(u32,u32),String> {
-    let mut next_connectors=topology.connectors.clone();
-    for output in &mut outputs {
-        output.id=next_connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
-            next_connectors.push(output.name.clone());
-            next_connectors.len()-1
-        });
+)->Result<(u32,u32),ActivateError> {
+    if topology.revision!=expected_revision || (state.id,state.generation)!=expected_selection {
+        return Err(ActivateError::Stale);
     }
+    let mut next_connectors=topology.connectors.clone();
+    assign_connector_ids(&mut next_connectors,&mut outputs);
+    let previous=topology.outputs.iter().find(|o|o.id==state.id);
     let candidate=selected_candidate(&outputs,state.id);
+    // Reuse an already-valid unchanged binding so takeover neither forces redundant Wayland
+    // roundtrips nor falls back to another monitor on a transient rebind error.
+    if binding_valid && !state.unavailable && previous==candidate {
+        if let Some(target)=candidate.cloned() {
+            state.begin(target.id);
+            topology.connectors=next_connectors;
+            topology.set_outputs(outputs);
+            log::info!("Wayland desktop source reused: screens={} source={}",topology.outputs.len(),state.id);
+            return Ok((target.width,target.height));
+        }
+    }
     let target=candidate.into_iter().chain(outputs.iter().filter(|o|Some(*o)!=candidate))
         .find(|o|bind(o).is_ok())
         .cloned();
     let Some(target)=target else {
         // Leave state and topology untouched so an existing active desktop stays intact.
-        return Err("No capturable Wayland output".into());
+        return Err(ActivateError::Failed("No capturable Wayland output".into()));
     };
     state.begin(target.id);
     topology.connectors=next_connectors;
-    topology.outputs=outputs.into();
+    topology.set_outputs(outputs);
     log::info!("Wayland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
     Ok((target.width,target.height))
 }
 
 /// Phase 2 (commit): run under `InputInjector::try_takeover_desktop`. Mutates global state only
-/// when binding succeeds; on failure leaves SELECTION, LIVE_TOPOLOGY, and C state untouched.
-pub fn activate_live(plan:LivePlan)->Result<(u32,u32),String> {
+/// when the snapshot is still fresh and binding succeeds; on failure leaves SELECTION,
+/// LIVE_TOPOLOGY, and C state untouched.
+pub fn activate_live(plan:LivePlan)->Result<(u32,u32),ActivateError> {
     match plan {
-        LivePlan::Outputs(outputs)=>{
+        LivePlan::Outputs {outputs,expected_revision,expected_selection}=>{
             let mut state=SELECTION.lock().unwrap();
             let mut topology=live_topology().write().unwrap();
-            try_activate_topology(&mut state,&mut topology,outputs,bind_wayland)
+            #[cfg(all(target_os="linux",feature="wayland"))]
+            let binding_valid=unsafe {uu_wl_output_valid() > 0};
+            #[cfg(not(all(target_os="linux",feature="wayland")))]
+            let binding_valid=false;
+            try_activate_topology(&mut state,&mut topology,outputs,binding_valid,expected_revision,expected_selection,bind_wayland)
         }
-        LivePlan::KeepActive=>{
+        LivePlan::KeepActive {expected_revision,expected_selection}=>{
             let mut state=SELECTION.lock().unwrap();
             let topology=live_topology().read().unwrap();
-            if state.unavailable {return Err("No capturable Wayland output".into());}
+            if topology.revision!=expected_revision || (state.id,state.generation)!=expected_selection {
+                return Err(ActivateError::Stale);
+            }
+            if state.unavailable {return Err(ActivateError::Failed("No capturable Wayland output".into()));}
             let Some(output)=topology.outputs.iter().find(|o|o.id==state.id) else {
-                return Err("No capturable Wayland output".into());
+                return Err(ActivateError::Failed("No capturable Wayland output".into()));
             };
             #[cfg(all(target_os="linux",feature="wayland"))]
             let valid=unsafe {uu_wl_output_valid() > 0};
             #[cfg(not(all(target_os="linux",feature="wayland")))]
             let valid=false;
-            if !valid {return Err("No capturable Wayland output".into());}
+            if !valid {return Err(ActivateError::Failed("No capturable Wayland output".into()));}
             let (id,size)=(state.id,(output.width,output.height));
             state.begin(id);
             Ok(size)
@@ -809,12 +860,12 @@ fn refresh_topology_at(
             release_input();
             let id=state.id;
             state.begin(id);
-            topology.outputs=outputs.into();
+            topology.set_outputs(outputs);
             log::info!("Wayland desktop capture retry: screens={} source={}",topology.outputs.len(),state.id);
             return TopologyChange::Source {reset_resolution:false};
         }
         if *topology.outputs==outputs {return TopologyChange::Unchanged;}
-        topology.outputs=outputs.into();
+        topology.set_outputs(outputs);
         log::info!("Wayland monitor list updated: screens={}",topology.outputs.len());
         return TopologyChange::Screens;
     }
@@ -826,12 +877,12 @@ fn refresh_topology_at(
     let reset_resolution=previous.map(frame_size)!=target.map(frame_size);
     if let Some(target)=target {
         state.begin(target.id);
-        topology.outputs=outputs.into();
+        topology.set_outputs(outputs);
         log::info!("Wayland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
     } else {
         if state.unavailable {return TopologyChange::Unchanged;}
         state.suspend();
-        topology.outputs=Arc::from([]);
+        topology.clear_outputs();
         log::info!("Wayland desktop paused: no capturable monitor");
     }
     TopologyChange::Source {reset_resolution}
@@ -847,7 +898,7 @@ fn recover_or_suspend_without_query_at(
     if !binding_valid {
         release_input();
         state.suspend();
-        topology.outputs=Arc::from([]);
+        topology.clear_outputs();
         log::info!("Wayland desktop paused: active monitor lost while compositor query unavailable");
         return TopologyChange::Source {reset_resolution:true};
     }
@@ -903,6 +954,17 @@ fn keep_active_output()->bool {
 }
 pub fn selection()->(usize,u64) {let s=SELECTION.lock().unwrap();(s.id,s.generation)}
 pub fn selected()->usize {selection().0}
+#[cfg(any(test, feature="inproc-av"))]
+pub(crate) fn check_live_capture_source(expected:Option<(usize,u64)>, current:(usize,u64))->Result<(),String> {
+    if expected.is_some_and(|exp|exp!=current) {
+        return Err("Wayland capture source changed".into());
+    }
+    Ok(())
+}
+#[cfg(feature="inproc-av")]
+pub fn ensure_live_capture_source(expected:Option<(usize,u64)>)->Result<(),String> {
+    check_live_capture_source(expected, selection())
+}
 pub fn advertised_sources()->(Arc<[Output]>,usize) {
     if live_outputs() {
         let state=SELECTION.lock().unwrap();
@@ -1622,27 +1684,118 @@ mod selection_regressions {
         assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],false,||{},|_|Ok(()),true,now),
             TopologyChange::Source {reset_resolution:true});
         state.sent(state.id,state.generation);
-        let original=(state.id,state.generation,state.ready(),topology.outputs.len());
+        let original=(state.id,state.generation,state.ready(),topology.outputs.len(),topology.revision);
 
-        let input=Arc::new(crate::input::InputInjector::new());
+        let input=Arc::new(crate::input::InputInjector::without_desktop());
         let old_desktop=input.desktop_session();
         old_desktop.connected();
 
         // Failed activation during promotion must leave the active desktop lease, selection, and topology intact.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
         let res=input.try_takeover_desktop(|| {
-            try_activate_topology(&mut state,&mut topology,vec![edp1.clone()],|_|Err("bind failed".into()))
+            try_activate_topology(&mut state,&mut topology,vec![edp1.clone()],false,rev,sel,
+                |_|Err("bind failed".into()))
         });
-        assert!(res.is_err());
+        assert!(matches!(res,Err(ActivateError::Failed(_))));
         assert!(old_desktop.is_current(),"previous desktop lease must survive failed takeover");
-        assert_eq!((state.id,state.generation,state.ready(),topology.outputs.len()),original);
+        assert_eq!((state.id,state.generation,state.ready(),topology.outputs.len(),topology.revision),original);
 
         // Once activation succeeds, the old desktop lease is atomically revoked and selection updates.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
         let res=input.try_takeover_desktop(|| {
-            try_activate_topology(&mut state,&mut topology,vec![dp2,edp1],|_|Ok(()))
+            try_activate_topology(&mut state,&mut topology,vec![dp2,edp1],true,rev,sel,|_|Ok(()))
         });
         assert_eq!(res,Ok((2560,1440)));
         assert!(!old_desktop.is_current(),"previous desktop lease must be revoked after takeover succeeds");
         assert_eq!((state.id,state.generation,topology.outputs.len()),(0,original.1+1,2));
+    }
+    #[test]
+    fn takeover_rejects_stale_topology_plan() {
+        let now=std::time::Instant::now();
+        let a=Output {name:"DP-1".into(),width:2560,height:1440,fps:180,scale:1.0,..Default::default()};
+        let b=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![a.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        // Prepare phase captures snapshot before B is plugged in.
+        let stale_rev=topology.revision;
+        let stale_sel=(state.id,state.generation);
+        let stale_outputs=vec![a.clone()];
+
+        // Meanwhile the active desktop's watcher detects B and the user switches to B (id=1).
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![a.clone(),b.clone()],true,||{},|_|Ok(()),false,now),
+            TopologyChange::Screens);
+        state.begin(1);
+        let fresh_sel=(state.id,state.generation);
+        let fresh_rev=topology.revision;
+
+        // Committing the stale plan must be rejected as Stale without reverting B back to A.
+        assert_eq!(try_activate_topology(&mut state,&mut topology,stale_outputs,true,stale_rev,stale_sel,|_|Ok(())),
+            Err(ActivateError::Stale));
+        assert_eq!((state.id,state.generation,topology.outputs.len()),(1,fresh_sel.1,2));
+
+        // Re-preparing with fresh revision/selection preserves B.
+        assert_eq!(try_activate_topology(&mut state,&mut topology,vec![a,b],true,fresh_rev,fresh_sel,|_|Ok(())),
+            Ok((2560,1600)));
+        assert_eq!((state.id,state.generation,topology.outputs.len()),(1,fresh_sel.1+1,2));
+    }
+    #[test]
+    fn takeover_reuses_unchanged_valid_output() {
+        let now=std::time::Instant::now();
+        let dp1=Output {name:"DP-1".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp1.clone(),edp1.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        let gen0=state.generation;
+        let rev0=topology.revision;
+        let mut bind_calls=0usize;
+        // Even if rebinding DP-1 would fail while eDP-1 would succeed, a valid unchanged binding
+        // is reused without rebinding or switching monitors.
+        let res=try_activate_topology(&mut state,&mut topology,vec![dp1,edp1],true,rev0,(0,gen0),|o| {
+            bind_calls+=1;
+            if o.name=="DP-1" {Err("transient".into())} else {Ok(())}
+        });
+        assert_eq!(res,Ok((2560,1440)));
+        assert_eq!((state.id,state.generation,bind_calls),(0,gen0+1,0));
+    }
+    #[test]
+    fn native_capture_rejects_frames_after_owner_replacement() {
+        let now=std::time::Instant::now();
+        let dp1=Output {name:"DP-1".into(),width:1920,height:1080,fps:60,scale:1.0,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:1920,height:1080,fps:60,scale:1.0,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp1.clone(),edp1.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        let old_stream=Some((state.id,state.generation));
+        assert!(check_live_capture_source(old_stream,(state.id,state.generation)).is_ok());
+
+        // Replacement desktop takes over (same resolution, even same or different output id):
+        // generation bumps so the superseded in-process native capture must reject frames.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
+        assert_eq!(try_activate_topology(&mut state,&mut topology,vec![dp1,edp1],true,rev,sel,|_|Ok(())),
+            Ok((1920,1080)));
+        assert!(check_live_capture_source(old_stream,(state.id,state.generation)).is_err());
+        assert!(check_live_capture_source(None,(state.id,state.generation)).is_ok());
+    }
+    #[test]
+    fn manual_switch_releases_retry_guard_before_codec_wait() {
+        let t0=std::time::Instant::now();
+        let mut state=Selection::default();
+        state.begin(1);
+        let gen1=state.generation;
+        state.manual_switch=true;
+        state.sent(1,gen1);
+        // Simulate a codec switch after screen switch: capture fails right as codec switches.
+        state.mark_failed(1,gen1,true,t0);
+        // While manual_switch guard is held, automatic retry is suppressed.
+        assert!(!state.should_retry_failed(t0+WAYLAND_CAPTURE_RETRY_BACKOFF,WAYLAND_CAPTURE_RETRY_BACKOFF));
+        // Dropping the guard before track.wait_for_applied immediately enables automatic retry.
+        state.manual_switch=false;
+        assert!(state.should_retry_failed(t0+WAYLAND_CAPTURE_RETRY_BACKOFF,WAYLAND_CAPTURE_RETRY_BACKOFF));
     }
     #[test]
     fn manual_switch_guard_survives_first_frame_until_request_finishes() {

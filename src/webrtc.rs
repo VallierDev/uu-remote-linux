@@ -1272,6 +1272,10 @@ impl WebRtcSession {
                             if let Some(reason) = apply_error { reject(reason); continue; }
                             let Some(response) = response else { continue; };
                             let input_size = applied_size;
+                            // The manual screen switch and setting commit are complete; release the
+                            // retry guard before waiting for codec application so automatic capture
+                            // recovery is not blocked during a 10 s codec-switch wait.
+                            drop(_manual_guard);
                             // Restart capture even when the encoded settings are unchanged (native size, no scaling).
                             if resized.is_some() { settings.send_modify(|s| s.source_generation = s.source_generation.wrapping_add(1)); }
                             let codec_changed = settings.borrow().codec != before.codec;
@@ -1287,13 +1291,17 @@ impl WebRtcSession {
                             // still reply and persist settings, but must not broadcast stale monitor sizes.
                             if live_wayland && crate::wayland::outputs().is_empty() { continue; }
                             let current = *settings.borrow();
+                            let sync_size = if live_wayland && !display_dependent {
+                                let Some(output) = crate::wayland::source(current.source_id) else { continue; };
+                                (output.width, output.height)
+                            } else { input_size };
                             if current.output != output_before || resized.is_some() {
-                                match crate::capture_setting::screen_sources(next(), timestamp, input_size, current.output, "Linux desktop") {
+                                match crate::capture_setting::screen_sources(next(), timestamp, sync_size, current.output, "Linux desktop") {
                                     Ok(screens) => { let _ = response_tx.send(screens); }
                                     Err(error) => log::warn!("Screen sources update failed: {}", error),
                                 }
                             }
-                            let sync = crate::capture_setting::sync_payload(&current, input_size);
+                            let sync = crate::capture_setting::sync_payload(&current, sync_size);
                             let _ = response_tx.send(crate::initialization::envelope(next(), timestamp, 25, &sync));
                         }
                     });

@@ -550,6 +550,10 @@ impl InputInjector {
 
     pub fn release_held(&self) {
         let _serial=self.serial.lock().unwrap();
+        self.release_held_locked();
+    }
+
+    fn release_held_locked(&self) {
         self.discard_pointer();
         { let mut touch=self.touch.lock().unwrap(); self.lift_finger(&mut touch); }
         let mut held=self.held.lock().unwrap();
@@ -1380,14 +1384,16 @@ impl InputInjector {
             self.release_held();
         }
     }
-    /// Runs `activate` under the desktop ownership lock. Only on `Ok` is the previous desktop
-    /// lease revoked and held input released; on `Err`, the existing desktop remains untouched.
+    /// Runs `activate` under the desktop ownership and pointer serialization locks. Only on `Ok`
+    /// is the previous desktop lease revoked and queued/held input cleared before the new binding
+    /// becomes visible to pointer workers; on `Err`, the existing desktop remains untouched.
     pub fn try_takeover_desktop<T, E>(&self, activate:impl FnOnce()->Result<T, E>)->Result<T, E> {
         let mut owner=self.owner.lock().unwrap();
+        let _serial=self.serial.lock().unwrap();
         let value=activate()?;
         if owner.current!=0 {
             owner.current=0; owner.active=false;
-            self.release_held();
+            self.release_held_locked();
         }
         Ok(value)
     }
@@ -1690,6 +1696,50 @@ mod lifecycle_tests {
         finish.send(()).unwrap();event.join().unwrap();teardown.join().unwrap();
         assert!(input.held.lock().unwrap().buttons.is_empty());
         session.with_input(||panic!("late event after disconnect"));
+    }
+    #[test]
+    fn takeover_drops_pending_pointer_before_new_binding_is_visible() {
+        let input=Arc::new(InputInjector::without_desktop());
+        let old=input.desktop_session(); old.connected();
+        input.pending.lock().unwrap().relative=(42, -17);
+        input.pending.lock().unwrap().absolute=Some((320, 240));
+
+        // Failed takeover leaves queued pointer motion and old lease untouched.
+        let failed:Result<(),&str>=input.try_takeover_desktop(||Err("bind failed"));
+        assert!(failed.is_err());
+        assert!(old.is_current());
+        assert_eq!(input.pending.lock().unwrap().relative,(42, -17));
+
+        // Successful takeover holds `serial` across activation + discard_pointer(), so a
+        // concurrent pointer worker cannot flush old queued motion onto the new binding.
+        let (in_activate_tx,in_activate_rx)=std::sync::mpsc::channel();
+        let (finish_tx,finish_rx)=std::sync::mpsc::channel();
+        let takeover_input=input.clone();
+        let takeover=std::thread::spawn(move || {
+            takeover_input.try_takeover_desktop(|| -> Result<(), ()> {
+                in_activate_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        in_activate_rx.recv().unwrap();
+        // Start pointer worker while takeover is mid-activation; it must wait on `serial`.
+        let flusher_input=input.clone();
+        let observed_pending=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed=observed_pending.clone();
+        let flusher=std::thread::spawn(move || {
+            let _serial=flusher_input.serial.lock().unwrap();
+            let pending=flusher_input.pending.lock().unwrap();
+            if pending.relative!=(0,0) || pending.absolute.is_some() {
+                observed.store(true,Ordering::SeqCst);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        finish_tx.send(()).unwrap();
+        assert_eq!(takeover.join().unwrap(),Ok(()));
+        flusher.join().unwrap();
+        assert!(!observed_pending.load(Ordering::SeqCst),"queued old pointer motion must be cleared before pointer worker acquires serial");
+        assert!(!old.is_current());
     }
 }
 

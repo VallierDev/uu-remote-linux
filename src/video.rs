@@ -942,11 +942,14 @@ fn inproc_config(
     portal: Option<Arc<crate::portal::PortalSession>>,
 ) -> crate::inproc_encoder::Config {
     let rate = inproc_rate_control(settings, encoder);
+    let wayland_source = (display == "wayland:native" && crate::wayland::live_outputs())
+        .then_some((settings.source_id, settings.source_generation));
     crate::inproc_encoder::Config {
         portal, display, input: size, output: settings.output, fps: settings.effective_fps(),
         gop: gop_frames(settings.effective_fps(), encoder != Encoder::Cpu) as u32, cq: settings.cq(),
         abr: rate.abr, target_bps: rate.target_bps, max_bps: rate.max_bps, buffer_bits: rate.buffer_bits,
         codec: settings.codec, chroma: settings.chroma, vaapi: encoder == Encoder::Vaapi, cpu: encoder == Encoder::Cpu,
+        wayland_source,
     }
 }
 

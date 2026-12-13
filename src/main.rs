@@ -1134,9 +1134,16 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let live = wayland::live_outputs();
                     let screen = if live {
                         let takeover_input = input.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            let plan = wayland::prepare_live()?;
-                            takeover_input.try_takeover_desktop(|| wayland::activate_live(plan))
+                        match tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+                            for _ in 0..3 {
+                                let plan = wayland::prepare_live()?;
+                                match takeover_input.try_takeover_desktop(|| wayland::activate_live(plan)) {
+                                    Ok(size) => return Ok(size),
+                                    Err(wayland::ActivateError::Stale) => continue,
+                                    Err(wayland::ActivateError::Failed(error)) => return Err(error),
+                                }
+                            }
+                            Err("Wayland monitor layout changed during takeover".into())
                         }).await {
                             Ok(Ok(size)) => { capture = Arc::new(ScreenCapture::from_wayland_live(size)); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
