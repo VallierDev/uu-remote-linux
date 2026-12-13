@@ -1372,6 +1372,14 @@ impl InputInjector {
         let id=if owner.stopped {0} else {self.release_held();owner.replace()};
         std::sync::Arc::new(DesktopInputSession {input:self.clone(),id})
     }
+    /// Ends the previous desktop lease before reinitializing live capture for a replacement.
+    pub fn release_desktop(&self) {
+        let mut owner=self.owner.lock().unwrap();
+        if owner.current!=0 {
+            owner.current=0; owner.active=false;
+            self.release_held();
+        }
+    }
 }
 impl DesktopInputSession {
     pub fn is_current(&self) -> bool {
@@ -1637,6 +1645,17 @@ mod lifecycle_tests {
         assert_eq!(count.load(Ordering::Relaxed),2);
         drop(new);
         assert!(input.held.lock().unwrap().buttons.is_empty());
+        let released=input.desktop_session();released.connected();
+        input.held.lock().unwrap().buttons.insert(3);
+        input.release_desktop();
+        assert!(input.held.lock().unwrap().buttons.is_empty());
+        assert!(!released.is_current());
+        released.with_current(||panic!("released desktop must not run lifecycle updates"));
+        let next=input.desktop_session();next.connected();
+        assert!(next.is_current());
+        drop(released);
+        assert!(next.is_current());
+        drop(next);
         let last=input.desktop_session();last.connected();
         input.shutdown();last.connected();
         last.with_input(||panic!("shutdown cannot be undone by a stale callback"));

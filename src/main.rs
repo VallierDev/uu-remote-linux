@@ -1032,7 +1032,10 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; }
                         }
                         // A tool peer promoted by capture_desktop stops its desktop but keeps its tools.
-                        if desktop { for old in sessions.values() { old.demote(); } }
+                        if desktop {
+                            for old in sessions.values() { old.demote(); }
+                            input.release_desktop();
+                        }
                         if desktop && desktop_backend::headless() {
                             log::info!("Desktop connection ignored: headless mode (terminal, file transfer and port mapping remain available)");
                             continue;
@@ -1128,17 +1131,18 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let resized = current.init_error.is_none() && current.backend == desktop_backend::DesktopBackend::X11
                         && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size != (current.width, current.height));
                     if resized { log::info!("Desktop geometry changed since this connection opened; reinitializing capture"); }
-                    let screen = if current.init_error.is_some() || resized || wayland::live_outputs() {
+                    let live = wayland::live_outputs();
+                    if live && !tokio::task::spawn_blocking(wayland::has_capturable_live_output).await.unwrap_or(false) {
+                        log::info!("Desktop request on a tool connection ignored: no capturable Wayland output");
+                        continue;
+                    }
+                    let screen = if !live && (current.init_error.is_some() || resized) {
                         match tokio::task::spawn_blocking(ScreenCapture::new).await {
                             Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
                             Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
                         }
                     } else { None };
-                    video::warm_auto_probe(); video::check_ffmpeg_usable();
-                    input.set_controller(controller);
-                    crate::privacy_screen::set_viewer_controller(controller);
-                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     // One desktop at a time, as for a new desktop offer. Peers offered as desktops
                     // close; a promoted tool peer only stops its desktop and keeps its tools.
                     let superseded: Vec<String> = sessions.iter().filter(|(id, old)| id.as_str() != ice && old.role.is_desktop())
@@ -1147,6 +1151,18 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; } }
                         else { sessions[&id].demote(); }
                     }
+                    input.release_desktop();
+                    let screen = if live {
+                        match tokio::task::spawn_blocking(ScreenCapture::new).await {
+                            Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
+                            Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
+                            Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
+                        }
+                    } else { screen };
+                    video::warm_auto_probe(); video::check_ffmpeg_usable();
+                    input.set_controller(controller);
+                    crate::privacy_screen::set_viewer_controller(controller);
+                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     if let Some(peer) = sessions.get(&ice) { peer.promote(screen); }
                 }
                 SignalingEvent::Disconnected => {

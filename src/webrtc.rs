@@ -436,10 +436,11 @@ fn replay_clipboard_echo(channel: Arc<RTCDataChannel>, sequence: Arc<std::sync::
 
 fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInputSession,
     settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,
-    restore:Option<crate::capture_setting::VideoSettings>) -> Result<Option<(usize,u64)>,String> {
+    restore:Option<crate::capture_setting::VideoSettings>) -> Result<Option<((usize,u64), Option<crate::wayland::ManualSwitchGuard>)>,String> {
     let mut target=None;
     crate::wayland::select_for(id, expected, owner, || {
         let (source_id,source_generation)=crate::wayland::selection();
+        let guard=restore.is_none().then(||crate::wayland::hold_manual_switch((source_id,source_generation)));
         settings.send_modify(|s| {
             // The feedback loop owns net_kbps/net_fps; a rollback of
             // the switch must not replay its snapshot over them.
@@ -447,7 +448,7 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
             if let Some(previous)=restore {*s=previous;s.net_kbps=net_kbps;s.net_fps=net_fps;} else {s.output=None;}
             s.source_id=source_id;s.source_generation=source_generation;
         });
-        target=Some((source_id,source_generation));
+        target=Some(((source_id,source_generation), guard));
     })?;
     Ok(target)
 }
@@ -459,7 +460,7 @@ async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input:
     use crate::wayland::TopologyChange;
     let mut interval=tokio::time::interval(crate::wayland::WAYLAND_MONITOR_POLL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut screens_pending,mut source_pending)=(false,false);
+    let (mut screens_pending,mut source_pending,mut send_warned)=(false,false,false);
     loop {
         let reply=tokio::select! {
             _=interval.tick()=>None,
@@ -470,20 +471,24 @@ async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input:
             let owner=owner.clone();
             let settings=settings.clone();
             move || {
-                let outputs=crate::wayland::query_live().ok()?;
+                let queried=crate::wayland::query_live();
+                let queried_ok=queried.is_ok();
                 let mut update=None;
                 owner.with_current(|| {
-                    let change=crate::wayland::refresh_live(outputs,||owner.release_input(),false);
+                    let change=match queried {
+                        Ok(outputs)=>crate::wayland::refresh_live(outputs,||owner.release_input(),false),
+                        Err(_)=>crate::wayland::invalidate_if_lost(||owner.release_input()),
+                    };
                     if let TopologyChange::Source {reset_resolution}=change {
                         sync_live_source(&settings,reset_resolution);
                     }
                     update=Some(change);
                 });
-                update
+                (update, queried_ok)
             }
         }).await;
-        let Ok(update)=update else {return;};
-        if let (Some(reply),Some(_))=(reply,update) {let _=reply.send(());}
+        let Ok((update, queried_ok))=update else {return;};
+        if let (Some(reply),Some(_),true)=(reply,update,queried_ok) {let _=reply.send(());}
         let update=update.unwrap_or(TopologyChange::Unchanged);
         screens_pending |= update!=TopologyChange::Unchanged;
         source_pending |= matches!(update,TopologyChange::Source {..});
@@ -501,11 +506,22 @@ async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input:
         let sources=crate::capture_setting::screen_sources(next(),timestamp,size,current.output,"Linux desktop").ok();
         let capture=source_pending.then(||crate::initialization::encode_capture_change(next(),timestamp,0,current.source_id as i32,"Linux desktop").ok()).flatten();
         let sync=source_pending.then(||crate::initialization::envelope(next(),timestamp,25,&crate::capture_setting::sync_payload(&current,size)));
+        let mut sent=true;
         for message in [sources,capture,sync].into_iter().flatten() {
-            if channel.send(&bytes::Bytes::from(message)).await.is_err() {return;}
+            if channel.send(&bytes::Bytes::from(message)).await.is_err() {
+                if !send_warned {
+                    log::warn!("Wayland topology notification send failed; keeping monitor polling alive");
+                    send_warned=true;
+                }
+                sent=false;
+                break;
+            }
         }
-        screens_pending=false;
-        source_pending=false;
+        if sent {
+            screens_pending=false;
+            source_pending=false;
+            send_warned=false;
+        }
     }
 }
 
@@ -1121,13 +1137,18 @@ impl WebRtcSession {
                             let source_before=crate::wayland::selection();
                             let settings_before=*settings.borrow();
                             let mut switched=None;
-                            if desktop && !crate::wayland::outputs().is_empty() {
-                                if let Some(id)=crate::wayland::requested_output(&request) {
-                                    // A legacy settings request may omit screen_id (protobuf's default is zero).
-                                    // While connector 0 is disconnected, keep applying those requests to the live source.
-                                    let connected=crate::wayland::source(id).is_some();
-                                    if !connected && (id!=0 || !crate::wayland::live_outputs()) {reject("Unknown screen");continue;}
-                                    if connected && id!=source_before.0 {
+                            if desktop {
+                                let decision=crate::wayland::resolve_output_target(
+                                    crate::wayland::live_outputs(),
+                                    !crate::wayland::outputs().is_empty(),
+                                    source_before.0,
+                                    crate::wayland::requested_output(&request),
+                                    |id|crate::wayland::source(id).is_some(),
+                                );
+                                match decision {
+                                    crate::wayland::OutputTargetDecision::KeepCurrent => {}
+                                    crate::wayland::OutputTargetDecision::Reject(reason) => {reject(reason);continue;}
+                                    crate::wayland::OutputTargetDecision::Switch(id) => {
                                         let Some(owner)=switch_owner.clone() else {continue;};
                                         let settings=settings.clone();
                                         match tokio::task::spawn_blocking(move || switch_screen(id, source_before, &owner, &settings, None)).await {
@@ -1172,7 +1193,7 @@ impl WebRtcSession {
                                 active_screen.portal.as_ref().map_or((active_screen.width, active_screen.height), |p| p.size())
                             } else { (1920, 1080) };
                             let input_size=crate::wayland::input_size(input_size);
-                            if let Some(target)=switched {
+                            if let Some((target, _manual_guard))=switched {
                                 let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(10);
                                 while crate::wayland::selection()==target && !crate::wayland::input_ready()
                                     && !crate::wayland::switch_failed() && tokio::time::Instant::now()<deadline {
@@ -1706,7 +1727,8 @@ impl WebRtcSession {
                             if crate::terminal::is_frame(&msg.data) { term.handle(&msg.data); return; }
                         }
                         if matches!(channel_name.as_str(),"CONTROL_DATA_CHANNEL"|"TEXT_DATA_CHANNEL")
-                            && (is_capture_setting_message(&msg.data) || (!crate::wayland::outputs().is_empty() && crate::wayland::requested_output(&msg.data).is_some())) {
+                            && (is_capture_setting_message(&msg.data)
+                                || ((!crate::wayland::outputs().is_empty() || crate::wayland::live_outputs()) && crate::wayland::requested_output(&msg.data).is_some())) {
                             // Back-pressure like the old inline handler instead of dropping the latest setting.
                             if capture_requests.send(msg.data.to_vec()).await.is_err() {
                                 log::warn!("Capture setting queue closed; request dropped");

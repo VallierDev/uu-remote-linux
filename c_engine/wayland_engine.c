@@ -643,6 +643,7 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         }
     }
     if(selected==output_count) goto end;
+    const uint64_t revision=outputs[selected].revision;
     width=outputs[selected].width; height=outputs[selected].height;
     if(outputs[selected].transform&1) {uint32_t t=width;width=height;height=t;}
     if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
@@ -674,7 +675,8 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         keymap_insert=symbols_close(keymap_text);
         spare_count=find_spare_codes(spare_codes,UU_TEXT_SPARE);
     }
-    selected_revision=outputs[selected].revision;
+    if(!outputs[selected].handle || outputs[selected].revision!=revision) goto end;
+    selected_revision=revision;
     initialized=1; *w=width; *h=height; result=0;
 end:
     if(result!=0) reset();
