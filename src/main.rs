@@ -1032,7 +1032,10 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; }
                         }
                         // A tool peer promoted by capture_desktop stops its desktop but keeps its tools.
-                        if desktop { for old in sessions.values() { old.demote(); } }
+                        if desktop {
+                            for old in sessions.values() { old.demote(); }
+                            input.release_desktop();
+                        }
                         if desktop && desktop_backend::headless() {
                             log::info!("Desktop connection ignored: headless mode (terminal, file transfer and port mapping remain available)");
                             continue;
@@ -1041,7 +1044,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             // Compare with this capture, not the engine: a live stream may already have refreshed it.
                             && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size!=(capture.width,capture.height));
                         if resized { log::info!("Desktop geometry changed since startup; reinitializing capture"); }
-                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland::live_hyprland()) {
+                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland::live_outputs()) {
                             match tokio::task::spawn_blocking(ScreenCapture::new).await {
                                 Ok(Ok(screen))=>{ capture=Arc::new(screen);capture.clone() },
                                 Ok(Err(error))=>{ log::warn!("Desktop connection unavailable: {error}"); continue; },
@@ -1128,17 +1131,31 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let resized = current.init_error.is_none() && current.backend == desktop_backend::DesktopBackend::X11
                         && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size != (current.width, current.height));
                     if resized { log::info!("Desktop geometry changed since this connection opened; reinitializing capture"); }
-                    let screen = if current.init_error.is_some() || resized {
+                    let live = wayland::live_outputs();
+                    let screen = if live {
+                        let takeover_input = input.clone();
+                        match tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+                            for _ in 0..3 {
+                                let plan = wayland::prepare_live()?;
+                                match takeover_input.try_takeover_desktop(|| wayland::activate_live(plan)) {
+                                    Ok(size) => return Ok(size),
+                                    Err(wayland::ActivateError::Stale) => continue,
+                                    Err(wayland::ActivateError::Failed(error)) => return Err(error),
+                                }
+                            }
+                            Err("Wayland monitor layout changed during takeover".into())
+                        }).await {
+                            Ok(Ok(size)) => { capture = Arc::new(ScreenCapture::from_wayland_live(size)); Some(capture.clone()) },
+                            Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
+                            Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
+                        }
+                    } else if current.init_error.is_some() || resized {
                         match tokio::task::spawn_blocking(ScreenCapture::new).await {
                             Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
                             Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
                         }
                     } else { None };
-                    video::warm_auto_probe(); video::check_ffmpeg_usable();
-                    input.set_controller(controller);
-                    crate::privacy_screen::set_viewer_controller(controller);
-                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     // One desktop at a time, as for a new desktop offer. Peers offered as desktops
                     // close; a promoted tool peer only stops its desktop and keeps its tools.
                     let superseded: Vec<String> = sessions.iter().filter(|(id, old)| id.as_str() != ice && old.role.is_desktop())
@@ -1147,6 +1164,11 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; } }
                         else { sessions[&id].demote(); }
                     }
+                    if !live { input.release_desktop(); }
+                    video::warm_auto_probe(); video::check_ffmpeg_usable();
+                    input.set_controller(controller);
+                    crate::privacy_screen::set_viewer_controller(controller);
+                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     if let Some(peer) = sessions.get(&ice) { peer.promote(screen); }
                 }
                 SignalingEvent::Disconnected => {

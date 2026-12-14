@@ -261,11 +261,21 @@ fn apply_rpc(rpc: &[WireField], settings: &watch::Sender<VideoSettings>, native:
     Some(out)
 }
 
+/// True for RPCs that depend on an active monitor or display geometry (CaptureSetting 2,
+/// ResolutionSetting 6); false for monitor-independent preferences (FPS 3, VideoQuality 4).
+pub fn is_display_dependent_rpc(data:&[u8])->bool {
+    let Ok(outer)=decode_wire(data) else {return false;};
+    let Some(rpc_bytes)=message(&outer,21) else {return false;};
+    let Ok(rpc)=decode_wire(rpc_bytes) else {return false;};
+    message(&rpc,2).is_some() || message(&rpc,6).is_some()
+}
+
 /// CaptureSettingResponse.errors (Error fields 1 code / 2 message, rpc_main.proto).
+/// Both CaptureSettingRequest (2) and ResolutionSettingRequest (6) answer with CaptureSettingResponse.
 pub fn rejected_request(data:&[u8],reason:&str)->Option<Vec<u8>> {
     let outer=decode_wire(data).ok()?;
     let rpc=decode_wire(message(&outer,21)?).ok()?;
-    message(&rpc,2)?;
+    if message(&rpc,2).is_none() && message(&rpc,6).is_none() {return None;}
     let mut error=Vec::new();
     put_varint(1,(-1i64) as u64,&mut error);
     put_bytes(2,reason.as_bytes(),&mut error);

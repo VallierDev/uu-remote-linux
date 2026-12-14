@@ -45,9 +45,15 @@ pub fn release_all()->i32 {
 }
 pub fn init() -> Result<(u32,u32),String> {
     let size=engine_init()?;
-    if live_hyprland() {
-        refresh_hyprland(query_hyprland()?,||{},true);
-        return source(selected()).map(|o|(o.width,o.height)).ok_or("No capturable Hyprland output".into());
+    if live_outputs() {
+        match query_live() {
+            Ok(outputs) => { refresh_live(outputs,||{},true); }
+            Err(reason) if keep_active_output() => {
+                log::warn!("Live Wayland monitor query failed ({reason}); keeping active output");
+            }
+            Err(reason) => return Err(reason.into()),
+        }
+        return source(selected()).map(|o|(o.width,o.height)).ok_or("No capturable Wayland output".into());
     }
     // The compositor registry and inventory need not enumerate outputs in the same order.
     static BINDING: std::sync::OnceLock<Result<(),String>>=std::sync::OnceLock::new();
@@ -225,9 +231,9 @@ pub fn text_probe()->Result<(),String> {
     Ok(())
 }
 
-// Opt-in single-track monitor switching: Hyprland outputs (UU_WAYLAND_MULTISCREEN) or X11 RandR
-// monitors (UU_X11_MULTISCREEN). The existing engines own capture/pointer binding; X11 crops the
-// root to the selected monitor. No compositor layout or user credentials are modified.
+// Opt-in single-track monitor switching: Hyprland/niri outputs (UU_WAYLAND_MULTISCREEN) or X11
+// RandR monitors (UU_X11_MULTISCREEN). The existing engines own capture/pointer binding; X11 crops
+// the root to the selected monitor. No compositor layout or user credentials are modified.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
     pub id:usize, pub name:String, pub width:u32, pub height:u32, pub fps:i32, pub x:i32, pub y:i32,
@@ -235,21 +241,41 @@ pub struct Output {
 }
 struct Inventory { outputs:Arc<[Output]>, x11:bool, portal:bool }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveCompositor { Hyprland, Niri }
+
 #[derive(Default)]
-struct HyprlandTopology {
+struct LiveTopology {
     outputs: Arc<[Output]>,
     connectors: Vec<String>,
+    revision: u64,
 }
 
-impl HyprlandTopology {
+fn assign_connector_ids(connectors:&mut Vec<String>, outputs:&mut [Output]) {
+    for output in outputs {
+        output.id=connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
+            connectors.push(output.name.clone());
+            connectors.len()-1
+        });
+    }
+}
+
+impl LiveTopology {
     fn assign_ids(&mut self, mut outputs:Vec<Output>)->Vec<Output> {
-        for output in &mut outputs {
-            output.id=self.connectors.iter().position(|name|name==&output.name).unwrap_or_else(|| {
-                self.connectors.push(output.name.clone());
-                self.connectors.len()-1
-            });
-        }
+        assign_connector_ids(&mut self.connectors,&mut outputs);
         outputs
+    }
+    fn set_outputs(&mut self, outputs:Vec<Output>) {
+        if *self.outputs!=outputs {
+            self.outputs=outputs.into();
+            self.revision+=1;
+        }
+    }
+    fn clear_outputs(&mut self) {
+        if !self.outputs.is_empty() {
+            self.outputs=Arc::from([]);
+            self.revision+=1;
+        }
     }
 }
 
@@ -257,64 +283,355 @@ fn selected_candidate(outputs:&[Output], id:usize)->Option<&Output> {
     outputs.iter().find(|o|o.id==id).or_else(||outputs.first())
 }
 
-fn hyprland_topology()->&'static std::sync::RwLock<HyprlandTopology> {
-    static TOPOLOGY: std::sync::OnceLock<std::sync::RwLock<HyprlandTopology>>=std::sync::OnceLock::new();
+fn live_topology()->&'static std::sync::RwLock<LiveTopology> {
+    static TOPOLOGY: std::sync::OnceLock<std::sync::RwLock<LiveTopology>>=std::sync::OnceLock::new();
     TOPOLOGY.get_or_init(Default::default)
 }
 
-pub fn live_hyprland()->bool {
-    static LIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *LIVE.get_or_init(||cfg!(all(target_os="linux",feature="wayland"))
-        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && std::env::var_os("NIRI_SOCKET").is_none()
-        && std::env::var("UU_WAYLAND_MULTISCREEN").as_deref()==Ok("1")
-        && crate::desktop_backend::detect().ok()==Some(crate::desktop_backend::DesktopBackend::Wayland))
+fn live_compositor()->Option<LiveCompositor> {
+    static LIVE:std::sync::OnceLock<Option<LiveCompositor>>=std::sync::OnceLock::new();
+    *LIVE.get_or_init(|| {
+        if !cfg!(all(target_os="linux",feature="wayland"))
+            || std::env::var("UU_WAYLAND_MULTISCREEN").as_deref()!=Ok("1")
+            || crate::desktop_backend::detect().ok()!=Some(crate::desktop_backend::DesktopBackend::Wayland) {
+            return None;
+        }
+        if std::env::var_os("NIRI_SOCKET").is_some_and(|v|!v.is_empty()) {Some(LiveCompositor::Niri)}
+        else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v|!v.is_empty()) {Some(LiveCompositor::Hyprland)}
+        else {None}
+    })
 }
 
-// hyprctl's read-only monitor query. Timeout keeps an unresponsive compositor from
+pub fn live_outputs()->bool { live_compositor().is_some() }
+
+// Compositor read-only monitor query. Bounded timeouts keep an unresponsive compositor from
 // stalling a connection or blocking an input lock. No output descriptions leave this call.
-pub fn query_hyprland()->Result<Vec<Output>,&'static str> {
+pub fn query_live()->Result<Vec<Output>,&'static str> {
+    match live_compositor() {
+        Some(LiveCompositor::Hyprland)=>query_hyprland(),
+        Some(LiveCompositor::Niri)=>query_niri(),
+        None=>Err("Live Wayland monitor query unavailable"),
+    }
+}
+
+pub const WAYLAND_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[cfg(unix)]
+fn unix_socket_exchange(
+    path:&std::path::Path,
+    request:&[u8],
+    stop_at_newline:bool,
+    budget:std::time::Duration,
+    err_connect:&'static str,
+    err_write:&'static str,
+    err_read:&'static str,
+) -> Result<Vec<u8>,&'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    struct Fd(libc::c_int);
+    impl Drop for Fd { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
+
+    let deadline=std::time::Instant::now()+budget;
+    let remaining_ms=|deadline:std::time::Instant| -> Option<libc::c_int> {
+        let left=deadline.checked_duration_since(std::time::Instant::now())?;
+        if left.is_zero() {return None;}
+        Some((left.as_millis().max(1)).min(libc::c_int::MAX as u128) as libc::c_int)
+    };
+    let wait_fd=|fd:libc::c_int, events:libc::c_short, deadline:std::time::Instant| -> bool {
+        loop {
+            let Some(timeout)=remaining_ms(deadline) else {return false;};
+            let mut pfd=libc::pollfd {fd, events, revents:0};
+            let rc=unsafe {libc::poll(&mut pfd, 1, timeout)};
+            if rc>0 {return true;}
+            if rc==0 {return false;}
+            if std::io::Error::last_os_error().kind()!=std::io::ErrorKind::Interrupted {return false;}
+        }
+    };
+
+    let bytes=path.as_os_str().as_bytes();
+    let mut addr:libc::sockaddr_un=unsafe {std::mem::zeroed()};
+    addr.sun_family=libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len()>=addr.sun_path.len() {return Err(err_connect);}
+    for (dst,&src) in addr.sun_path.iter_mut().zip(bytes.iter()) { *dst=src as libc::c_char; }
+    let offset=(&addr.sun_path as *const _ as usize)-(&addr as *const _ as usize);
+    let addr_len=(offset+bytes.len()+1) as libc::socklen_t;
+
+    #[cfg(target_os="linux")]
+    let raw=unsafe {libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)};
+    #[cfg(not(target_os="linux"))]
+    let raw=unsafe {
+        let fd=libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd>=0 {
+            let flags=libc::fcntl(fd, libc::F_GETFL);
+            if flags<0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)<0
+                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC)<0 {
+                libc::close(fd); -1
+            } else {fd}
+        } else {-1}
+    };
+    if raw<0 {return Err(err_connect);}
+    let fd=Fd(raw);
+
+    // Non-blocking connect bounded by the shared deadline. On Linux AF_UNIX, a full
+    // accept backlog returns EAGAIN immediately instead of EINPROGRESS.
+    loop {
+        if std::time::Instant::now()>=deadline {return Err(err_connect);}
+        let rc=unsafe {libc::connect(fd.0, (&addr as *const libc::sockaddr_un).cast(), addr_len)};
+        if rc==0 {break;}
+        let errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno==libc::EINTR {continue;}
+        if errno==libc::EINPROGRESS {
+            if !wait_fd(fd.0, libc::POLLOUT, deadline) {return Err(err_connect);}
+            let mut so_error:libc::c_int=0;
+            let mut len=std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if unsafe {libc::getsockopt(fd.0, libc::SOL_SOCKET, libc::SO_ERROR, (&mut so_error as *mut libc::c_int).cast(), &mut len)}!=0 || so_error!=0 {
+                return Err(err_connect);
+            }
+            break;
+        }
+        if errno==libc::EAGAIN || errno==libc::EWOULDBLOCK {
+            let Some(left)=deadline.checked_duration_since(std::time::Instant::now()) else {return Err(err_connect);};
+            if left.is_zero() {return Err(err_connect);}
+            std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+            continue;
+        }
+        return Err(err_connect);
+    }
+
+    let mut written=0;
+    while written<request.len() {
+        if std::time::Instant::now()>=deadline {return Err(err_write);}
+        #[cfg(target_os="linux")]
+        let rc=unsafe {libc::send(fd.0, request[written..].as_ptr().cast(), request.len()-written, libc::MSG_NOSIGNAL)};
+        #[cfg(not(target_os="linux"))]
+        let rc=unsafe {libc::write(fd.0, request[written..].as_ptr().cast(), request.len()-written)};
+        if rc>0 {written+=rc as usize; continue;}
+        if rc==0 {return Err(err_write);}
+        let errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno==libc::EINTR {continue;}
+        if errno==libc::EAGAIN || errno==libc::EWOULDBLOCK {
+            if !wait_fd(fd.0, libc::POLLOUT, deadline) {return Err(err_write);}
+            continue;
+        }
+        return Err(err_write);
+    }
+
+    const LIMIT:usize=512*1024;
+    let mut out=Vec::new();
+    let mut buf=[0u8;4096];
+    while out.len()<LIMIT {
+        if std::time::Instant::now()>=deadline {return Err(err_read);}
+        let want=buf.len().min(LIMIT-out.len());
+        let rc=unsafe {libc::read(fd.0, buf.as_mut_ptr().cast(), want)};
+        if rc>0 {
+            let chunk=&buf[..rc as usize];
+            if stop_at_newline {
+                if let Some(pos)=chunk.iter().position(|&b|b==b'\n') {
+                    out.extend_from_slice(&chunk[..=pos]);
+                    return Ok(out);
+                }
+            }
+            out.extend_from_slice(chunk);
+            continue;
+        }
+        if rc==0 {
+            return if stop_at_newline {Err(err_read)} else {Ok(out)};
+        }
+        let errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno==libc::EINTR {continue;}
+        if errno==libc::EAGAIN || errno==libc::EWOULDBLOCK {
+            if !wait_fd(fd.0, libc::POLLIN, deadline) {return Err(err_read);}
+            continue;
+        }
+        return Err(err_read);
+    }
+    if stop_at_newline {Err(err_read)} else {Ok(out)}
+}
+
+fn query_hyprland()->Result<Vec<Output>,&'static str> {
     #[cfg(target_os="linux")]
     {
-        use std::io::{Read,Write};
         let runtime=std::env::var_os("XDG_RUNTIME_DIR").ok_or("Missing Hyprland runtime directory")?;
         let instance=std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").ok_or("Missing Hyprland instance")?;
         let path=std::path::PathBuf::from(runtime).join("hypr").join(instance).join(".socket.sock");
-        let mut socket=std::os::unix::net::UnixStream::connect(path).map_err(|_|"Hyprland monitor socket unavailable")?;
-        let timeout=Some(std::time::Duration::from_millis(400));
-        socket.set_read_timeout(timeout).map_err(|_|"Monitor read timeout unavailable")?;
-        socket.set_write_timeout(timeout).map_err(|_|"Monitor write timeout unavailable")?;
-        socket.write_all(b"j/monitors").map_err(|_|"Hyprland monitor query failed")?;
-        let mut json=Vec::new();
-        socket.take(512*1024).read_to_end(&mut json).map_err(|_|"Hyprland monitor response unavailable")?;
+        let json=unix_socket_exchange(&path, b"j/monitors", false, WAYLAND_IPC_TIMEOUT,
+            "Hyprland monitor socket unavailable", "Hyprland monitor query failed", "Hyprland monitor response unavailable")?;
         parse_outputs(&json,&std::env::var("UU_WAYLAND_OUTPUT").unwrap_or_default())
     }
     #[cfg(not(target_os="linux"))]
     Err("Hyprland monitor socket unavailable")
 }
 
+#[cfg(unix)]
+fn query_niri_socket_with_timeout(path:&std::path::Path, preferred:&str, budget:std::time::Duration)->Result<Vec<Output>,&'static str> {
+    // Niri keeps the IPC socket open for subsequent requests; read one newline-terminated reply.
+    let line=unix_socket_exchange(path, b"\"Outputs\"\n", true, budget,
+        "Niri monitor socket unavailable", "Niri monitor query failed", "Niri monitor response unavailable")?;
+    parse_niri_ipc_response(&line,preferred,true)
+}
+
+#[cfg(unix)]
+fn query_niri_socket(path:&std::path::Path, preferred:&str)->Result<Vec<Output>,&'static str> {
+    query_niri_socket_with_timeout(path, preferred, WAYLAND_IPC_TIMEOUT)
+}
+
+fn query_niri()->Result<Vec<Output>,&'static str> {
+    #[cfg(target_os="linux")]
+    {
+        let path=std::env::var_os("NIRI_SOCKET").filter(|v|!v.is_empty()).ok_or("Missing niri socket")?;
+        query_niri_socket(std::path::Path::new(&path),&std::env::var("UU_WAYLAND_OUTPUT").unwrap_or_default())
+    }
+    #[cfg(not(target_os="linux"))]
+    Err("Niri monitor socket unavailable")
+}
+
+pub enum LivePlan {
+    Outputs { outputs:Vec<Output>, expected_revision:u64, expected_selection:(usize,u64) },
+    KeepActive { expected_revision:u64, expected_selection:(usize,u64) },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActivateError {
+    Stale,
+    Failed(String),
+}
+
+fn live_snapshot()->(u64,(usize,u64)) {
+    let state=SELECTION.lock().unwrap();
+    let topology=live_topology().read().unwrap();
+    (topology.revision,(state.id,state.generation))
+}
+
+/// Phase 1 (read-only): initializes/verifies the Wayland engine and queries live outputs once
+/// without modifying global SELECTION, LIVE_TOPOLOGY, or any existing desktop lease.
+pub fn prepare_live()->Result<LivePlan,String> {
+    engine_init()?;
+    let (expected_revision,expected_selection)=live_snapshot();
+    match query_live() {
+        Ok(outputs) if !outputs.is_empty()=>Ok(LivePlan::Outputs {outputs,expected_revision,expected_selection}),
+        Ok(_)=>Err("No capturable Wayland output".into()),
+        Err(reason) if output_valid_for(selected())=>{
+            log::warn!("Live Wayland monitor query failed ({reason}); keeping active output");
+            Ok(LivePlan::KeepActive {expected_revision,expected_selection})
+        }
+        Err(reason)=>Err(reason.into()),
+    }
+}
+
+fn try_activate_topology(
+    state:&mut Selection,
+    topology:&mut LiveTopology,
+    mut outputs:Vec<Output>,
+    binding_valid:bool,
+    expected_revision:u64,
+    expected_selection:(usize,u64),
+    mut bind:impl FnMut(&Output)->Result<(),String>,
+)->Result<(u32,u32),ActivateError> {
+    if topology.revision!=expected_revision || (state.id,state.generation)!=expected_selection {
+        return Err(ActivateError::Stale);
+    }
+    let mut next_connectors=topology.connectors.clone();
+    assign_connector_ids(&mut next_connectors,&mut outputs);
+    let previous=topology.outputs.iter().find(|o|o.id==state.id);
+    let candidate=selected_candidate(&outputs,state.id);
+    // Reuse an already-valid unchanged binding so takeover neither forces redundant Wayland
+    // roundtrips nor falls back to another monitor on a transient rebind error.
+    if binding_valid && !state.unavailable && previous==candidate {
+        if let Some(target)=candidate.cloned() {
+            state.begin(target.id);
+            topology.connectors=next_connectors;
+            topology.set_outputs(outputs);
+            log::info!("Wayland desktop source reused: screens={} source={}",topology.outputs.len(),state.id);
+            return Ok((target.width,target.height));
+        }
+    }
+    let target=candidate.into_iter().chain(outputs.iter().filter(|o|Some(*o)!=candidate))
+        .find(|o|bind(o).is_ok())
+        .cloned();
+    let Some(target)=target else {
+        // Leave state and topology untouched so an existing active desktop stays intact.
+        return Err(ActivateError::Failed("No capturable Wayland output".into()));
+    };
+    state.begin(target.id);
+    topology.connectors=next_connectors;
+    topology.set_outputs(outputs);
+    log::info!("Wayland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
+    Ok((target.width,target.height))
+}
+
+/// Phase 2 (commit): run under `InputInjector::try_takeover_desktop`. Mutates global state only
+/// when the snapshot is still fresh and binding succeeds; on failure leaves SELECTION,
+/// LIVE_TOPOLOGY, and C state untouched.
+pub fn activate_live(plan:LivePlan)->Result<(u32,u32),ActivateError> {
+    match plan {
+        LivePlan::Outputs {outputs,expected_revision,expected_selection}=>{
+            let mut state=SELECTION.lock().unwrap();
+            let mut topology=live_topology().write().unwrap();
+            #[cfg(all(target_os="linux",feature="wayland"))]
+            let binding_valid=unsafe {uu_wl_output_valid() > 0};
+            #[cfg(not(all(target_os="linux",feature="wayland")))]
+            let binding_valid=false;
+            try_activate_topology(&mut state,&mut topology,outputs,binding_valid,expected_revision,expected_selection,bind_wayland)
+        }
+        LivePlan::KeepActive {expected_revision,expected_selection}=>{
+            let mut state=SELECTION.lock().unwrap();
+            let topology=live_topology().read().unwrap();
+            if topology.revision!=expected_revision || (state.id,state.generation)!=expected_selection {
+                return Err(ActivateError::Stale);
+            }
+            if state.unavailable {return Err(ActivateError::Failed("No capturable Wayland output".into()));}
+            let Some(output)=topology.outputs.iter().find(|o|o.id==state.id) else {
+                return Err(ActivateError::Failed("No capturable Wayland output".into()));
+            };
+            #[cfg(all(target_os="linux",feature="wayland"))]
+            let valid=unsafe {uu_wl_output_valid() > 0};
+            #[cfg(not(all(target_os="linux",feature="wayland")))]
+            let valid=false;
+            if !valid {return Err(ActivateError::Failed("No capturable Wayland output".into()));}
+            let (id,size)=(state.id,(output.width,output.height));
+            state.begin(id);
+            Ok(size)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyChange { Unchanged, Screens, Source { reset_resolution:bool } }
 
-pub(crate) const HYPRLAND_MONITOR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const WAYLAND_MONITOR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const WAYLAND_CAPTURE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 static OUTPUTS: std::sync::OnceLock<Inventory> = std::sync::OnceLock::new();
 type SettingsSender = tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>;
 #[derive(Default)]
 struct Selection {
-    id:usize, generation:u64, presented:Option<u64>, failed:bool, unavailable:bool,
+    id:usize, generation:u64, presented:Option<u64>, failed:bool, failed_at:Option<std::time::Instant>,
+    manual_switch:bool, unavailable:bool,
     portal_settings:Option<std::sync::Weak<SettingsSender>>
 }
 impl Selection {
     fn begin(&mut self,id:usize) {
-        self.id=id; self.generation+=1; self.presented=None; self.failed=false; self.unavailable=false;
+        self.id=id; self.generation+=1; self.presented=None; self.failed=false;
+        self.failed_at=None; self.manual_switch=false; self.unavailable=false;
     }
     fn suspend(&mut self) {
         self.begin(self.id);
         self.unavailable=true;
     }
     fn sent(&mut self,id:usize,generation:u64) {
-        if !self.unavailable && (self.id,self.generation)==(id,generation) {self.presented=Some(generation);}
+        if !self.unavailable && (self.id,self.generation)==(id,generation) {
+            self.presented=Some(generation); self.failed=false; self.failed_at=None;
+        }
+    }
+    fn mark_failed(&mut self,id:usize,generation:u64,live:bool,now:std::time::Instant) {
+        if (self.id,self.generation)==(id,generation) {
+            self.failed=true;
+            self.failed_at.get_or_insert(now);
+            if live {self.presented=None;}
+        }
+    }
+    fn should_retry_failed(&self,now:std::time::Instant,backoff:std::time::Duration)->bool {
+        self.failed && !self.manual_switch
+            && self.failed_at.is_some_and(|at|now.saturating_duration_since(at)>=backoff)
     }
     fn ready(&self)->bool {self.presented==Some(self.generation)}
     fn sync_portal(&mut self,id:usize) {
@@ -333,7 +650,9 @@ impl Selection {
         }
     }
 }
-static SELECTION:std::sync::Mutex<Selection>=std::sync::Mutex::new(Selection {id:0,generation:0,presented:None,failed:false,unavailable:false,portal_settings:None});
+static SELECTION:std::sync::Mutex<Selection>=std::sync::Mutex::new(Selection {
+    id:0,generation:0,presented:None,failed:false,failed_at:None,manual_switch:false,unavailable:false,portal_settings:None
+});
 fn inventory() -> &'static Inventory {
     OUTPUTS.get_or_init(|| {
         let backend=crate::desktop_backend::detect().ok();
@@ -346,23 +665,21 @@ fn inventory() -> &'static Inventory {
             let outputs=portal_outputs();
             return Inventory {portal:!outputs.is_empty(),outputs:outputs.into(),x11:false};
         }
-        if live_hyprland() || !cfg!(all(target_os="linux",feature="wayland"))
+        if live_outputs() || !cfg!(all(target_os="linux",feature="wayland"))
             || std::env::var("UU_WAYLAND_MULTISCREEN").ok().as_deref()!=Some("1")
             || backend!=Some(crate::desktop_backend::DesktopBackend::Wayland) {return Inventory {outputs:Arc::from([]),x11:false,portal:false};}
-        let niri=std::env::var_os("NIRI_SOCKET").is_some();
-        let output=if niri {std::process::Command::new("niri").args(["msg","--json","outputs"]).output()}
-            else {std::process::Command::new("hyprctl").args(["monitors","-j"]).output()};
+        let output=std::process::Command::new("hyprctl").args(["monitors","-j"]).output();
         let result=output.map_err(|_|"monitor command unavailable").and_then(|output| {
             if !output.status.success() {return Err("monitor command failed");}
             let preferred=std::env::var("UU_WAYLAND_OUTPUT").unwrap_or_default();
-            if niri {parse_niri_outputs(&output.stdout,&preferred)} else {parse_wayland_outputs(&output.stdout,&preferred,false)}
+            parse_wayland_outputs(&output.stdout,&preferred,false)
         });
         let outputs=match result {Ok(outputs)=>outputs,Err(reason)=>{log::warn!("Wayland multi-screen disabled: {}",reason);Vec::new()}};
         Inventory {outputs:outputs.into(),x11:false,portal:false}
     })
 }
 pub fn outputs() -> Arc<[Output]> {
-    if live_hyprland() {return hyprland_topology().read().unwrap().outputs.clone();}
+    if live_outputs() {return live_topology().read().unwrap().outputs.clone();}
     inventory().outputs.clone()
 }
 /// GNOME portal grants one monitor per consent (multi-select is refused), so each monitor
@@ -446,19 +763,46 @@ fn parse_x11_monitors(text:&str,preferred:&str,fps:i32)->Result<Vec<Output>,&'st
     number_outputs(&mut outputs);
     Ok(outputs)
 }
-fn parse_niri_outputs(json:&[u8],preferred:&str)->Result<Vec<Output>,&'static str> {
+fn parse_niri_ipc_response(json:&[u8],preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
+    let reply=serde_json::from_slice::<serde_json::Value>(json).map_err(|_|"Invalid niri response")?;
+    let outputs=reply.get("Ok")
+        .and_then(|ok|ok.get("Outputs"))
+        .and_then(|outputs|outputs.as_object())
+        .ok_or("Niri monitor query rejected")?;
+    parse_niri_outputs_map(outputs,preferred,live)
+}
+#[cfg(test)]
+fn parse_niri_outputs(json:&[u8],preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
     let inventory=serde_json::from_slice::<serde_json::Map<String,serde_json::Value>>(json).map_err(|_|"Invalid niri inventory")?;
-    let monitors:Vec<_>=inventory.values().filter_map(|m| {
+    parse_niri_outputs_map(&inventory,preferred,live)
+}
+fn parse_niri_outputs_map(inventory:&serde_json::Map<String,serde_json::Value>,preferred:&str,live:bool)->Result<Vec<Output>,&'static str> {
+    let mut seen=std::collections::HashSet::new();
+    let mut outputs:Vec<Output>=inventory.values().filter_map(|m| {
         let logical=m["logical"].as_object()?;
         let mode=m["modes"].as_array()?.get(usize::try_from(m["current_mode"].as_u64()?).ok()?)?;
-        let transform=logical.get("transform")?.as_str()?;
-        if !matches!(transform,"Normal"|"90"|"180"|"270") {return None;}
-        let (w,h)=(mode["width"].as_u64()?,mode["height"].as_u64()?);
-        let (w,h)=if matches!(transform,"90"|"270") {(h,w)} else {(w,h)};
-        Some(serde_json::json!({"name":m["name"],"width":w,"height":h,"transform":0,
-            "refreshRate":mode["refresh_rate"].as_f64()?/1000.0}))
+        let transform=match logical.get("transform")?.as_str()? {
+            "Normal"=>0, "90"=>1, "180"=>2, "270"=>3, _=>return None,
+        };
+        let name=m["name"].as_str()?;
+        let width=u32::try_from(mode["width"].as_u64()?).ok()?;
+        let height=u32::try_from(mode["height"].as_u64()?).ok()?;
+        if name.is_empty() || name.len()>127 || name.contains('\0')
+            || width<2 || height<2 || width>16384 || height>16384 || u64::from(width)*u64::from(height)*4>256*1024*1024 {return None;}
+        let (width,height)=if transform&1!=0 {(height,width)} else {(width,height)};
+        let scale=logical.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0);
+        if !(0.25..=16.0).contains(&scale) || !seen.insert(name.to_owned()) {return None;}
+        let x=logical.get("x").and_then(|v|v.as_i64()).and_then(|v|i32::try_from(v).ok()).unwrap_or_default();
+        let y=logical.get("y").and_then(|v|v.as_i64()).and_then(|v|i32::try_from(v).ok()).unwrap_or_default();
+        let refresh=mode["refresh_rate"].as_f64()? / 1000.0;
+        if !refresh.is_finite() {return None;}
+        Some(Output {name:name.into(),width,height,fps:refresh.round().clamp(1.0,240.0) as i32,x,y,scale,transform,..Default::default()})
     }).collect();
-    parse_wayland_outputs(&serde_json::to_vec(&monitors).map_err(|_|"Invalid niri inventory")?,preferred,false)
+    outputs.sort_by(|a,b|(a.name!=preferred,&a.name).cmp(&(b.name!=preferred,&b.name)));
+    outputs.truncate(16);
+    if !live && (outputs.is_empty() || (!preferred.is_empty() && outputs[0].name!=preferred)) {return Err("No capturable preferred output");}
+    number_outputs(&mut outputs);
+    Ok(outputs)
 }
 fn number_outputs(outputs:&mut [Output]) {
     for (id, output) in outputs.iter_mut().enumerate() {output.id=id;}
@@ -495,46 +839,134 @@ fn parse_wayland_outputs(json:&[u8],preferred:&str,hyprland:bool)->Result<Vec<Ou
     number_outputs(&mut outputs);
     Ok(outputs)
 }
-pub fn refresh_hyprland(outputs:Vec<Output>,release_input:impl FnOnce(),force:bool)->TopologyChange {
-    // The caller holds the desktop input owner's lock during a live transition.
-    let mut state=SELECTION.lock().unwrap();
-    let mut topology=hyprland_topology().write().unwrap();
+fn refresh_topology_at(
+    state:&mut Selection,
+    topology:&mut LiveTopology,
+    outputs:Vec<Output>,
+    binding_valid:bool,
+    release_input:impl FnOnce(),
+    mut bind:impl FnMut(&Output)->Result<(),String>,
+    force:bool,
+    now:std::time::Instant,
+)->TopologyChange {
     let outputs=topology.assign_ids(outputs);
     let previous=topology.outputs.iter().find(|o|o.id==state.id);
     let candidate=selected_candidate(&outputs,state.id);
-    #[cfg(all(target_os="linux",feature="wayland"))]
-    let binding_valid=unsafe {uu_wl_output_valid()}!=0;
-    #[cfg(not(all(target_os="linux",feature="wayland")))]
-    let binding_valid=false;
-    let changed=force || previous!=candidate || !binding_valid || state.unavailable;
-    if !changed {
+    let topology_changed=force || previous!=candidate || !binding_valid || state.unavailable;
+    if !topology_changed {
+        if state.should_retry_failed(now,WAYLAND_CAPTURE_RETRY_BACKOFF) {
+            // Capture/encoder failure on an unchanged valid monitor retries the same source
+            // without switching to another output.
+            release_input();
+            let id=state.id;
+            state.begin(id);
+            topology.set_outputs(outputs);
+            log::info!("Wayland desktop capture retry: screens={} source={}",topology.outputs.len(),state.id);
+            return TopologyChange::Source {reset_resolution:false};
+        }
         if *topology.outputs==outputs {return TopologyChange::Unchanged;}
-        topology.outputs=outputs.into();
-        log::info!("Hyprland monitor list updated: screens={}",topology.outputs.len());
+        topology.set_outputs(outputs);
+        log::info!("Wayland monitor list updated: screens={}",topology.outputs.len());
         return TopologyChange::Screens;
     }
     if state.unavailable && candidate.is_none() {return TopologyChange::Unchanged;}
     release_input();
     let target=candidate.into_iter().chain(outputs.iter().filter(|o|Some(*o)!=candidate))
-        .find(|o|bind_wayland(o).is_ok());
+        .find(|o|bind(o).is_ok());
     let frame_size=|o:&Output|(o.id,o.width,o.height);
     let reset_resolution=previous.map(frame_size)!=target.map(frame_size);
     if let Some(target)=target {
         state.begin(target.id);
-        topology.outputs=outputs.into();
-        log::info!("Hyprland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
+        topology.set_outputs(outputs);
+        log::info!("Wayland desktop source updated: screens={} source={}",topology.outputs.len(),state.id);
     } else {
         if state.unavailable {return TopologyChange::Unchanged;}
         state.suspend();
-        topology.outputs=Arc::from([]);
-        log::info!("Hyprland desktop paused: no capturable monitor");
+        topology.clear_outputs();
+        log::info!("Wayland desktop paused: no capturable monitor");
     }
     TopologyChange::Source {reset_resolution}
 }
+fn recover_or_suspend_without_query_at(
+    state:&mut Selection,
+    topology:&mut LiveTopology,
+    binding_valid:bool,
+    release_input:impl FnOnce(),
+    now:std::time::Instant,
+)->TopologyChange {
+    if state.unavailable {return TopologyChange::Unchanged;}
+    if !binding_valid {
+        release_input();
+        state.suspend();
+        topology.clear_outputs();
+        log::info!("Wayland desktop paused: active monitor lost while compositor query unavailable");
+        return TopologyChange::Source {reset_resolution:true};
+    }
+    if state.should_retry_failed(now,WAYLAND_CAPTURE_RETRY_BACKOFF) && topology.outputs.iter().any(|o|o.id==state.id) {
+        release_input();
+        let id=state.id;
+        state.begin(id);
+        log::info!("Wayland desktop capture retry on cached output: source={}",state.id);
+        return TopologyChange::Source {reset_resolution:false};
+    }
+    TopologyChange::Unchanged
+}
+pub fn refresh_live(outputs:Vec<Output>,release_input:impl FnOnce(),force:bool)->TopologyChange {
+    // The caller holds the desktop input owner's lock during a live transition.
+    let mut state=SELECTION.lock().unwrap();
+    let mut topology=live_topology().write().unwrap();
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    let binding_valid=unsafe {uu_wl_output_valid() > 0};
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    let binding_valid=false;
+    refresh_topology_at(&mut state,&mut topology,outputs,binding_valid,release_input,bind_wayland,force,std::time::Instant::now())
+}
+/// Called when a live compositor IPC query fails: immediately release held input and suspend if
+/// the native output binding is gone; if the binding is still valid and capture failed, retry on
+/// the cached output after the failure backoff.
+pub fn recover_or_invalidate_live(release_input:impl FnOnce())->TopologyChange {
+    let mut state=SELECTION.lock().unwrap();
+    let mut topology=live_topology().write().unwrap();
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    let binding_valid=unsafe {uu_wl_output_valid() > 0};
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    let binding_valid=false;
+    recover_or_suspend_without_query_at(&mut state,&mut topology,binding_valid,release_input,std::time::Instant::now())
+}
+pub fn output_valid_for(id:usize)->bool {
+    if !live_outputs() || selected()!=id || source(id).is_none() {return false;}
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    { unsafe {uu_wl_output_valid() > 0} }
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    { false }
+}
+fn keep_active_output()->bool {
+    let mut state=SELECTION.lock().unwrap();
+    if state.unavailable || source(state.id).is_none() {return false;}
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    let valid=unsafe {uu_wl_output_valid() > 0};
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    let valid=false;
+    if !valid {return false;}
+    let id=state.id;
+    state.begin(id);
+    true
+}
 pub fn selection()->(usize,u64) {let s=SELECTION.lock().unwrap();(s.id,s.generation)}
 pub fn selected()->usize {selection().0}
+#[cfg(any(test, feature="inproc-av"))]
+pub(crate) fn check_live_capture_source(expected:Option<(usize,u64)>, current:(usize,u64))->Result<(),String> {
+    if expected.is_some_and(|exp|exp!=current) {
+        return Err("Wayland capture source changed".into());
+    }
+    Ok(())
+}
+#[cfg(feature="inproc-av")]
+pub fn ensure_live_capture_source(expected:Option<(usize,u64)>)->Result<(),String> {
+    check_live_capture_source(expected, selection())
+}
 pub fn advertised_sources()->(Arc<[Output]>,usize) {
-    if live_hyprland() {
+    if live_outputs() {
         let state=SELECTION.lock().unwrap();
         return (outputs(),state.id);
     }
@@ -571,12 +1003,25 @@ fn test_outputs()->&'static std::sync::Mutex<Option<&'static [Output]>> {
 pub fn sync_native(display:&str,source_id:usize,connection:(u32,u32))->(u32,u32) {
     if display.starts_with("wayland:") || (!display.starts_with("kms:") && x11_multiscreen()) {source_size(source_id,connection)} else {connection}
 }
-pub fn input_ready()->bool {(!live_hyprland() && outputs().is_empty()) || SELECTION.lock().unwrap().ready()}
+pub fn input_ready()->bool {(!live_outputs() && outputs().is_empty()) || SELECTION.lock().unwrap().ready()}
 pub fn switch_failed()->bool {SELECTION.lock().unwrap().failed}
 pub fn presented(id:usize,generation:u64) {SELECTION.lock().unwrap().sent(id,generation);}
 pub fn failed(id:usize,generation:u64) {
-    let mut state=SELECTION.lock().unwrap();
-    if (state.id,state.generation)==(id,generation) {state.failed=true;if live_hyprland() {state.presented=None;}}
+    SELECTION.lock().unwrap().mark_failed(id,generation,live_outputs(),std::time::Instant::now());
+}
+/// Suppresses automatic failed-capture retries while a viewer-initiated switch waits for its
+/// first frame or executes rollback, preventing generation races with `switch_screen`.
+pub struct ManualSwitchGuard((usize,u64));
+impl Drop for ManualSwitchGuard {
+    fn drop(&mut self) {
+        let mut state=SELECTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (state.id,state.generation)==self.0 {state.manual_switch=false;}
+    }
+}
+pub fn hold_manual_switch(target:(usize,u64))->ManualSwitchGuard {
+    let mut state=SELECTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (state.id,state.generation)==target {state.manual_switch=true;}
+    ManualSwitchGuard(target)
 }
 pub fn bind_portal_settings(settings:&std::sync::Arc<SettingsSender>) {
     let mut state=SELECTION.lock().unwrap();
@@ -627,7 +1072,7 @@ fn bind_wayland(output:&Output)->Result<(),String> {
     {
         let name=std::ffi::CString::new(output.name.as_str()).map_err(|_|"Invalid output name")?;
         let status=unsafe {
-            if live_hyprland() {uu_wl_select_output_scaled(name.as_ptr(),output.width,output.height,output.scale)}
+            if live_outputs() {uu_wl_select_output_scaled(name.as_ptr(),output.width,output.height,output.scale)}
             else {uu_wl_select_output(name.as_ptr(),output.width,output.height)}
         };
         if status==0 {Ok(())} else {Err("Wayland output switch failed".into())}
@@ -636,27 +1081,119 @@ fn bind_wayland(output:&Output)->Result<(),String> {
     {let _=output;Err("Wayland output switching unavailable".into())}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedOutput {
+    /// CaptureSettingRequest omitted field 4 (proto3 default 0, or legacy settings-only request).
+    Omitted,
+    /// Explicit screen id from CaptureSettingRequest field 4 >= 0 or SimpleAction 8 {"screen_id": id}.
+    Explicit(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RejectReason {
+    NoCapturableOutput,
+    UnknownScreen,
+}
+impl RejectReason {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoCapturableOutput => crate::i18n::s("当前没有可采集的 Wayland 显示器", "No capturable Wayland output"),
+            Self::UnknownScreen => crate::i18n::s("未知显示器", "Unknown screen"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputTargetDecision {
+    KeepCurrent,
+    Switch(usize),
+    Reject(RejectReason),
+}
+
+pub(crate) fn resolve_output_target(
+    live:bool,
+    has_outputs:bool,
+    display_dependent:bool,
+    current_id:usize,
+    requested:Option<RequestedOutput>,
+    connected:impl FnOnce(usize)->bool,
+) -> OutputTargetDecision {
+    if !has_outputs {
+        return if live && (display_dependent || requested.is_some()) {
+            OutputTargetDecision::Reject(RejectReason::NoCapturableOutput)
+        } else {
+            OutputTargetDecision::KeepCurrent
+        };
+    }
+    let Some(target)=requested else {return OutputTargetDecision::KeepCurrent;};
+    let id=match target {
+        RequestedOutput::Omitted => 0,
+        RequestedOutput::Explicit(id) => id,
+    };
+    if connected(id) {
+        if id!=current_id {OutputTargetDecision::Switch(id)} else {OutputTargetDecision::KeepCurrent}
+    } else if live && target==RequestedOutput::Omitted {
+        // A legacy settings request may omit screen_id (protobuf's default is zero).
+        // While connector 0 is disconnected, keep applying those requests to the live source.
+        OutputTargetDecision::KeepCurrent
+    } else {
+        OutputTargetDecision::Reject(RejectReason::UnknownScreen)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveApplyRejection {
+    NoCapturableOutput,
+    SourceChanged,
+}
+impl LiveApplyRejection {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoCapturableOutput => RejectReason::NoCapturableOutput.message(),
+            Self::SourceChanged => crate::i18n::s("切屏时桌面来源已变更", "Desktop source changed during the switch"),
+        }
+    }
+}
+
+/// Re-validates the active live monitor inside the desktop owner lock right before applying a
+/// display-dependent capture-setting RPC, preventing concurrent hotplug from retargeting it.
+pub(crate) fn validate_live_apply(
+    live:bool,
+    display_dependent:bool,
+    expected:(usize,u64),
+    current:(usize,u64),
+    current_output:Option<(u32,u32)>,
+) -> Result<Option<(u32,u32)>, LiveApplyRejection> {
+    if !live || !display_dependent { return Ok(None); }
+    let Some(size)=current_output else { return Err(LiveApplyRejection::NoCapturableOutput); };
+    if current!=expected { return Err(LiveApplyRejection::SourceChanged); }
+    Ok(Some(size))
+}
+
 /// CaptureSettingRequest.screen_id is field 4 (rpc_main.proto); official desktop
 /// activation also uses SimpleAction 8 {"screen_id":id}. Reference: openuuyc main
 /// a87b8e7, stream_control/wire.rs and publisher/displays.rs (Windows S456070).
 /// https://github.com/djkcyl/openuuyc/tree/a87b8e772c238e542215ab039f1b1d2ca4a9ef46/src/features/stream_control
 /// Official phone acceptance on Hyprland: field 4 selected each advertised id;
 /// current-source settings used the signed value -1.
-pub fn requested_output(data:&[u8]) -> Option<usize> {
+pub fn requested_output(data:&[u8]) -> Option<RequestedOutput> {
     use crate::protocol::{decode_wire,WireValue};
     let outer=decode_wire(data).ok()?;
     fn bytes<'a>(fields:&[crate::protocol::WireField<'a>],n:u32)->Option<&'a [u8]> {fields.iter().find_map(|f|match f.value {WireValue::Bytes(b) if f.number==n=>Some(b),_=>None})}
     if let Some(rpc)=bytes(&outer,21) {
         let rpc=decode_wire(rpc).ok()?;
         let request=decode_wire(bytes(&rpc,2)?).ok()?;
-        let id=request.iter().find_map(|f|match f.value {WireValue::Varint(v) if f.number==4=>Some(v as i64),_=>None}).unwrap_or(0);
-        return usize::try_from(id).ok();
+        let field=request.iter().find_map(|f|match f.value {WireValue::Varint(v) if f.number==4=>Some(v as i64),_=>None});
+        return match field {
+            None => Some(RequestedOutput::Omitted),
+            Some(id) => usize::try_from(id).ok().map(RequestedOutput::Explicit),
+        };
     }
     let action=decode_wire(bytes(&outer,3)?).ok()?;
     let kind=action.iter().find_map(|f|match f.value {WireValue::Varint(v) if f.number==1=>Some(v),_=>None})?;
     if kind!=8 {return None;}
     let args:serde_json::Value=serde_json::from_slice(bytes(&action,2)?).ok()?;
-    usize::try_from(args["screen_id"].as_i64()?).ok()
+    usize::try_from(args["screen_id"].as_i64()?).ok().map(RequestedOutput::Explicit)
 }
 
 #[cfg(test)]
@@ -666,17 +1203,89 @@ mod monitor_switch_tests {
     fn capture_setting_screen_zero_and_signed_current_target() {
         // Message.rpc_request(21), RpcRequest.capture_setting(2), screen_id(4).
         let request=|payload:&[u8]| {let mut rpc=vec![18,payload.len() as u8];rpc.extend(payload);crate::initialization::envelope(1,2,21,&rpc)};
-        assert_eq!(requested_output(&request(&[32,1])),Some(1));
-        assert_eq!(requested_output(&request(&[])),Some(0));
+        assert_eq!(requested_output(&request(&[32,1])),Some(RequestedOutput::Explicit(1)));
+        assert_eq!(requested_output(&request(&[32,0])),Some(RequestedOutput::Explicit(0)));
+        assert_eq!(requested_output(&request(&[])),Some(RequestedOutput::Omitted));
         assert_eq!(requested_output(&request(&[32,255,255,255,255,255,255,255,255,255,1])),None);
         assert_eq!(requested_output(b"not protobuf"),None);
     }
     #[test]
     fn only_explicit_desktop_restart_selects_an_output() {
         let request=|action:u8,args:&str| {let mut sa=vec![8,action,18,args.len() as u8];sa.extend(args.bytes());crate::initialization::envelope(1,2,3,&sa)};
-        assert_eq!(requested_output(&request(8,r#"{"screen_id":1}"#)),Some(1));
+        assert_eq!(requested_output(&request(8,r#"{"screen_id":1}"#)),Some(RequestedOutput::Explicit(1)));
+        assert_eq!(requested_output(&request(8,r#"{"screen_id":0}"#)),Some(RequestedOutput::Explicit(0)));
         assert_eq!(requested_output(&request(8,r#"{"screen_id":-1}"#)),None);
         assert_eq!(requested_output(&request(7,r#"{"screen_id":1}"#)),None);
+    }
+    #[test]
+    fn resolve_output_target_distinguishes_omitted_explicit_and_suspended() {
+        // Non-live single-screen keeps default behavior.
+        assert_eq!(resolve_output_target(false,false,true,0,Some(RequestedOutput::Omitted),|_|false),OutputTargetDecision::KeepCurrent);
+        // Live suspended topology rejects display-dependent and explicit-screen requests,
+        // while allowing monitor-independent FPS/Quality RPCs (display_dependent=false, requested=None).
+        assert_eq!(resolve_output_target(true,false,false,1,None,|_|false),OutputTargetDecision::KeepCurrent);
+        for req in [None, Some(RequestedOutput::Omitted), Some(RequestedOutput::Explicit(0)), Some(RequestedOutput::Explicit(1))] {
+            assert_eq!(resolve_output_target(true,false,true,1,req,|_|false),OutputTargetDecision::Reject(RejectReason::NoCapturableOutput));
+        }
+        assert_eq!(resolve_output_target(true,false,false,1,Some(RequestedOutput::Explicit(0)),|_|false),
+            OutputTargetDecision::Reject(RejectReason::NoCapturableOutput));
+        // Live with connector 0 connected: both Omitted (proto3 default 0) and Explicit(0) switch back to 0.
+        assert_eq!(resolve_output_target(true,true,true,1,Some(RequestedOutput::Omitted),|id|id<=1),OutputTargetDecision::Switch(0));
+        assert_eq!(resolve_output_target(true,true,true,1,Some(RequestedOutput::Explicit(0)),|id|id<=1),OutputTargetDecision::Switch(0));
+        assert_eq!(resolve_output_target(true,true,true,1,None,|id|id<=1),OutputTargetDecision::KeepCurrent);
+        // Live with connector 0 disconnected: Omitted stays on current screen 1, but Explicit(0) is rejected.
+        assert_eq!(resolve_output_target(true,true,true,1,Some(RequestedOutput::Omitted),|id|id==1),OutputTargetDecision::KeepCurrent);
+        assert_eq!(resolve_output_target(true,true,true,1,Some(RequestedOutput::Explicit(0)),|id|id==1),OutputTargetDecision::Reject(RejectReason::UnknownScreen));
+        assert_eq!(resolve_output_target(true,true,true,1,Some(RequestedOutput::Explicit(2)),|id|id==1),OutputTargetDecision::Reject(RejectReason::UnknownScreen));
+        // Static multi-screen rejects disconnected connector 0 regardless of field presence.
+        assert_eq!(resolve_output_target(false,true,true,1,Some(RequestedOutput::Omitted),|id|id==1),OutputTargetDecision::Reject(RejectReason::UnknownScreen));
+        assert_eq!(resolve_output_target(false,true,true,1,Some(RequestedOutput::Explicit(0)),|id|id==1),OutputTargetDecision::Reject(RejectReason::UnknownScreen));
+    }
+    #[test]
+    fn suspended_capture_rpcs_always_generate_a_response() {
+        let wrap_rpc=|field:u8, payload:&[u8]| {
+            let mut rpc=vec![10,2,8,99]; // header { request_id: 99 }
+            rpc.push((field<<3)|2);
+            rpc.push(payload.len() as u8);
+            rpc.extend(payload);
+            crate::initialization::envelope(1,2,21,&rpc)
+        };
+        let (tx,rx)=tokio::sync::watch::channel(crate::capture_setting::VideoSettings::default());
+        // RPC 2 (CaptureSetting) and RPC 6 (Resolution): display-dependent -> rejected with error response.
+        for (field, payload) in [(2u8, &[32u8, 0][..]), (6u8, &[8u8, 128, 10, 16, 208, 5][..])] {
+            let req=wrap_rpc(field, payload);
+            assert!(crate::capture_setting::is_display_dependent_rpc(&req));
+            let decision=resolve_output_target(true, false, true, 0, requested_output(&req), |_|false);
+            let OutputTargetDecision::Reject(reason)=decision else { panic!("expected reject for RPC {field}"); };
+            let response=crate::capture_setting::rejected_request(&req, reason.message());
+            assert!(response.is_some(), "suspended RPC {field} must generate a response");
+        }
+        // RPC 3 (FPS) and RPC 4 (Quality): monitor-independent -> kept, persisted, and answered with normal response.
+        for (field, payload) in [(3u8, &[8u8, 1][..]), (4u8, &[8u8, 4][..])] {
+            let req=wrap_rpc(field, payload);
+            assert!(!crate::capture_setting::is_display_dependent_rpc(&req));
+            assert_eq!(resolve_output_target(true, false, false, 0, requested_output(&req), |_|false), OutputTargetDecision::KeepCurrent);
+            let outer=crate::protocol::decode_wire(&req).unwrap();
+            let rpc_bytes=outer.iter().find_map(|f| match (f.number, &f.value) { (21, crate::protocol::WireValue::Bytes(b))=>Some(*b), _=>None }).unwrap();
+            let rpc_fields=crate::protocol::decode_wire(rpc_bytes).unwrap();
+            let response=crate::capture_setting::handle_rpc(&rpc_fields, &tx, (1920, 1080));
+            assert!(response.is_some(), "suspended RPC {field} must generate a response");
+        }
+        assert_eq!(rx.borrow().fps, 30);
+        assert_eq!(rx.borrow().quality, 4);
+    }
+    #[test]
+    fn explicit_screen_request_rejects_generation_change_before_apply() {
+        // Matching generation returns fresh live output size.
+        assert_eq!(validate_live_apply(true, true, (0, 2), (0, 2), Some((2560, 1440))), Ok(Some((2560, 1440))));
+        // Concurrent hotplug changed active monitor/generation between check and apply -> rejected.
+        assert_eq!(validate_live_apply(true, true, (0, 2), (1, 3), Some((1920, 1080))), Err(LiveApplyRejection::SourceChanged));
+        assert_eq!(validate_live_apply(true, true, (0, 2), (0, 3), Some((2560, 1440))), Err(LiveApplyRejection::SourceChanged));
+        // Topology became suspended before apply -> rejected.
+        assert_eq!(validate_live_apply(true, true, (0, 2), (0, 3), None), Err(LiveApplyRejection::NoCapturableOutput));
+        // Monitor-independent RPCs (FPS/quality) and non-live sessions bypass display validation.
+        assert_eq!(validate_live_apply(true, false, (0, 2), (1, 3), None), Ok(None));
+        assert_eq!(validate_live_apply(false, true, (0, 2), (1, 3), None), Ok(None));
     }
 }
 
@@ -747,12 +1356,499 @@ mod selection_regressions {
     }
     #[test]
     fn niri_inventory_uses_active_mode_and_rotated_pixel_size() {
-        let json=br#"{"one":{"name":"DP-1","modes":[{"width":2240,"height":1400,"refresh_rate":60000}],"current_mode":0,"logical":{"transform":"90"}},
+        let json=br#"{"one":{"name":"DP-1","modes":[{"width":2240,"height":1400,"refresh_rate":60000}],"current_mode":0,"logical":{"x":10,"y":20,"scale":1.25,"transform":"90"}},
+          "upside_down":{"name":"HDMI-1","modes":[{"width":1920,"height":1080,"refresh_rate":143998}],"current_mode":0,"logical":{"transform":"180"}},
+          "flipped":{"name":"DP-9","modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"current_mode":0,"logical":{"transform":"Flipped"}},
           "off":{"name":"off","modes":[],"current_mode":null,"logical":null}}"#;
-        let outputs=parse_niri_outputs(json,"").unwrap();
-        assert_eq!((outputs.len(),outputs[0].width,outputs[0].height,outputs[0].fps),(1,1400,2240,60));
-        assert!(parse_niri_outputs(json,"off").is_err());
-        assert!(parse_niri_outputs(b"[]","").is_err());
+        let outputs=parse_niri_outputs(json,"",false).unwrap();
+        assert_eq!(outputs.len(),2);
+        assert_eq!((outputs[0].name.as_str(),outputs[0].width,outputs[0].height,outputs[0].fps,outputs[0].x,outputs[0].y,outputs[0].scale,outputs[0].transform),
+            ("DP-1",1400,2240,60,10,20,1.25,1));
+        assert_eq!((outputs[1].name.as_str(),outputs[1].width,outputs[1].height,outputs[1].fps,outputs[1].scale,outputs[1].transform),
+            ("HDMI-1",1920,1080,144,1.0,2));
+        assert!(parse_niri_outputs(json,"off",false).is_err());
+        assert_eq!(parse_niri_outputs(json,"off",true).unwrap()[0].name,"DP-1");
+        assert!(parse_niri_outputs(br#"{}"#,"",true).unwrap().is_empty());
+        assert!(parse_niri_outputs(b"[]","",false).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn niri_ipc_socket_reads_single_line_and_handles_errors() {
+        use std::io::{BufRead,BufReader,Write};
+        use std::os::unix::net::UnixListener;
+        struct TempPath(std::path::PathBuf);
+        impl Drop for TempPath { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+        let path=TempPath(std::env::temp_dir().join(format!("uu-niri-ipc-test-{}.sock",std::process::id())));
+        let _=std::fs::remove_file(&path.0);
+        let listener=UnixListener::bind(&path.0).unwrap();
+        let reply=br#"{"Ok":{"Outputs":{"DP-2":{"name":"DP-2","modes":[{"width":2560,"height":1440,"refresh_rate":179998}],"current_mode":0,"logical":{"x":0,"y":1067,"scale":1.2,"transform":"Normal"}},"eDP-1":{"name":"eDP-1","modes":[{"width":2560,"height":1600,"refresh_rate":240000}],"current_mode":0,"logical":{"x":0,"y":0,"scale":1.5,"transform":"Normal"}}}}}"#;
+        let server=std::thread::spawn(move || {
+            // 1. Valid reply kept open (real niri does not close the socket after one reply).
+            let (stream,_)=listener.accept().unwrap();
+            let mut reader=BufReader::new(stream.try_clone().unwrap());
+            let mut req=String::new();
+            reader.read_line(&mut req).unwrap();
+            assert_eq!(req,"\"Outputs\"\n");
+            let mut writer=stream;
+            writer.write_all(reply).unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+            // Hold open briefly to prove client returns on newline without waiting for EOF.
+            let _kept=writer;
+            // 2. Compositor error reply.
+            let (mut err_stream,_)=listener.accept().unwrap();
+            let mut req=String::new();
+            BufReader::new(err_stream.try_clone().unwrap()).read_line(&mut req).unwrap();
+            err_stream.write_all(b"{\"Err\":\"busy\"}\n").unwrap();
+            // 3. Truncated EOF without newline.
+            let (mut eof_stream,_)=listener.accept().unwrap();
+            let mut req=String::new();
+            BufReader::new(eof_stream.try_clone().unwrap()).read_line(&mut req).unwrap();
+            eof_stream.write_all(b"{\"Ok\":{\"Outputs\":{}}}").unwrap();
+            drop(eof_stream);
+            drop(_kept);
+        });
+        let outputs=query_niri_socket(&path.0,"").unwrap();
+        assert_eq!(outputs.len(),2);
+        assert_eq!((outputs[0].name.as_str(),outputs[0].width,outputs[0].height,outputs[0].fps,outputs[0].scale),("DP-2",2560,1440,180,1.2));
+        assert_eq!((outputs[1].name.as_str(),outputs[1].width,outputs[1].height,outputs[1].fps,outputs[1].scale),("eDP-1",2560,1600,240,1.5));
+        assert!(query_niri_socket(&path.0,"").is_err());
+        assert!(query_niri_socket(&path.0,"").is_err());
+        server.join().unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn niri_ipc_socket_enforces_total_deadline_across_slow_chunks_and_full_backlog() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+        struct TempPath(std::path::PathBuf);
+        impl Drop for TempPath { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+
+        // 1. Slow chunked response: each gap (120ms) is below budget (180ms), but total (240ms+) exceeds it.
+        let slow_path=TempPath(std::env::temp_dir().join(format!("uu-niri-slow-{}.sock",std::process::id())));
+        let _=std::fs::remove_file(&slow_path.0);
+        let listener=UnixListener::bind(&slow_path.0).unwrap();
+        let server=std::thread::spawn(move || {
+            let (mut stream,_)=listener.accept().unwrap();
+            let _=stream.write_all(b"{\"Ok\":{\"Outputs\":");
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _=stream.write_all(b"{}");
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _=stream.write_all(b"}}\n");
+        });
+        let start=std::time::Instant::now();
+        let res=query_niri_socket_with_timeout(&slow_path.0,"",std::time::Duration::from_millis(180));
+        let elapsed=start.elapsed();
+        assert!(res.is_err(),"expected total deadline timeout on slow chunked reply");
+        assert!(elapsed<std::time::Duration::from_millis(600),"slow chunk timeout took {:?}",elapsed);
+        server.join().unwrap();
+
+        // 2. Full AF_UNIX accept backlog: non-blocking connect must fail within budget rather than hang.
+        #[cfg(target_os="linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            struct Fd(libc::c_int);
+            impl Drop for Fd { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
+            let backlog_path=TempPath(std::env::temp_dir().join(format!("uu-niri-backlog-{}.sock",std::process::id())));
+            let _=std::fs::remove_file(&backlog_path.0);
+            let bytes=backlog_path.0.as_os_str().as_bytes();
+            let mut addr:libc::sockaddr_un=unsafe {std::mem::zeroed()};
+            addr.sun_family=libc::AF_UNIX as libc::sa_family_t;
+            for (dst,&src) in addr.sun_path.iter_mut().zip(bytes.iter()) { *dst=src as libc::c_char; }
+            let offset=(&addr.sun_path as *const _ as usize)-(&addr as *const _ as usize);
+            let addr_len=(offset+bytes.len()+1) as libc::socklen_t;
+
+            let listen_fd=Fd(unsafe {libc::socket(libc::AF_UNIX,libc::SOCK_STREAM|libc::SOCK_CLOEXEC,0)});
+            assert!(listen_fd.0>=0);
+            assert_eq!(unsafe {libc::bind(listen_fd.0,(&addr as *const libc::sockaddr_un).cast(),addr_len)},0);
+            assert_eq!(unsafe {libc::listen(listen_fd.0,1)},0);
+
+            let mut clients=Vec::new();
+            let mut backlog_full=false;
+            for _ in 0..64 {
+                let c=Fd(unsafe {libc::socket(libc::AF_UNIX,libc::SOCK_STREAM|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,0)});
+                assert!(c.0>=0);
+                let rc=unsafe {libc::connect(c.0,(&addr as *const libc::sockaddr_un).cast(),addr_len)};
+                if rc==0 { clients.push(c); continue; }
+                let errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno==libc::EAGAIN || errno==libc::EWOULDBLOCK || errno==libc::EINPROGRESS {
+                    backlog_full=true;
+                    break;
+                }
+                panic!("unexpected connect errno while filling backlog: {errno}");
+            }
+            assert!(backlog_full,"expected AF_UNIX accept backlog to fill");
+            let start=std::time::Instant::now();
+            let res=query_niri_socket_with_timeout(&backlog_path.0,"",std::time::Duration::from_millis(120));
+            let elapsed=start.elapsed();
+            assert!(res.is_err(),"expected bounded failure on full accept backlog");
+            assert!(elapsed<std::time::Duration::from_millis(600),"backlog timeout took {:?}",elapsed);
+            drop(clients);
+            drop(listen_fd);
+        }
+    }
+    #[test]
+    fn live_topology_handles_unplug_primary_plug_primary_suspend_and_layout_changes() {
+        let now=std::time::Instant::now();
+        let mk=|name:&str,w:u32,h:u32,x:i32,y:i32,scale:f64,transform:u8| Output {
+            name:name.into(),width:w,height:h,fps:180,x,y,scale,transform,..Default::default()
+        };
+        let dp2=mk("DP-2",2560,1440,0,1067,1.2,0);
+        let edp1=mk("eDP-1",2560,1600,0,0,1.5,0);
+
+        // Scenario A: Dual monitors -> unplug primary DP-2 -> automatically switches to eDP-1.
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        let mut bound=Vec::new();
+        let mut released=0usize;
+        let change=refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],false,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},true,now);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert_eq!((state.id,released),(0,1));
+        assert_eq!(bound,vec!["DP-2"]);
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        let change=refresh_topology_at(&mut state,&mut topology,vec![edp1.clone()],false,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false,now);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert_eq!((state.id,released),(1,2));
+        assert_eq!(bound,vec!["DP-2","eDP-1"]);
+        assert!(!state.ready());
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        // Replugging DP-2 while eDP-1 is active advertises both screens without interrupting eDP-1.
+        let change=refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false,now);
+        assert_eq!(change,TopologyChange::Screens);
+        assert_eq!((state.id,released),(1,2));
+        assert_eq!(topology.outputs.iter().map(|o|(o.name.as_str(),o.id)).collect::<Vec<_>>(),vec![("DP-2",0),("eDP-1",1)]);
+
+        // Scale or 180-degree rotation change on the selected monitor rebinds without resetting resolution.
+        let rotated=mk("eDP-1",2560,1600,0,0,1.5,2);
+        let change=refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),rotated.clone()],true,
+            ||{released+=1;},|o|{bound.push(o.name.clone());Ok(())},false,now);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:false});
+        assert_eq!((state.id,released),(1,3));
+
+        // All monitors removed -> suspend; repeated empty poll stays Unchanged; transient bind failure retries until ready.
+        let change=refresh_topology_at(&mut state,&mut topology,vec![],false,||{released+=1;},|_|Ok(()),false,now);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:true});
+        assert!(state.unavailable && !state.ready() && topology.outputs.is_empty());
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![],false,||{released+=1;},|_|Ok(()),false,now),TopologyChange::Unchanged);
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![edp1.clone()],false,||{released+=1;},|_|Err("not ready".into()),false,now),TopologyChange::Unchanged);
+        assert!(state.unavailable);
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![edp1.clone()],false,||{released+=1;},|_|Ok(()),false,now),TopologyChange::Source {reset_resolution:true});
+        assert!(!state.unavailable && state.id==1);
+
+        // Scenario B: Single monitor eDP-1 -> plug in primary DP-2 -> advertises DP-2 with stable id=1.
+        let mut single_state=Selection::default();
+        let mut single_topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut single_state,&mut single_topology,vec![edp1.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(single_state.id,0);
+        single_state.sent(single_state.id,single_state.generation);
+        let mut single_released=0;
+        let change=refresh_topology_at(&mut single_state,&mut single_topology,vec![dp2,edp1],true,
+            ||{single_released+=1;},|_|Ok(()),false,now);
+        assert_eq!(change,TopologyChange::Screens);
+        assert_eq!((single_state.id,single_released),(0,0));
+        assert_eq!(single_topology.outputs.iter().map(|o|(o.name.as_str(),o.id)).collect::<Vec<_>>(),vec![("DP-2",1),("eDP-1",0)]);
+    }
+    #[test]
+    fn live_topology_retries_failed_capture_after_backoff_and_respects_manual_switch() {
+        let t0=std::time::Instant::now();
+        let dp2=Output {name:"DP-2".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        let mut binds=0usize;
+        let mut releases=0usize;
+
+        // Initial connect -> suspend -> replug DP-2: bind succeeds, first capture fails.
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],false,||{releases+=1;},|_|{binds+=1;Ok(())},true,t0),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![],false,||{releases+=1;},|_|{binds+=1;Ok(())},false,t0),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],false,||{releases+=1;},|_|{binds+=1;Ok(())},false,t0),
+            TopologyChange::Source {reset_resolution:true});
+        let failed_gen=state.generation;
+        state.mark_failed(state.id,failed_gen,true,t0);
+        assert!(state.failed && !state.ready());
+
+        // Within backoff window, polls do not thrash rebind/FFmpeg.
+        let before_backoff=t0+WAYLAND_CAPTURE_RETRY_BACKOFF-std::time::Duration::from_millis(1);
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],true,||{releases+=1;},|_|{binds+=1;Ok(())},false,before_backoff),
+            TopologyChange::Unchanged);
+        assert_eq!(state.generation,failed_gen);
+
+        // Once backoff elapses, watcher rebinds and bumps generation so the encoder wakes up.
+        let after_backoff=t0+WAYLAND_CAPTURE_RETRY_BACKOFF;
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],true,||{releases+=1;},|_|{binds+=1;Ok(())},false,after_backoff),
+            TopologyChange::Source {reset_resolution:false});
+        assert_eq!(state.generation,failed_gen+1);
+        assert!(!state.failed);
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        // Manual switch in flight: automatic retry stays suppressed so rollback does not race generation.
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,||{releases+=1;},|_|{binds+=1;Ok(())},false,after_backoff),
+            TopologyChange::Screens);
+        state.begin(1);
+        state.manual_switch=true;
+        let manual_gen=state.generation;
+        state.mark_failed(1,manual_gen,true,after_backoff);
+        let much_later=after_backoff+std::time::Duration::from_secs(10);
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,||{releases+=1;},|_|{binds+=1;Ok(())},false,much_later),
+            TopologyChange::Unchanged);
+        assert_eq!(state.generation,manual_gen);
+
+        // Once manual switch guard releases, failed capture recovers automatically.
+        state.manual_switch=false;
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,||{releases+=1;},|_|{binds+=1;Ok(())},false,much_later),
+            TopologyChange::Source {reset_resolution:false});
+        assert_eq!(state.generation,manual_gen+1);
+
+        // Even while a manual switch is active, real monitor removal still preempts immediately.
+        state.manual_switch=true;
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2],false,||{releases+=1;},|_|{binds+=1;Ok(())},false,much_later),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(state.id,0);
+        assert!(binds>=3 && releases>=5);
+    }
+    #[test]
+    fn failed_capture_retry_never_switches_valid_monitor() {
+        let t0=std::time::Instant::now();
+        let dp1=Output {name:"DP-1".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp1.clone(),edp1.clone()],false,||{},|_|Ok(()),true,t0),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(state.id,0);
+        let gen0=state.generation;
+        state.sent(0,gen0);
+        state.mark_failed(0,gen0,true,t0);
+
+        // Even if rebinding DP-1 would fail while eDP-1 would succeed, a capture failure on an
+        // unchanged valid monitor must retry DP-1 (id 0) and NEVER switch to eDP-1 (id 1).
+        let after_backoff=t0+WAYLAND_CAPTURE_RETRY_BACKOFF;
+        let mut bind_attempts=Vec::new();
+        let change=refresh_topology_at(&mut state,&mut topology,vec![dp1,edp1],true,||{},
+            |o|{bind_attempts.push(o.name.clone()); if o.name=="DP-1" {Err("transient".into())} else {Ok(())}},false,after_backoff);
+        assert_eq!(change,TopologyChange::Source {reset_resolution:false});
+        assert_eq!(state.id,0,"capture retry must keep original valid monitor");
+        assert_eq!(state.generation,gen0+1);
+        assert!(bind_attempts.is_empty(),"unchanged valid monitor should not enter cross-monitor bind fallback");
+    }
+    #[test]
+    fn failed_capture_retries_with_cached_valid_binding_when_ipc_fails() {
+        let t0=std::time::Instant::now();
+        let dp2=Output {name:"DP-2".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2],false,||{},|_|Ok(()),true,t0),
+            TopologyChange::Source {reset_resolution:true});
+        let gen0=state.generation;
+        state.sent(0,gen0);
+        state.mark_failed(0,gen0,true,t0);
+
+        // Before backoff while IPC is unavailable: no retry yet.
+        let mut released=0usize;
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,true,||{released+=1;},
+            t0+WAYLAND_CAPTURE_RETRY_BACKOFF-std::time::Duration::from_millis(1)),TopologyChange::Unchanged);
+        assert_eq!((state.id,state.generation,released),(0,gen0,0));
+
+        // After backoff while IPC is still unavailable and native binding stays valid: retries cached source.
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,true,||{released+=1;},
+            t0+WAYLAND_CAPTURE_RETRY_BACKOFF),TopologyChange::Source {reset_resolution:false});
+        assert_eq!((state.id,state.generation,released),(0,gen0+1,1));
+        assert!(!state.failed && !state.unavailable);
+
+        // Manual switch guard still suppresses retries during IPC outage.
+        let gen1=state.generation;
+        state.manual_switch=true;
+        state.mark_failed(0,gen1,true,t0+WAYLAND_CAPTURE_RETRY_BACKOFF);
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,true,||{released+=1;},
+            t0+WAYLAND_CAPTURE_RETRY_BACKOFF*3),TopologyChange::Unchanged);
+        assert_eq!(state.generation,gen1);
+    }
+    #[test]
+    fn failed_tool_promotion_preserves_previous_desktop_lease() {
+        let now=std::time::Instant::now();
+        let dp2=Output {name:"DP-2".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        state.sent(state.id,state.generation);
+        let original=(state.id,state.generation,state.ready(),topology.outputs.len(),topology.revision);
+
+        let input=Arc::new(crate::input::InputInjector::without_desktop());
+        let old_desktop=input.desktop_session();
+        old_desktop.connected();
+
+        // Failed activation during promotion must leave the active desktop lease, selection, and topology intact.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
+        let res=input.try_takeover_desktop(|| {
+            try_activate_topology(&mut state,&mut topology,vec![edp1.clone()],false,rev,sel,
+                |_|Err("bind failed".into()))
+        });
+        assert!(matches!(res,Err(ActivateError::Failed(_))));
+        assert!(old_desktop.is_current(),"previous desktop lease must survive failed takeover");
+        assert_eq!((state.id,state.generation,state.ready(),topology.outputs.len(),topology.revision),original);
+
+        // Once activation succeeds, the old desktop lease is atomically revoked and selection updates.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
+        let res=input.try_takeover_desktop(|| {
+            try_activate_topology(&mut state,&mut topology,vec![dp2,edp1],true,rev,sel,|_|Ok(()))
+        });
+        assert_eq!(res,Ok((2560,1440)));
+        assert!(!old_desktop.is_current(),"previous desktop lease must be revoked after takeover succeeds");
+        assert_eq!((state.id,state.generation,topology.outputs.len()),(0,original.1+1,2));
+    }
+    #[test]
+    fn takeover_rejects_stale_topology_plan() {
+        let now=std::time::Instant::now();
+        let a=Output {name:"DP-1".into(),width:2560,height:1440,fps:180,scale:1.0,..Default::default()};
+        let b=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![a.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        // Prepare phase captures snapshot before B is plugged in.
+        let stale_rev=topology.revision;
+        let stale_sel=(state.id,state.generation);
+        let stale_outputs=vec![a.clone()];
+
+        // Meanwhile the active desktop's watcher detects B and the user switches to B (id=1).
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![a.clone(),b.clone()],true,||{},|_|Ok(()),false,now),
+            TopologyChange::Screens);
+        state.begin(1);
+        let fresh_sel=(state.id,state.generation);
+        let fresh_rev=topology.revision;
+
+        // Committing the stale plan must be rejected as Stale without reverting B back to A.
+        assert_eq!(try_activate_topology(&mut state,&mut topology,stale_outputs,true,stale_rev,stale_sel,|_|Ok(())),
+            Err(ActivateError::Stale));
+        assert_eq!((state.id,state.generation,topology.outputs.len()),(1,fresh_sel.1,2));
+
+        // Re-preparing with fresh revision/selection preserves B.
+        assert_eq!(try_activate_topology(&mut state,&mut topology,vec![a,b],true,fresh_rev,fresh_sel,|_|Ok(())),
+            Ok((2560,1600)));
+        assert_eq!((state.id,state.generation,topology.outputs.len()),(1,fresh_sel.1+1,2));
+    }
+    #[test]
+    fn takeover_reuses_unchanged_valid_output() {
+        let now=std::time::Instant::now();
+        let dp1=Output {name:"DP-1".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp1.clone(),edp1.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        let gen0=state.generation;
+        let rev0=topology.revision;
+        let mut bind_calls=0usize;
+        // Even if rebinding DP-1 would fail while eDP-1 would succeed, a valid unchanged binding
+        // is reused without rebinding or switching monitors.
+        let res=try_activate_topology(&mut state,&mut topology,vec![dp1,edp1],true,rev0,(0,gen0),|o| {
+            bind_calls+=1;
+            if o.name=="DP-1" {Err("transient".into())} else {Ok(())}
+        });
+        assert_eq!(res,Ok((2560,1440)));
+        assert_eq!((state.id,state.generation,bind_calls),(0,gen0+1,0));
+    }
+    #[test]
+    fn native_capture_rejects_frames_after_owner_replacement() {
+        let now=std::time::Instant::now();
+        let dp1=Output {name:"DP-1".into(),width:1920,height:1080,fps:60,scale:1.0,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:1920,height:1080,fps:60,scale:1.0,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp1.clone(),edp1.clone()],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        let old_stream=Some((state.id,state.generation));
+        assert!(check_live_capture_source(old_stream,(state.id,state.generation)).is_ok());
+
+        // Replacement desktop takes over (same resolution, even same or different output id):
+        // generation bumps so the superseded in-process native capture must reject frames.
+        let (rev,sel)=(topology.revision,(state.id,state.generation));
+        assert_eq!(try_activate_topology(&mut state,&mut topology,vec![dp1,edp1],true,rev,sel,|_|Ok(())),
+            Ok((1920,1080)));
+        assert!(check_live_capture_source(old_stream,(state.id,state.generation)).is_err());
+        assert!(check_live_capture_source(None,(state.id,state.generation)).is_ok());
+    }
+    #[test]
+    fn manual_switch_releases_retry_guard_before_codec_wait() {
+        let t0=std::time::Instant::now();
+        let mut state=Selection::default();
+        state.begin(1);
+        let gen1=state.generation;
+        state.manual_switch=true;
+        state.sent(1,gen1);
+        // Simulate a codec switch after screen switch: capture fails right as codec switches.
+        state.mark_failed(1,gen1,true,t0);
+        // While manual_switch guard is held, automatic retry is suppressed.
+        assert!(!state.should_retry_failed(t0+WAYLAND_CAPTURE_RETRY_BACKOFF,WAYLAND_CAPTURE_RETRY_BACKOFF));
+        // Dropping the guard before track.wait_for_applied immediately enables automatic retry.
+        state.manual_switch=false;
+        assert!(state.should_retry_failed(t0+WAYLAND_CAPTURE_RETRY_BACKOFF,WAYLAND_CAPTURE_RETRY_BACKOFF));
+    }
+    #[test]
+    fn manual_switch_guard_survives_first_frame_until_request_finishes() {
+        let t0=std::time::Instant::now();
+        let dp2=Output {name:"DP-2".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let edp1=Output {name:"eDP-1".into(),width:2560,height:1600,fps:240,scale:1.5,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],false,||{},|_|Ok(()),true,t0),
+            TopologyChange::Source {reset_resolution:true});
+        state.begin(1);
+        state.manual_switch=true;
+        let gen1=state.generation;
+        // First frame arrives while the manual switch request still holds its guard.
+        state.sent(1,gen1);
+        assert!(state.ready() && state.manual_switch);
+        // Immediate capture failure before the guard drops must not trigger automatic retry.
+        state.mark_failed(1,gen1,true,t0);
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2.clone(),edp1.clone()],true,||{},|_|Ok(()),false,t0+std::time::Duration::from_secs(5)),
+            TopologyChange::Unchanged);
+        assert_eq!(state.generation,gen1);
+        // Once the guard drops (manual_switch cleared), retry proceeds normally.
+        state.manual_switch=false;
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2,edp1],true,||{},|_|Ok(()),false,t0+std::time::Duration::from_secs(5)),
+            TopologyChange::Source {reset_resolution:false});
+        assert_eq!(state.generation,gen1+1);
+    }
+    #[test]
+    fn suspend_if_binding_lost_invalidates_input_only_when_native_output_is_gone() {
+        let now=std::time::Instant::now();
+        let dp2=Output {name:"DP-2".into(),width:2560,height:1440,fps:180,scale:1.2,..Default::default()};
+        let mut state=Selection::default();
+        let mut topology=LiveTopology::default();
+        assert_eq!(refresh_topology_at(&mut state,&mut topology,vec![dp2],false,||{},|_|Ok(()),true,now),
+            TopologyChange::Source {reset_resolution:true});
+        state.sent(state.id,state.generation);
+        assert!(state.ready());
+
+        // Transient IPC failure while native Wayland binding is still valid keeps stream and input intact.
+        let mut released=0usize;
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,true,||{released+=1;},now),TopologyChange::Unchanged);
+        assert_eq!(released,0);
+        assert!(state.ready() && !state.unavailable && !topology.outputs.is_empty());
+
+        // IPC failure once the active monitor is gone immediately releases held input and suspends.
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,false,||{released+=1;},now),
+            TopologyChange::Source {reset_resolution:true});
+        assert_eq!(released,1);
+        assert!(!state.ready() && state.unavailable && topology.outputs.is_empty());
+
+        // Repeated polls while already suspended stay idempotent.
+        assert_eq!(recover_or_suspend_without_query_at(&mut state,&mut topology,false,||{released+=1;},now),TopologyChange::Unchanged);
+        assert_eq!(released,1);
     }
     #[test]
     fn mixed_scale_inventory_preserves_pixel_sizes_and_preferred_output() {
@@ -771,7 +1867,7 @@ mod selection_regressions {
             })).collect();
             parse_outputs(&serde_json::to_vec(&json).unwrap(),"DP-1").unwrap()
         };
-        let mut topology=HyprlandTopology::default();
+        let mut topology=LiveTopology::default();
         let internal=("eDP-1",1920,1080,0,1.0,0);
         let portrait=("DP-1",2560,1440,-1152,1.25,1);
         let before=topology.assign_ids(inventory(&[internal,portrait]));

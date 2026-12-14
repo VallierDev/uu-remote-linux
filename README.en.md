@@ -174,7 +174,7 @@ X11 sessions send all monitors as one combined picture by default. With `UU_X11_
 
 Switching reuses one video track and pauses input until the new source sends a frame. Capture/encoder failure or a first-frame timeout requests restoration of the previous source. On Hyprland the host reads the output list at each connection and checks for hotplug, resolution, scale, position and rotation changes during the session. If the current output disappears, it switches to an available one. If no output is available, video and input pause until one returns. Non-square 90° and 270° portrait outputs use the rotated video size and matching absolute pointer coordinates. Upside-down, flipped and mirrored outputs are currently unsupported. Phone-side switching and clicks were tested on Omarchy / Hyprland with 2560×1440 at 125% and 1920×1080 at 133.33%.
 
-On niri, `niri msg --json outputs` enumerates enabled monitors. With `NIRI_SOCKET`, niri supports normal and 90/180/270-degree capture and pointer transforms; reflected transforms are excluded. Three-output switching, 90-degree portrait capture/click alignment, and mobile Chinese input into Codex were hardware-tested on CachyOS + niri. Restart the service after changing the display layout on niri. The temporary printable-key text keyboard is niri-only; the Hyprland fast path and pristine-keymap restoration are unchanged.
+On niri, when `NIRI_SOCKET` is present, the host queries enabled monitors over the IPC socket at each desktop connection and checks for hotplug, resolution, scale, position and 0/90/180/270-degree rotation changes during the session (switching to an available monitor if the current one disappears, or pausing video and input until one returns); reflected transforms are excluded. Three-output switching, 90-degree portrait capture/click alignment, and mobile Chinese input into Codex were hardware-tested on CachyOS + niri. The temporary printable-key text keyboard is niri-only; the Hyprland fast path and pristine-keymap restoration are unchanged.
 
 ## Not implemented / not supported
 
@@ -492,7 +492,7 @@ Common environment variables:
 | `UU_DESKTOP_BACKEND` | `auto` / `x11` / `wayland` / `portal` / `kms` (experimental feature) / `none` (headless) |
 | `UU_DESKTOP_RESIZE=0` | on X11, keep the desktop resolution and only scale the encoded stream when the viewer picks a resolution |
 | `UU_NVENC_RGB=0` / `=1` | NVENC encodes BGRA directly (saves CPU). Off by default when a monitor is connected to the NVIDIA card (slower when the desktop is composited on the same GPU); `0` forces off, `1` forces on |
-| `UU_WAYLAND_MULTISCREEN=1` | Enable Hyprland physical monitor switching (off by default) |
+| `UU_WAYLAND_MULTISCREEN=1` | Enable physical monitor switching on Hyprland and niri (off by default) |
 | `UU_WAYLAND_OUTPUT` | Initial native Wayland output name, e.g. `HDMI-A-1` |
 | `UU_X11_MULTISCREEN=1` | Select and capture X11 monitors separately (experimental, off by default, needs `xrandr`) |
 | `UU_X11_OUTPUT` | Initial X11 monitor name (`xrandr --listmonitors`); default: the primary |

@@ -745,14 +745,19 @@ async fn read_encoder(
     #[cfg(feature = "inproc-av")]
     if let Err(error) = &result {
         let inproc = native_inproc(&display, portal.is_some(), encoder);
-        if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size)) {
+        if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size))
+            && !wayland_output_lost(&display, settings.source_id) {
             log::warn!("In-process {} stream unavailable; switching to the FFmpeg process pipeline: {}",encoder.name_for(settings.codec),error);
             result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,false,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
         }
     }
     match result {
         Ok(())=>Ok(()),
-        Err(error) if !latest.is_closed() && x11_resized(&display, portal.is_some(), size).is_none()=>{
+        Err(error) if encoder_fallback_allowed(
+            latest.is_closed(),
+            x11_resized(&display, portal.is_some(), size).is_some(),
+            wayland_output_lost(&display, settings.source_id),
+        ) => {
             log::warn!("{} stream unavailable; switching scoped encoder to CPU: {}",encoder.name_for(settings.codec),error);
             read_encoder_cpu(size,display,portal,latest,sequence,settings,idr,budget,selection).await
         },
@@ -772,7 +777,8 @@ async fn read_encoder_cpu(
         let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),Encoder::Cpu,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
         if let Err(error) = &result {
             let inproc = cpu_inproc(&display, portal.is_some(), Encoder::Cpu, &settings);
-            if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size)) {
+            if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size))
+                && !wayland_output_lost(&display, settings.source_id) {
                 log::warn!("In-process libx264 stream unavailable; switching to the FFmpeg process pipeline: {error}");
                 result = read_encoder_with(size,display,portal,latest,Encoder::Cpu,false,sequence,settings,idr,budget,selection).await;
             }
@@ -788,6 +794,16 @@ async fn read_encoder_cpu(
 fn x11_resized(display: &str, portal: bool, size: (u32, u32)) -> Option<(u32, u32)> {
     if portal || display.starts_with("wayland:") || display.starts_with("kms:") { return None; }
     crate::capture::x11_size().filter(|current| *current != size)
+}
+
+/// A disconnected or reconfigured live Wayland output fails every encoder alike;
+/// skip CPU fallback so `stream_desktop_at` refreshes topology and keeps hardware encoding.
+fn wayland_output_lost(display: &str, source_id: usize) -> bool {
+    display == "wayland:native" && crate::wayland::live_outputs() && !crate::wayland::output_valid_for(source_id)
+}
+
+fn encoder_fallback_allowed(latest_closed: bool, x11_resized: bool, wayland_lost: bool) -> bool {
+    !latest_closed && !x11_resized && !wayland_lost
 }
 
 /// An in-process session that failed may retry the FFmpeg child only while the viewer still
@@ -926,11 +942,14 @@ fn inproc_config(
     portal: Option<Arc<crate::portal::PortalSession>>,
 ) -> crate::inproc_encoder::Config {
     let rate = inproc_rate_control(settings, encoder);
+    let wayland_source = (display == "wayland:native" && crate::wayland::live_outputs())
+        .then_some((settings.source_id, settings.source_generation));
     crate::inproc_encoder::Config {
         portal, display, input: size, output: settings.output, fps: settings.effective_fps(),
         gop: gop_frames(settings.effective_fps(), encoder != Encoder::Cpu) as u32, cq: settings.cq(),
         abr: rate.abr, target_bps: rate.target_bps, max_bps: rate.max_bps, buffer_bits: rate.buffer_bits,
         codec: settings.codec, chroma: settings.chroma, vaapi: encoder == Encoder::Vaapi, cpu: encoder == Encoder::Cpu,
+        wayland_source,
     }
 }
 
@@ -941,8 +960,8 @@ async fn read_encoder_with(
     selection: crate::video_select::Selection,
 )->Result<(),String>{
     let selected_output=crate::wayland::capture_source(&display,portal.is_some(),settings.source_id);
-    if display=="wayland:native" && crate::wayland::live_hyprland() && selected_output.is_none() {
-        return Err("No capturable Hyprland output".into());
+    if display=="wayland:native" && crate::wayland::live_outputs() && selected_output.is_none() {
+        return Err("No capturable Wayland output".into());
     }
     // Portal frames come from the session's current monitor, whatever the advertised mode says.
     let size=portal.as_ref().map(|p|p.size()).or(selected_output.as_ref().map(|s|(s.width,s.height))).unwrap_or(size);
@@ -1294,10 +1313,10 @@ fn keep_stream_display_awake() {
     if result.is_err() { log::warn!("Display wake failed; continuing desktop stream and retrying next interval"); }
 }
 
-pub(crate) type HyprlandRefresh = mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+pub(crate) type WaylandRefresh = mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
 
-async fn hyprland_can_fall_back(
-    refresh: &HyprlandRefresh, settings: &tokio::sync::watch::Receiver<VideoSettings>, current: VideoSettings,
+async fn wayland_can_fall_back(
+    refresh: &WaylandRefresh, settings: &tokio::sync::watch::Receiver<VideoSettings>, current: VideoSettings,
 ) -> bool {
     let (reply, refreshed) = tokio::sync::oneshot::channel();
     let check = async {
@@ -1319,7 +1338,7 @@ pub async fn stream_desktop(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_
 pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::video_track::VideoTrack>, mut size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     mut settings: tokio::sync::watch::Receiver<VideoSettings>, applied: Arc<tokio::sync::watch::Sender<VideoSettings>>, idr: Arc<AtomicBool>,
     selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64,
-    refresh_output: Option<HyprlandRefresh>) -> Result<(), String> {
+    refresh_output: Option<WaylandRefresh>) -> Result<(), String> {
     let _desktop_mode = crate::desktop_mode::StreamGuard::new();
     loop {
         if transport_closed(&pc) { return Ok(()); }
@@ -1331,7 +1350,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // including when video has no frames or the user locks manually.
     if portal.is_none() { keep_stream_display_awake(); }
     let portal_stream = portal.is_some();
-    let live_outputs=display=="wayland:native" && crate::wayland::live_hyprland();
+    let live_outputs=display=="wayland:native" && crate::wayland::live_outputs();
     let (latest, mut receiver) = mpsc::channel(4);
     let budget=Arc::new(Semaphore::new(4));
     let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1447,11 +1466,11 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 if let (Err(error), VideoCodec::H265, true) = (&result, current.codec, can_use_h264) {
                     // Capture can fail before the periodic watcher sees a monitor change.
                     if let Some(refresh) = &refresh_output {
-                        if !hyprland_can_fall_back(refresh, &settings, current).await {
+                        if !wayland_can_fall_back(refresh, &settings, current).await {
                             // Retry the same codec at the poll rate if the query was unavailable.
                             let unchanged = *settings.borrow() == current;
                             if unchanged
-                                && matches!(tokio::time::timeout(crate::wayland::HYPRLAND_MONITOR_POLL, settings.changed()).await, Ok(Err(_))) {
+                                && matches!(tokio::time::timeout(crate::wayland::WAYLAND_MONITOR_POLL, settings.changed()).await, Ok(Err(_))) {
                                 return result;
                             }
                             if transport_closed(&pc) { return Ok(()); }
@@ -1561,8 +1580,8 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn hevc_fallback_requires_a_fresh_unchanged_hyprland_source() {
-        use super::{hyprland_can_fall_back, VideoCodec, VideoSettings};
+    async fn hevc_fallback_requires_a_fresh_unchanged_wayland_source() {
+        use super::{wayland_can_fall_back, VideoCodec, VideoSettings};
         let current = VideoSettings { codec: VideoCodec::H265, ..Default::default() };
         let (settings, observed) = tokio::sync::watch::channel(current);
         let (refresh, mut requests) = tokio::sync::mpsc::channel(1);
@@ -1572,12 +1591,21 @@ mod tests {
                 if changed { settings.send_modify(|value| value.source_generation += 1); }
                 reply.send(()).unwrap();
             };
-            let (allowed, ()) = tokio::join!(hyprland_can_fall_back(&refresh, &observed, current), watcher);
+            let (allowed, ()) = tokio::join!(wayland_can_fall_back(&refresh, &observed, current), watcher);
             assert_eq!(allowed, !changed);
         }
         drop(requests);
         let latest = *settings.borrow();
-        assert!(!hyprland_can_fall_back(&refresh, &observed, latest).await);
+        assert!(!wayland_can_fall_back(&refresh, &observed, latest).await);
+    }
+
+    #[test]
+    fn encoder_fallback_skips_cpu_when_wayland_output_is_lost() {
+        use super::encoder_fallback_allowed;
+        assert!(encoder_fallback_allowed(false, false, false));
+        assert!(!encoder_fallback_allowed(true, false, false));
+        assert!(!encoder_fallback_allowed(false, true, false));
+        assert!(!encoder_fallback_allowed(false, false, true));
     }
 
     #[test]

@@ -613,10 +613,12 @@ int uu_wl_init(int32_t *w,int32_t *h) {
     pthread_mutex_lock(&lock);
     if(initialized) { *w=width; *h=height; pthread_mutex_unlock(&lock); return 0; }
     int result=-1;
-    niri=getenv("NIRI_SOCKET")!=NULL;
-    hyprland=!niri && getenv("HYPRLAND_INSTANCE_SIGNATURE")!=NULL;
+    const char *niri_sock=getenv("NIRI_SOCKET");
+    const char *hypr_sig=getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    niri=niri_sock && *niri_sock;
+    hyprland=!niri && hypr_sig && *hypr_sig;
     const char *multi=getenv("UU_WAYLAND_MULTISCREEN");
-    live_outputs=hyprland && multi && !strcmp(multi,"1");
+    live_outputs=(hyprland || niri) && multi && !strcmp(multi,"1");
     const char *dma=getenv("UU_WAYLAND_DMABUF"); dmabuf_requested=dma && !strcmp(dma,"1");
     display=wl_display_connect(NULL); if (!display) goto end;
     registry=wl_display_get_registry(display);
@@ -641,9 +643,6 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         }
     }
     if(selected==output_count) goto end;
-    width=outputs[selected].width; height=outputs[selected].height;
-    if(outputs[selected].transform&1) {uint32_t t=width;width=height;height=t;}
-    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
     if(power_manager) {
         power=zwlr_output_power_manager_v1_get_output_power(power_manager,outputs[selected].handle);
         zwlr_output_power_v1_add_listener(power,&power_listener,NULL);
@@ -672,7 +671,14 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         keymap_insert=symbols_close(keymap_text);
         spare_count=find_spare_codes(spare_codes,UU_TEXT_SPARE);
     }
-    selected_revision=outputs[selected].revision;
+    /* Read dimensions and revision after the last sync_display() so they stay consistent
+       even if unrelated output metadata changed during keymap upload. */
+    const struct output *chosen=&outputs[selected];
+    if(!chosen->handle || !uu_output_transform_supported(chosen->transform,niri,hyprland,chosen->width,chosen->height)) goto end;
+    width=chosen->width; height=chosen->height;
+    if(chosen->transform&1) {uint32_t t=width;width=height;height=t;}
+    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
+    selected_revision=chosen->revision;
     initialized=1; *w=width; *h=height; result=0;
 end:
     if(result!=0) reset();
