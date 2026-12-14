@@ -406,10 +406,11 @@ impl Assist {
         }
         serde_json::from_value(value).map_err(|_| "assist room response malformed".into())
     }
-    pub async fn challenge(&mut self, value: &Value) -> Result<(), String> {
+    pub async fn challenge(&mut self, value: &Value) -> Result<Option<String>, String> {
         let (control, salt) = challenge(value).ok_or("assist challenge malformed")?;
-        self.post(SIGN, Some(&sign_body(control, salt, &self.code, self.custom.as_deref(), self.verify, self.allowed))).await?;
-        Ok(())
+        let allowed = self.allowed;
+        self.post(SIGN, Some(&sign_body(control, salt, &self.code, self.custom.as_deref(), self.verify, allowed))).await?;
+        Ok(allowed.then(|| control.to_owned()))
     }
     /// Answer the cloud's `get_control_mode` push (data {control_id}). Official Windows host
     /// (GameViewerServer RemoteAssistCode::respRemoteGetControlMode -> NrdBusinessEntry::uploadControlMode)

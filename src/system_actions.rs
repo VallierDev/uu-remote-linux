@@ -7,6 +7,7 @@
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use crate::session_hooks::{self, Completion, Hooks, SessionKind};
 
 pub const FF_SIMPLE_ACTION: u8 = 2;
 pub const FF_SYSTEM_METRICS: u8 = 2;
@@ -42,6 +43,7 @@ pub(crate) struct Settings {
     #[serde(default, deserialize_with = "lenient_string")] pub(crate) video_codec: Option<String>,
     /// Last privacy_type the viewer enabled (2 picture, 3 screen off), not the current live state.
     #[serde(default)] pub(crate) privacy_type: Option<u8>,
+    #[serde(default)] hooks: Hooks,
 }
 
 fn lenient_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -61,12 +63,32 @@ struct HostState {
     /// Host mute state before remote control muted it (restored by MUTE_RESTORE / last session end).
     restore: Option<bool>,
     desktop_sessions: usize,
+    session_hooks: Option<(SessionKind, Hooks)>,
+    hooks_tail: Option<Completion>,
 }
 
 pub(crate) fn settings_path() -> std::path::PathBuf { crate::config::path().with_file_name("host_settings.json") }
 
 pub(crate) fn load_settings() -> Settings {
-    std::fs::read(settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(settings_path()).ok().and_then(|b| runtime_settings(&b)).unwrap_or_default()
+}
+
+fn runtime_settings(bytes: &[u8]) -> Option<Settings> {
+    let (settings, malformed_hooks) = parse_settings(bytes).ok()?;
+    if malformed_hooks.is_some() { log::warn!("Ignoring invalid hooks in host settings"); }
+    Some(settings)
+}
+
+fn parse_settings(bytes: &[u8]) -> Result<(Settings, Option<serde_json::Value>), serde_json::Error> {
+    let error = match serde_json::from_slice(bytes) {
+        Ok(settings) => return Ok((settings, None)),
+        Err(error) => error,
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let Some(hooks) = value.as_object_mut().and_then(|object| object.remove("hooks")) else {
+        return Err(error);
+    };
+    serde_json::from_value(value).map(|settings| (settings, Some(hooks))).map_err(|_| error)
 }
 
 /// Read from disk on use: the fallback runs once per desktop connection, so a `set-unlock` takes
@@ -85,7 +107,7 @@ fn state() -> &'static Mutex<HostState> {
     static STATE: std::sync::OnceLock<Mutex<HostState>> = std::sync::OnceLock::new();
     STATE.get_or_init(|| {
         let settings = load_settings();
-        Mutex::new(HostState { settings, restore: None, desktop_sessions: 0 })
+        Mutex::new(HostState { settings, restore: None, desktop_sessions: 0, session_hooks: None, hooks_tail: None })
     })
 }
 
@@ -118,15 +140,26 @@ impl Drop for SettingsLock {
 
 /// NotFound starts from defaults. Any other read or parse error leaves the file untouched:
 /// a bad document must not be rewritten with security switches forced off.
-fn read_for_merge(path: &std::path::Path) -> Result<Settings, String> {
+fn read_for_merge(path: &std::path::Path) -> Result<(Settings, Option<serde_json::Value>), String> {
     match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Settings::default(), None)),
         Err(e) => Err(format!("host settings unreadable: {}", e.kind())),
         // serde_json::Error's Display quotes the offending value; the journal and set-* must not.
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| match (e.line(), e.column()) {
+        Ok(bytes) => parse_settings(&bytes).map_err(|e| match (e.line(), e.column()) {
             (0, 0) => "host_settings.json is not valid".to_owned(),
             (line, column) => format!("host_settings.json is not valid (line {line}, column {column})"),
         }),
+    }
+}
+
+fn settings_json(settings: &Settings, malformed_hooks: Option<serde_json::Value>) -> Result<Vec<u8>, serde_json::Error> {
+    if let Some(hooks) = malformed_hooks {
+        // Other settings still apply. Keep the user's invalid hook block available for repair.
+        let mut value = serde_json::to_value(settings)?;
+        value["hooks"] = hooks;
+        serde_json::to_vec_pretty(&value)
+    } else {
+        serde_json::to_vec_pretty(settings)
     }
 }
 
@@ -136,9 +169,9 @@ fn merge_write(patch: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let path = settings_path();
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.kind().to_string())?; }
     let _lock = SettingsLock::acquire(&path)?;
-    let mut disk = read_for_merge(&path)?;
+    let (mut disk, malformed_hooks) = read_for_merge(&path)?;
     patch(&mut disk);
-    let json = serde_json::to_vec_pretty(&disk).map_err(|e| e.to_string())?;
+    let json = settings_json(&disk, malformed_hooks).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.kind().to_string())?;
     file.write_all(&json).map_err(|e| e.kind().to_string())?;
@@ -147,8 +180,7 @@ fn merge_write(patch: impl FnOnce(&mut Settings)) -> Result<(), String> {
 }
 
 /// Handle for one desktop connection (system actions are host-wide).
-#[derive(Default)]
-pub struct PeerActions { started: AtomicBool }
+pub struct PeerActions { started: AtomicBool, kind: SessionKind }
 
 /// Power actions pass --no-ask-password: without polkit permission (e.g. no active local session) systemctl
 /// would otherwise wait for an authentication dialog on the controlled screen; fail and log instead.
@@ -175,8 +207,6 @@ pub fn set_host_muted(muted: bool) -> bool {
     let flag = if muted { "1" } else { "0" };
     quiet("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", flag]) || quiet("pactl", &["set-sink-mute", "@DEFAULT_SINK@", flag])
 }
-
-pub fn lock_session() -> bool { quiet("loginctl", &["lock-session"]) }
 
 /// The on/off value of a toggle action: SimpleAction.value (field 5), else args JSON/text; default on.
 pub fn toggle_value(value: Option<u64>, args: &[u8]) -> bool {
@@ -216,12 +246,21 @@ fn restore_mute(state: &mut HostState) {
 }
 
 impl PeerActions {
+    pub(crate) fn new(kind: SessionKind) -> Self {
+        Self { started: AtomicBool::new(false), kind }
+    }
+
     /// Runs one system action; returns true when the settings report should be resent.
     /// Blocking (spawns system tools); call from spawn_blocking.
     pub fn handle(&self, action: u64, value: Option<u64>, args: &[u8], show_desktop: impl FnOnce()) -> bool {
         match action {
             SHOW_DESKTOP => { show_desktop(); log::info!("System action show_desktop"); return false }
-            LOCK_SYSTEM => { log::info!("System action lock_system: ok={}", lock_session()); return false }
+            LOCK_SYSTEM => {
+                let hooks = load_settings().hooks;
+                let ok = tokio::runtime::Handle::current().block_on(session_hooks::lock(&hooks.lock, self.kind));
+                log::info!("System action lock_system: ok={ok}");
+                return false
+            }
             SHOW_TASKMGR => {
                 let ok = detached("gnome-system-monitor", &[]) || detached("plasma-systemmonitor", &[]) || detached("xfce4-taskmanager", &[]);
                 log::info!("System action show_taskmgr: ok={}", ok); return false
@@ -266,15 +305,27 @@ impl PeerActions {
     }
 
     /// Desktop connection started: re-apply 静音运行 for the first remote session.
-    pub fn session_started(&self) {
-        if self.started.swap(true, Ordering::Relaxed) { return; }
+    pub fn session_started(&self) -> Option<Completion> {
+        if self.started.swap(true, Ordering::Relaxed) { return None; }
         let mut state = state().lock().unwrap();
         state.desktop_sessions += 1;
         crate::privacy_screen::session_started();
-        if state.desktop_sessions == 1 && state.settings.keep_mute {
-            mute_for_session(&mut state);
-            log::info!("Host muted for remote session (静音运行)");
+        if state.desktop_sessions == 1 {
+            if state.settings.keep_mute {
+                mute_for_session(&mut state);
+                log::info!("Host muted for remote session (静音运行)");
+            }
+            let hooks = load_settings().hooks;
+            if !hooks.session_begin.is_empty() {
+                let commands = hooks.session_begin.clone();
+                let kind = self.kind;
+                state.hooks_tail = Some(session_hooks::enqueue(state.hooks_tail.take(), async move {
+                    session_hooks::begin(&commands, kind).await;
+                }));
+            }
+            state.session_hooks = Some((self.kind, hooks));
         }
+        state.hooks_tail.clone()
     }
 
     /// Desktop connection ended. After the last one: undo a session-only mute and lock if the
@@ -287,8 +338,17 @@ impl PeerActions {
         if state.desktop_sessions > 0 { return; }
         crate::virtual_audio::disable();
         if !state.settings.mute_permanent { restore_mute(&mut state); }
-        if state.settings.auto_lock {
-            log::info!("Auto lock after remote session: ok={}", lock_session());
+        let auto_lock = state.settings.auto_lock;
+        if let Some((kind, hooks)) = state.session_hooks.take() {
+            if !hooks.session_end.is_empty() || auto_lock {
+                state.hooks_tail = Some(session_hooks::enqueue(state.hooks_tail.take(), async move {
+                    if auto_lock {
+                        let ok = session_hooks::lock(&hooks.lock, kind).await;
+                        log::info!("Auto lock after remote session: ok={ok}");
+                    }
+                    session_hooks::end(&hooks.session_end, kind).await;
+                }));
+            }
         }
     }
 
@@ -301,6 +361,37 @@ impl PeerActions {
             sound, keep_mute: current.keep_mute, mute_permanent: current.mute_permanent, auto_lock: current.auto_lock,
             private_screen: crate::privacy_screen::supported().then(crate::privacy_screen::current_type),
         })
+    }
+}
+
+pub(crate) async fn wait_for_session_hooks() {
+    let tail = state().lock().unwrap().hooks_tail.clone();
+    session_hooks::wait(tail).await;
+}
+
+#[cfg(test)]
+mod hook_settings_tests {
+    use super::*;
+
+    #[test]
+    fn host_settings_keep_hooks_when_other_values_change() {
+        let mut settings: Settings = serde_json::from_str(r#"{
+            "auto_lock":true,
+            "hooks":{"session_begin":["exit 17"],"lock":["exit 0"]}
+        }"#).unwrap();
+        settings.keep_mute = true;
+        let saved = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(runtime_settings(&saved), Some(settings));
+
+        let invalid = br#"{"auto_lock":true,"hooks":{"lock":42}}"#;
+        assert!(serde_json::from_slice::<Settings>(invalid).is_err());
+        let (mut settings, malformed) = parse_settings(invalid).unwrap();
+        assert!(settings.auto_lock);
+        assert!(settings.hooks.lock.is_empty());
+        settings.keep_mute = true;
+        let json: serde_json::Value = serde_json::from_slice(&settings_json(&settings, malformed).unwrap()).unwrap();
+        assert_eq!(json["hooks"]["lock"], 42);
+        assert_eq!(json["keep_mute"], true);
     }
 }
 
