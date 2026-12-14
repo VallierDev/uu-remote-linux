@@ -18,7 +18,7 @@ async fn connect(input: Arc<InputInjector>, desktop: bool,
     let screen = Arc::new(ScreenCapture::unavailable("synthetic locked desktop".into()));
     let host = WebRtcSession::new(screen, input, crate::signaling::SignalingClient::disconnected(),
         desktop, crate::session_ice::SessionIce::virtual_net(host_setting), portal,
-        crate::input::Controller::Other).await.unwrap();
+        crate::input::Controller::Other, crate::session_hooks::SessionKind::Account).await.unwrap();
     let pc = Arc::new(APIBuilder::new().with_setting_engine(viewer_setting).build().new_peer_connection(RTCConfiguration::default()).await.unwrap());
     let (tx, messages) = mpsc::unbounded_channel();
     let mut channels = HashMap::new();
@@ -189,7 +189,7 @@ async fn closing_unnegotiated_peers_releases_callback_state() {
         let peer = WebRtcSession::new(capture, input,
             crate::signaling::SignalingClient::disconnected(), desktop,
             crate::session_ice::SessionIce::local(), None,
-            crate::input::Controller::Other).await.unwrap();
+            crate::input::Controller::Other, crate::session_hooks::SessionKind::Account).await.unwrap();
         let weak = Arc::downgrade(&peer.pc);
         peer.pc.close().await.unwrap();
         drop(peer);
