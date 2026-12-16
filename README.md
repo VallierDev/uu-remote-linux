@@ -150,6 +150,8 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 设置 `UU_WAYLAND_MULTISCREEN=1` 后，手机端可选择并切换物理显示器；`UU_WAYLAND_OUTPUT` 指定默认屏幕。画面与绝对鼠标定位同步切换，支持不同分辨率、缩放和桌面位置。
 
+未开启多屏切换时，主机仍会在每次建立桌面连接时重新读取合成器的输出尺寸：如果启动时绑定的那块输出已经消失（显示器休眠/拔出后 Hyprland 切换成 headless 兜底屏，或分辨率被改动），会先重新绑定到当前可采集的输出，再按新尺寸启动编码器；否则编码器会带着过期尺寸启动并立刻退出。
+
 X11 会话默认把所有显示器拼成一张画面。设置 `UU_X11_MULTISCREEN=1` 后，主机按 `xrandr --listmonitors` 列出各个显示器，控制端可选择其中一块，只采集该区域，绝对鼠标坐标加上该屏幕在桌面中的偏移；默认屏幕为主显示器，`UU_X11_OUTPUT` 可指定其他屏幕（如 `HDMI-1`）。显示器布局在主机启动时读取，改动后需重启服务。此模式下控制端的「分辨率」改为缩放画面，不再修改显示模式。实验性：目前只有单元测试与 Xvfb 虚拟显示器实测，尚未经官方客户端实机验收。
 
 切屏复用同一条视频轨道，过渡期间暂停输入，发送新屏首帧后恢复；采集或编码失败、等待首帧超时会请求恢复原屏。Hyprland 在每次建立桌面连接时读取显示器清单，连接中也会检查插拔和分辨率、缩放、位置及方向变化。当前显示器拔出时会切到可用屏幕；没有可用屏幕时暂停画面和输入，直到有屏幕恢复。90°/270° 的非正方形竖屏会按旋转后的尺寸采集，绝对鼠标定位与画面对齐。180°、翻转和镜像屏幕暂未支持。已在 Omarchy / Hyprland 上用官方手机客户端实测 2560×1440（125%）与 1920×1080（133.33%）双屏切换及点击。
@@ -164,7 +166,7 @@ niri 会话在 `NIRI_SOCKET` 存在时直接通过 IPC 套接字查询已启用�
 | 真彩（4:4:4） | 支持（v0.1.15）：NVENC / libx264 的默认 FFmpeg 管线输出 H.264 High 4:4:4；`inproc-av` 原生 NVENC 输出 H.264 High 4:4:4 / HEVC FRExt；VAAPI 管线仍为 4:2:0，并如实回报给客户端 |
 | HDR | 未实现 |
 | 超级屏 / 虚拟显示器 | 未实现 |
-| 被控端防窥模式 | 实验性：KDE Plasma Wayland（portal）支持隐私屏保和关屏，Mac 4.43.0 已验证不启用、隐私屏保、关闭显示屏三种状态回显；`UU_PRIVACY_AUTO=picture` / `screen-off` 可在桌面连接时自动开启。GNOME Wayland（portal）仅支持通过 Mutter 关屏，被本机或远程输入点亮时主机会再次关屏，完整远控尚未验收。X11 会话支持关屏（`xrandr` 把每个输出的 gamma/亮度归零，物理屏变黑而采集画面不变），只支持关屏、不支持壁纸，会覆盖夜间模式等自定义 gamma，本地键鼠不会被禁用。主机会记住控制端上次的选择，设 `UU_PRIVACY_REMEMBER=1` 后才在下次桌面连接时自动套用；见 [docs/privacy-screen.md](docs/privacy-screen.md) |
+| 被控端防窥模式 | 实验性：KDE Plasma Wayland（portal）支持隐私屏保和关屏，Mac 4.43.0 已验证不启用、隐私屏保、关闭显示屏三种状态回显；`UU_PRIVACY_AUTO=picture` / `screen-off` 可在桌面连接时自动开启。GNOME Wayland（portal）仅支持通过 Mutter 关屏，被本机或远程输入点亮时主机会再次关屏，完整远控尚未验收。X11 会话支持关屏（`xrandr` 把每个输出的 gamma/亮度归零，物理屏变黑而采集画面不变），只支持关屏、不支持壁纸，会覆盖夜间模式等自定义 gamma，本地键鼠不会被禁用。Hyprland / Omarchy（wlroots 原生 Wayland 后端）进入防窥时用 `omarchy-system-lock` 真正锁屏（需要密码），用 `hyprctl eval` 的 `hl.device` 禁用本机物理键鼠（保留远程虚拟键鼠和电源键/合盖开关），并通过 `wlr-gamma-control` 把每个物理输出的 gamma LUT 归零（两种模式都是物理黑屏，采集和远控不受影响，DPMS 保持开启）；退出/崩溃后恢复输入和 gamma，但会话保持锁定。主机会记住控制端上次的选择，设 `UU_PRIVACY_REMEMBER=1` 后才在下次桌面连接时自动套用；见 [docs/privacy-screen.md](docs/privacy-screen.md) |
 | 麦克风（控制端声音传到被控端） | 实验性：Opus → 虚拟麦克风，需 `UU_MICROPHONE=1`；支持 PulseAudio / PipeWire-pulse，见 [说明](docs/remote-microphone.md) |
 | 魔兽世界排队提醒等插件 | 不支持，会明确告诉客户端「无插件」 |
 | Linux 系统登录界面 | 还不支持控制开机后的系统登录界面（还没有人登录 Linux 桌面时）；这种情况可以用无头模式或虚拟桌面（见下文）。注意：这里说的是 Linux 系统登录，**不登录 UU 账号**现在可以通过「远程协助」使用 |

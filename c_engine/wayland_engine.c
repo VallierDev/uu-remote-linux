@@ -20,6 +20,7 @@
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
+#include "wlr-gamma-control-unstable-v1-client-protocol.h"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct wl_display *display;
@@ -59,6 +60,7 @@ static struct zwp_virtual_keyboard_v1 *keyboard;
 static struct zwlr_output_power_manager_v1 *power_manager;
 static struct zwlr_output_power_v1 *power;
 static int power_failed;
+static struct zwlr_gamma_control_manager_v1 *gamma_manager;
 static struct xkb_context *xkb;
 static struct xkb_keymap *keymap;
 static struct xkb_state *key_state;
@@ -77,6 +79,9 @@ struct output {
     int transform,scale,x,y,refresh;
     uint32_t id,width,height;
     uint64_t revision;
+    struct zwlr_gamma_control_v1 *gamma;
+    int gamma_size,gamma_failed;
+    int gamma_unsupported; /* output reported no usable gamma table (headless fallback) */
 };
 static struct output outputs[32];
 static unsigned output_count, selected;
@@ -338,6 +343,23 @@ static void output_scale(void*d,struct wl_output*o,int32_t scale) {
 static void output_name(void*d,struct wl_output*o,const char*name) { snprintf(((struct output*)d)->name,128,"%s",name); }
 static void output_description(void*d,struct wl_output*o,const char*desc) {}
 static const struct wl_output_listener output_listener={output_geometry,output_mode,output_done,output_scale,output_name,output_description};
+/* Per-output gamma control (wlr-gamma-control-unstable-v1) used by the Hyprland privacy
+   backend. Zeroing the scanout gamma LUT blacks the physical monitor while the compositor
+   keeps rendering, so screencopy capture and remote input stay usable. */
+static void gamma_size(void*d,struct zwlr_gamma_control_v1*g,uint32_t size) {
+    struct output *output=d;
+    if(size==0 || size>(1u<<20)) { output->gamma_failed=1; return; }
+    output->gamma_size=(int)size;
+}
+static void gamma_failure(void*d,struct zwlr_gamma_control_v1*g) { ((struct output*)d)->gamma_failed=1; }
+static const struct zwlr_gamma_control_v1_listener gamma_listener={gamma_size,gamma_failure};
+static void gamma_destroy_output(struct output *output) {
+    if(output->gamma) zwlr_gamma_control_v1_destroy(output->gamma);
+    output->gamma=NULL; output->gamma_size=0; output->gamma_failed=0;
+}
+static void gamma_destroy_all(void) {
+    for(unsigned i=0;i<output_count;i++) gamma_destroy_output(&outputs[i]);
+}
 static unsigned dma_format_bit(uint32_t format) {
     switch(format) {
         case 0x34325258: return 1; /* DRM_FORMAT_XRGB8888 */
@@ -371,11 +393,13 @@ static void global(void*d,struct wl_registry*r,uint32_t id,const char*interface,
     else if (!strcmp(interface,"zwlr_virtual_pointer_manager_v1") && version>=2) pointer_manager=wl_registry_bind(r,id,&zwlr_virtual_pointer_manager_v1_interface,2);
     else if (!strcmp(interface,"zwp_virtual_keyboard_manager_v1")) keyboard_manager=wl_registry_bind(r,id,&zwp_virtual_keyboard_manager_v1_interface,1);
     else if (!strcmp(interface,"zwlr_output_power_manager_v1")) power_manager=wl_registry_bind(r,id,&zwlr_output_power_manager_v1_interface,1);
+    else if (!strcmp(interface,"zwlr_gamma_control_manager_v1")) gamma_manager=wl_registry_bind(r,id,&zwlr_gamma_control_manager_v1_interface,1);
 }
 static void global_remove(void*d,struct wl_registry*r,uint32_t id) {
     for(unsigned i=0;i<output_count;i++) {
         struct output *output=&outputs[i];
         if(output->handle && output->id==id) {
+            gamma_destroy_output(output);
             if(wl_output_get_version(output->handle)>=WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(output->handle);
             else wl_output_destroy(output->handle);
             output->handle=NULL;output->name[0]=0;
@@ -591,9 +615,12 @@ static void reset(void) {
     if(keyboard) zwp_virtual_keyboard_v1_destroy(keyboard);
     if(pointer) zwlr_virtual_pointer_v1_destroy(pointer);
     if(power) zwlr_output_power_v1_destroy(power);
+    gamma_destroy_all();
     if(keyboard_manager) zwp_virtual_keyboard_manager_v1_destroy(keyboard_manager);
     if(pointer_manager) zwlr_virtual_pointer_manager_v1_destroy(pointer_manager);
     if(power_manager) zwlr_output_power_manager_v1_destroy(power_manager);
+    if(gamma_manager) zwlr_gamma_control_manager_v1_destroy(gamma_manager);
+    gamma_manager=NULL;
     if(copy_manager) zwlr_screencopy_manager_v1_destroy(copy_manager);
     if(dmabuf) zwp_linux_dmabuf_v1_destroy(dmabuf);
     for(unsigned i=0;i<output_count;i++) if(outputs[i].handle) wl_output_destroy(outputs[i].handle);
@@ -691,6 +718,19 @@ int uu_wl_output_valid(void) {
     pthread_mutex_unlock(&lock);
     return valid;
 }
+/* Connector name of the output this connection currently captures. The host uses it to notice
+   that the output it bound at start is gone (monitor sleep, unplug, headless fallback) and must
+   re-bind before an encoder starts at a stale size. */
+int uu_wl_selected_output(char *out,size_t len) {
+    pthread_mutex_lock(&lock);
+    int result=-1;
+    if(initialized && out && len && outputs[selected].name[0]) {
+        size_t size=strlen(outputs[selected].name);
+        if(size<len) {memcpy(out,outputs[selected].name,size+1); result=0;}
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
 /* Switch the pointer binding and main-process capture atomically; encoder subprocesses
    select their own output via UU_WAYLAND_OUTPUT. Keyboard identity stays unchanged. */
 static int select_output(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
@@ -748,6 +788,90 @@ int uu_wl_wake(void) {
         if(sync_display()==0 && !power_failed) result=0;
     }
     pthread_mutex_unlock(&lock); return result;
+}
+/* Whether this connection can drive output gamma (wlr-gamma-control-unstable-v1). */
+int uu_wl_gamma_available(void) {
+    pthread_mutex_lock(&lock);
+    int available=initialized && gamma_manager && output_count>0;
+    pthread_mutex_unlock(&lock);
+    return available ? 1:0;
+}
+/* Black out every output by writing an all-zero gamma ramp. The gamma control objects stay
+   owned by this connection until uu_wl_gamma_restore (or connection close, which makes the
+   compositor restore the original LUT automatically). Outputs that cannot take a gamma table
+   (the compositor's headless fallback output while the physical monitor is DPMS-off/disconnected)
+   are skipped: there is no physical scanout to blank, and the session lock covers the seat. A
+   gamma-capable output that rejects the zero table still fails the whole call and rolls back. */
+int uu_wl_gamma_black(void) {
+    pthread_mutex_lock(&lock);
+    static int skipped_logged;
+    int result=-1;
+    if(!initialized || !gamma_manager || !output_count) goto end;
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(!output->handle || output->gamma_unsupported) continue;
+        if(!output->gamma) {
+            output->gamma_size=0; output->gamma_failed=0;
+            output->gamma=zwlr_gamma_control_manager_v1_get_gamma_control(gamma_manager,output->handle);
+            if(!output->gamma) { output->gamma_unsupported=1; continue; }
+            zwlr_gamma_control_v1_add_listener(output->gamma,&gamma_listener,output);
+        }
+    }
+    /* First roundtrip delivers gamma_size (or failed) for new controls. */
+    if(sync_display()!=0) goto rollback;
+    int prepared=0, skipped=0;
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(!output->handle) continue;
+        if(output->gamma_unsupported || !output->gamma || output->gamma_failed || output->gamma_size<=0) {
+            if(output->gamma) gamma_destroy_output(output);
+            output->gamma_unsupported=1;
+            skipped++;
+        } else prepared++;
+    }
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(!output->handle || !output->gamma) continue;
+        size_t bytes=(size_t)output->gamma_size*3*sizeof(uint16_t);
+        int fd=memfd_create("uuremote-gamma",MFD_CLOEXEC);
+        if(fd<0) goto rollback;
+        if(ftruncate(fd,(off_t)bytes)!=0) { close(fd); goto rollback; }
+        zwlr_gamma_control_v1_set_gamma(output->gamma,fd);
+        close(fd);
+    }
+    /* Second roundtrip ensures the compositor processed set_gamma and reported any failure. */
+    if(sync_display()!=0) goto rollback;
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(output->handle && output->gamma && (output->gamma_failed || output->gamma_size<=0)) goto rollback;
+    }
+    if(skipped && !skipped_logged) {
+        fprintf(stderr,"Wayland gamma: %d output(s) without gamma control skipped (no physical scanout to blank)\n",skipped);
+        skipped_logged=1;
+    } else if(!skipped) skipped_logged=0;
+    (void)prepared;
+    result=0;
+    goto end;
+rollback:
+    gamma_destroy_all();
+    if(display) sync_display();
+end:
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+/* Destroy every gamma control, which restores the original output gamma tables. Safe to call
+   when the engine is not initialized (for example from crash recovery in a fresh process:
+   the previous client's connection close already reset the LUT). */
+int uu_wl_gamma_restore(void) {
+    pthread_mutex_lock(&lock);
+    int result=0, held=0;
+    if(initialized) {
+        for(unsigned i=0;i<output_count;i++) if(outputs[i].gamma) held=1;
+        gamma_destroy_all();
+        if(held && sync_display()!=0) result=-1;
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
 }
 /* The callback borrows the DMA-BUF under the capture lock. It must finish GPU
  * reads before returning; only then may this buffer be reused by the compositor. */

@@ -7,6 +7,7 @@ crate::engine_ffi! { crate::engine_plugin::Engine::Wayland;
     fn uu_wl_select_output(name: *const libc::c_char, width: u32, height: u32) -> i32;
     fn uu_wl_select_output_scaled(name: *const libc::c_char, width: u32, height: u32, scale: f64) -> i32;
     fn uu_wl_output_valid() -> i32;
+    fn uu_wl_selected_output(name: *mut libc::c_char, len: usize) -> i32;
     fn uu_wl_init(out_w: *mut i32, out_h: *mut i32) -> i32;
     fn uu_wl_capture(buffer: *mut u8, length: usize) -> i32;
     fn uu_wl_capture_dmabuf_cancel() -> i32;
@@ -15,6 +16,9 @@ crate::engine_ffi! { crate::engine_plugin::Engine::Wayland;
     fn uu_wl_button(button: i32, pressed: i32) -> i32;
     fn uu_wl_key(symbol: u64, pressed: i32) -> i32;
     fn uu_wl_wake() -> i32;
+    fn uu_wl_gamma_available() -> i32;
+    fn uu_wl_gamma_black() -> i32;
+    fn uu_wl_gamma_restore() -> i32;
     fn uu_wl_release_all() -> i32;
     fn uu_wl_type_utf8(text: *const libc::c_char) -> i32;
     fn uu_wl_text_ready() -> i32;
@@ -60,7 +64,69 @@ pub fn init() -> Result<(u32,u32),String> {
     if !outputs().is_empty() {
         BINDING.get_or_init(||select(0)).as_ref().map_err(Clone::clone)?;
     }
+    // The engine keeps the output it bound at start. A monitor that slept, was unplugged or was
+    // replaced by a headless fallback leaves that geometry behind; a desktop opened afterwards
+    // would start its encoder at the stale size and abort on the capture size check.
+    let size=realign_geometry(size).unwrap_or(size);
     Ok(input_size(size))
+}
+
+/// One-shot compositor inventory, independent of the UU_WAYLAND_MULTISCREEN opt-in.
+fn compositor_outputs()->Result<Vec<Output>,&'static str> {
+    if std::env::var_os("NIRI_SOCKET").is_some_and(|v|!v.is_empty()) {return query_niri();}
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v|!v.is_empty()) {return query_hyprland();}
+    Err("Wayland compositor monitor query unavailable")
+}
+
+/// Connector name the native engine captures right now; `None` when this build or an older
+/// engine plugin cannot report it.
+fn engine_output_name()->Option<String> {
+    #[cfg(all(target_os="linux",feature="wayland"))]
+    {
+        let mut buffer=[0 as libc::c_char;128];
+        if unsafe {uu_wl_selected_output(buffer.as_mut_ptr(),buffer.len())}!=0 {return None;}
+        let name=unsafe {std::ffi::CStr::from_ptr(buffer.as_ptr())}.to_string_lossy().into_owned();
+        return (!name.is_empty()).then_some(name);
+    }
+    #[cfg(not(all(target_os="linux",feature="wayland")))]
+    None
+}
+
+/// Re-bind the native engine when the output it captures at start is gone or changed mode.
+/// `UU_WAYLAND_MULTISCREEN` owns live switching and never reaches this; the one-shot query keeps
+/// a plain host from starting the next encoder at a size the compositor no longer has.
+fn realign_geometry(bound:(u32,u32))->Option<(u32,u32)> {
+    let outputs=compositor_outputs().ok()?;
+    let name=engine_output_name();
+    let candidates=realign_candidates(bound,name.as_deref(),&outputs);
+    log::debug!("Wayland capture geometry: engine={}x{} output={:?} compositor_outputs={} rebind={}",
+        bound.0,bound.1,name,outputs.len(),candidates.first().map_or("-",|o|o.name.as_str()));
+    let target=candidates.into_iter().find(|o|bind_wayland(o).is_ok())?;
+    log::info!("Wayland output changed since start ({}x{} -> {}x{}); re-bound capture",bound.0,bound.1,target.width,target.height);
+    Some((target.width,target.height))
+}
+
+/// Outputs worth binding, in order: the connector this engine already captures when it survives
+/// with a new mode, otherwise every capturable output. Empty means "keep the current capture".
+fn realign_candidates(bound:(u32,u32),bound_name:Option<&str>,outputs:&[Output])->Vec<Output> {
+    if outputs.is_empty() {return Vec::new();}
+    match bound_name {
+        Some(name)=>match outputs.iter().find(|o|o.name==name) {
+            Some(current) if (current.width,current.height)==bound=>Vec::new(),
+            // Same connector, new mode: try it first, then any other capturable output.
+            Some(current)=>std::iter::once(current.clone())
+                .chain(outputs.iter().filter(|o|o.name!=name).cloned()).collect(),
+            // The bound connector is gone (monitor sleep, unplug, headless fallback): use another.
+            None=>outputs.to_vec(),
+        },
+        // Without a name (older engine) only a vanished geometry justifies a re-bind, so a
+        // multi-monitor host that never opted into live switching keeps its output.
+        None=>if geometry_missing(bound,outputs) {outputs.to_vec()} else {Vec::new()},
+    }
+}
+
+fn geometry_missing(bound:(u32,u32),outputs:&[Output])->bool {
+    !outputs.is_empty() && !outputs.iter().any(|o|(o.width,o.height)==bound)
 }
 
 fn engine_init() -> Result<(u32,u32),String> {
@@ -88,6 +154,36 @@ pub fn wake()->Result<(),String> {
     { let result=unsafe { uu_wl_wake() }; if result==0 { return Ok(()); } return Err("Wayland output power control unavailable".into()); }
     #[cfg(not(all(target_os="linux", feature="wayland")))]
     Err("Wayland output power control unavailable".into())
+}
+/// Whether the connected compositor exposes wlr-gamma-control on this engine connection.
+pub fn gamma_available() -> bool {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    { return unsafe { uu_wl_gamma_available() } == 1; }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    { false }
+}
+/// Zero every output's scanout gamma LUT, keeping the compositor rendering. The gamma controls
+/// stay alive until `gamma_restore` or process exit (when the compositor resets the LUT).
+pub fn gamma_black() -> Result<(),String> {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    {
+        let result=unsafe { uu_wl_gamma_black() };
+        if result==0 { return Ok(()); }
+        return Err("Wayland gamma control failed (wlr-gamma-control unavailable or an output rejected the zero gamma table)".into());
+    }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    Err("Wayland gamma control unavailable in this build".into())
+}
+/// Destroy the gamma controls, restoring the original output gamma tables.
+pub fn gamma_restore() -> Result<(),String> {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    {
+        let result=unsafe { uu_wl_gamma_restore() };
+        if result==0 { return Ok(()); }
+        return Err("Wayland gamma restore failed".into());
+    }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    Err("Wayland gamma control unavailable in this build".into())
 }
 pub fn move_pointer(x:i32,y:i32,relative:bool)->i32 {
     #[cfg(all(target_os="linux", feature="wayland"))]
@@ -175,6 +271,26 @@ mod tests {
         assert_eq!(super::capture_fps(None),Ok(60));
         for fps in [5,15,30,60,90,144] {assert_eq!(super::capture_fps(Some(&fps.to_string())),Ok(fps));}
         for value in ["0","4","145","-1","NaN",""] {assert!(super::capture_fps(Some(value)).is_err());}
+    }
+    #[test]
+    fn realign_keeps_the_bound_output_and_follows_it_when_it_changes() {
+        let output=|name:&str,w,h| super::Output {name:name.into(),width:w,height:h,..Default::default()};
+        let fallback=output("FALLBACK",1920,1080);
+        // The bound connector is still there at the same size: keep capturing it.
+        assert!(super::realign_candidates((1920,1080),Some("FALLBACK"),&[fallback.clone()]).is_empty());
+        // Same connector, new mode: re-bind that connector first, then other capturable outputs.
+        let candidates=super::realign_candidates((3840,2160),Some("DP-1"),&[fallback.clone(),output("DP-1",2560,1440)]);
+        assert_eq!(candidates.iter().map(|o|o.name.as_str()).collect::<Vec<_>>(),["DP-1","FALLBACK"]);
+        // Bound connector gone after sleep/unplug: fall back to a capturable output.
+        let candidates=super::realign_candidates((3840,2160),Some("DP-1"),&[fallback.clone()]);
+        assert_eq!(candidates.iter().map(|o|o.name.as_str()).collect::<Vec<_>>(),["FALLBACK"]);
+        // A headless fallback with the same size as the sleeping monitor still re-binds.
+        let candidates=super::realign_candidates((1920,1080),Some("HDMI-A-1"),&[fallback.clone()]);
+        assert_eq!(candidates.len(),1);
+        // Engine without the name query: only a vanished geometry re-binds.
+        assert!(super::realign_candidates((3840,2160),None,&[output("DP-1",3840,2160)]).is_empty());
+        assert_eq!(super::realign_candidates((3840,2160),None,&[fallback]).len(),1);
+        assert!(super::realign_candidates((3840,2160),None,&[]).is_empty());
     }
 }
 

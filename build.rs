@@ -129,7 +129,7 @@ fn main() {
             build.flag_if_supported("-Wno-unused-parameter"); // protocol listener signatures
             build.file("c_engine/wayland_engine.c").include(&out);
             let mut sources = vec!["c_engine/wayland_engine.c".to_owned()];
-            for name in ["wlr-screencopy-unstable-v1", "wlr-virtual-pointer-unstable-v1", "virtual-keyboard-unstable-v1", "wlr-output-power-management-unstable-v1", "linux-dmabuf-unstable-v1"] {
+            for name in ["wlr-screencopy-unstable-v1", "wlr-virtual-pointer-unstable-v1", "virtual-keyboard-unstable-v1", "wlr-output-power-management-unstable-v1", "linux-dmabuf-unstable-v1", "wlr-gamma-control-unstable-v1"] {
                 let xml = format!("c_engine/wayland-protocols/{name}.xml");
                 println!("cargo:rerun-if-changed={xml}");
                 for (mode, suffix) in [("client-header", "client-protocol.h"), ("private-code", "protocol.c")] {

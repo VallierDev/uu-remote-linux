@@ -19,6 +19,19 @@ X11 会话（Xorg，或显式 `UU_DESKTOP_BACKEND=x11`）支持关屏：用 `xra
 模式；会覆盖夜间模式等自定义 gamma；本地键鼠不会被禁用（这一点与 KDE 关屏不同）。进入前把各输出的
 gamma/亮度写进恢复记录，退出、服务停止或崩溃后由 guard 恢复（读到的亮度为 0 视为上次崩溃残留，恢复为 1.0）。
 
+Hyprland / Omarchy（wlroots 原生 Wayland 后端）支持隐私屏保和关屏两种模式：进入时先通过
+`omarchy-system-lock` 锁定会话（Quickshell 的 ext-session-lock，需要密码解锁），再用 `hyprctl eval`
+的 `hl.device` 禁用本机物理键盘、鼠标、触摸屏和触摸板（保留远程虚拟键盘/指针 `hl-virtual-*` /
+`unknown-device`、电源键、合盖开关和 `video-bus`），并通过主机已有 Wayland 连接上的
+`wlr-gamma-control-unstable-v1` 把每个物理输出的 gamma LUT 全部置零。两种模式本机物理屏都保持黑屏；
+合成器继续正常渲染，采集和远控画面不变、可继续操作。不使用 DPMS 关屏（Hyprland 在 DPMS 关闭时停止渲染，
+screencopy 会出黑帧或卡住），而是循环唤醒显示器并在显示器出现后重新置零 gamma，避免 Omarchy 锁屏
+空闲 5 秒关屏后掉成 headless 兜底屏。物理屏因休眠/断开只剩 headless 兜底输出时 gamma 控制跳过该输出
+（依赖会话锁），物理输出回来后再置零。`hyprsunset` 使用的 CTM 不受影响。退出、断开或正常停止时
+重新启用本机输入、销毁 gamma 控制对象恢复 LUT 并唤醒显示，但不会自动解锁会话（锁是 Quickshell 的，
+需要密码）。主机崩溃时 Wayland 连接关闭会让 Hyprland 自动恢复 LUT，guard 用 `hyprctl` 重新启用输入，
+下次启动也会清理恢复记录。
+
 壁纸模式：窗口随物理屏禁用迁到虚拟输出后，重新启用物理屏，把虚拟输出设为主屏、用 KWin 脚本把窗口
 留在虚拟输出上，再由 `privacy-wallpaper` 子进程在每块物理屏上全屏置顶显示 Plasma 当前桌面壁纸和
 “此设备正在被远程控制”。物理屏开着时 uinput 绝对坐标覆盖整个布局，主机按虚拟输出在布局中的位置换算。
@@ -46,6 +59,23 @@ framebuffer stays untouched, so capture and the remote picture are unaffected. S
 mode; it overrides custom gamma such as night light; local input is not disabled (unlike KDE screen-off).
 Each output's gamma and brightness is written to the recovery record first, and the guard restores it on
 exit, service stop or after a crash (a brightness read as 0 is a crash left-over restored to 1.0).
+
+Hyprland / Omarchy (native wlroots Wayland backend) supports both picture and screen-off modes: entering
+locks the session through `omarchy-system-lock` (Quickshell's ext-session-lock, unlock needs the password),
+disables local physical keyboards, pointers, touchscreens and touchpads with `hyprctl eval` `hl.device`
+(keeping the remote virtual keyboard/pointer `hl-virtual-*` / `unknown-device`, power buttons, lid switch
+and `video-bus`), and sets every physical output's gamma LUT to zero through `wlr-gamma-control-unstable-v1`
+on the host's existing Wayland connection. Both modes keep the physical screen black while the compositor
+keeps rendering, so capture and remote control keep working. It does not turn DPMS off (Hyprland stops
+rendering while DPMS is off, producing black or stalled screencopy frames); instead a loop keeps the
+display awake and re-applies the zero gamma when an output appears, so Omarchy's 5 s idle blank does not
+drop the compositor to a headless fallback. An output that cannot take a gamma table (the headless fallback
+left when the monitor sleeps/disconnects) is skipped and covered by the session lock; the LUT is zeroed
+again when a physical output returns. `hyprsunset`'s CTM is unaffected. Leaving, disconnecting or a normal
+stop re-enables local input, destroys the gamma controls to restore the LUT and wakes the display, but does
+not unlock the session (the lock is Quickshell's and needs the password). On a host crash the closed
+Wayland connection makes Hyprland reset the LUT, the guard re-enables input with `hyprctl`, and the next
+start still clears the recovery record.
 
 Wallpaper mode: after the windows have moved to the virtual output, the physical outputs are turned
 back on as secondary outputs, a KWin script keeps the windows on the virtual one, and the
@@ -211,6 +241,8 @@ The module has a desktop-independent controller with shared parts, and one backe
 | `kde/` | KDE 后端：`outputs.rs` kscreen-doctor 布局，`input.rs` KWin 输入设备，`kwin.rs` KWin 脚本，`mod.rs` 编排 |
 | `gnome.rs` | GNOME 后端：Mutter PowerSaveMode 关屏，唤醒后重新关屏 / Mutter PowerSaveMode screen-off, re-off after a wake |
 | `x11.rs` | X11 后端：`xrandr` gamma/亮度归零关屏，崩溃后由 guard 恢复 / xrandr gamma screen-off, guard-restored after a crash |
+| `hyprland.rs` | Hyprland 后端：通过 `wlr-gamma-control` 把输出 gamma 归零黑屏，崩溃自动恢复 / wlr-gamma-control zero gamma blackout, restored on leave or connection close |
+| `hyprland.rs` | Hyprland 后端：`wlr-gamma-control` 把每个输出 gamma LUT 置零（屏保/关屏均为物理黑屏，采集不受影响），退出或崩溃后恢复 / zero gamma LUTs via wlr-gamma-control, restored on leave or crash |
 
 新增桌面（X11、GNOME…）只需实现 `Backend` 并在 `backend::detect` / `backend::named` 登记：
 `enter` 在每一步改动之前通过 `Journal::save` 写入足以撤销它的数据；`leave` 只依据这些数据撤销，
