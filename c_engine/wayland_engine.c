@@ -81,6 +81,7 @@ struct output {
     uint64_t revision;
     struct zwlr_gamma_control_v1 *gamma;
     int gamma_size,gamma_failed;
+    int gamma_unsupported; /* output reported no usable gamma table (headless fallback) */
 };
 static struct output outputs[32];
 static unsigned output_count, selected;
@@ -797,35 +798,40 @@ int uu_wl_gamma_available(void) {
 }
 /* Black out every output by writing an all-zero gamma ramp. The gamma control objects stay
    owned by this connection until uu_wl_gamma_restore (or connection close, which makes the
-   compositor restore the original LUT automatically). Returns 0 only if every output accepted
-   the zero table; any failure destroys all controls so no monitor is left half-covered. */
+   compositor restore the original LUT automatically). Outputs that cannot take a gamma table
+   (the compositor's headless fallback output while the physical monitor is DPMS-off/disconnected)
+   are skipped: there is no physical scanout to blank, and the session lock covers the seat. A
+   gamma-capable output that rejects the zero table still fails the whole call and rolls back. */
 int uu_wl_gamma_black(void) {
     pthread_mutex_lock(&lock);
+    static int skipped_logged;
     int result=-1;
     if(!initialized || !gamma_manager || !output_count) goto end;
     for(unsigned i=0;i<output_count;i++) {
         struct output *output=&outputs[i];
-        if(!output->handle) continue;
+        if(!output->handle || output->gamma_unsupported) continue;
         if(!output->gamma) {
             output->gamma_size=0; output->gamma_failed=0;
             output->gamma=zwlr_gamma_control_manager_v1_get_gamma_control(gamma_manager,output->handle);
-            if(!output->gamma) goto rollback;
+            if(!output->gamma) { output->gamma_unsupported=1; continue; }
             zwlr_gamma_control_v1_add_listener(output->gamma,&gamma_listener,output);
         }
     }
     /* First roundtrip delivers gamma_size (or failed) for new controls. */
     if(sync_display()!=0) goto rollback;
-    int prepared=0;
+    int prepared=0, skipped=0;
     for(unsigned i=0;i<output_count;i++) {
         struct output *output=&outputs[i];
         if(!output->handle) continue;
-        if(!output->gamma || output->gamma_failed || output->gamma_size<=0) goto rollback;
-        prepared++;
+        if(output->gamma_unsupported || !output->gamma || output->gamma_failed || output->gamma_size<=0) {
+            if(output->gamma) gamma_destroy_output(output);
+            output->gamma_unsupported=1;
+            skipped++;
+        } else prepared++;
     }
-    if(!prepared) goto rollback;
     for(unsigned i=0;i<output_count;i++) {
         struct output *output=&outputs[i];
-        if(!output->gamma) continue;
+        if(!output->handle || !output->gamma) continue;
         size_t bytes=(size_t)output->gamma_size*3*sizeof(uint16_t);
         int fd=memfd_create("uuremote-gamma",MFD_CLOEXEC);
         if(fd<0) goto rollback;
@@ -837,8 +843,13 @@ int uu_wl_gamma_black(void) {
     if(sync_display()!=0) goto rollback;
     for(unsigned i=0;i<output_count;i++) {
         struct output *output=&outputs[i];
-        if(output->gamma && (output->gamma_failed || output->gamma_size<=0)) goto rollback;
+        if(output->handle && output->gamma && (output->gamma_failed || output->gamma_size<=0)) goto rollback;
     }
+    if(skipped && !skipped_logged) {
+        fprintf(stderr,"Wayland gamma: %d output(s) without gamma control skipped (no physical scanout to blank)\n",skipped);
+        skipped_logged=1;
+    } else if(!skipped) skipped_logged=0;
+    (void)prepared;
     result=0;
     goto end;
 rollback:

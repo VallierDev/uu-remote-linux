@@ -112,29 +112,54 @@ fn restore_input(devices: &[String]) -> Result<(), String> {
 //
 // Omarchy's lock blanks the displays after a few seconds of no input, which turns DPMS off and
 // stops Hyprland rendering (black capture). While a viewer is connected the host pokes the output
-// power back on, so the lock screen and the stream stay visible.
+// power back on, so the lock screen and the stream stay visible. The same loop re-applies the zero
+// gamma table: at enter time the compositor may have only its headless fallback output (monitor
+// DPMS-off or disconnected, which cannot take a gamma table); once a physical output shows up
+// (monitor wake, replug, unlock wake) it must be blacked out too.
 
-static KEEP_AWAKE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+struct KeepAwake { cancel: Arc<AtomicBool>, handle: Option<std::thread::JoinHandle<()>> }
+static KEEP_AWAKE: Mutex<Option<KeepAwake>> = Mutex::new(None);
 
 fn start_keep_awake() {
+    stop_keep_awake();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut slot = KEEP_AWAKE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(previous) = slot.replace(cancel.clone()) { previous.store(true, Ordering::SeqCst); }
-    drop(slot);
-    std::thread::spawn(move || {
-        while !cancel.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(2));
-            if cancel.load(Ordering::SeqCst) { break; }
-            if let Err(e) = crate::capture::keep_display_awake() {
-                log::warn!("Privacy Hyprland keep-awake: {e}");
+    let flag = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let mut tick = 0u32;
+        let mut gamma_error_logged = false;
+        loop {
+            for _ in 0..10 {
+                if flag.load(Ordering::SeqCst) { return; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if flag.load(Ordering::SeqCst) { return; }
+            tick += 1;
+            if tick % 2 == 0 {
+                if let Err(e) = crate::capture::keep_display_awake() {
+                    log::warn!("Privacy Hyprland keep-awake: {e}");
+                }
+            }
+            match crate::wayland::gamma_black() {
+                Ok(()) => gamma_error_logged = false,
+                Err(e) => if !gamma_error_logged {
+                    log::warn!("Privacy Hyprland gamma blackout re-apply failed: {e}");
+                    gamma_error_logged = true;
+                }
             }
         }
     });
+    let mut slot = KEEP_AWAKE.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(KeepAwake { cancel, handle: Some(handle) });
 }
 
 fn stop_keep_awake() {
-    let mut slot = KEEP_AWAKE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(cancel) = slot.take() { cancel.store(true, Ordering::SeqCst); }
+    // Join before the caller restores gamma, so a tick already in flight cannot re-black the
+    // outputs after the restore. The loop checks the cancellation flag every 100 ms.
+    let entry = KEEP_AWAKE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut entry) = entry {
+        entry.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = entry.handle.take() { let _ = handle.join(); }
+    }
 }
 
 // ---- Detection and backend ----------------------------------------------
