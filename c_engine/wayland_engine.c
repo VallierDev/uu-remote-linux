@@ -691,6 +691,19 @@ int uu_wl_output_valid(void) {
     pthread_mutex_unlock(&lock);
     return valid;
 }
+/* Connector name of the output this connection currently captures. The host uses it to notice
+   that the output it bound at start is gone (monitor sleep, unplug, headless fallback) and must
+   re-bind before an encoder starts at a stale size. */
+int uu_wl_selected_output(char *out,size_t len) {
+    pthread_mutex_lock(&lock);
+    int result=-1;
+    if(initialized && out && len && outputs[selected].name[0]) {
+        size_t size=strlen(outputs[selected].name);
+        if(size<len) {memcpy(out,outputs[selected].name,size+1); result=0;}
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
 /* Switch the pointer binding and main-process capture atomically; encoder subprocesses
    select their own output via UU_WAYLAND_OUTPUT. Keyboard identity stays unchanged. */
 static int select_output(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
