@@ -313,7 +313,7 @@ async fn tool_command(args:&[String])->Result<(),String>{
             #[cfg(uu_gtk)] "terminal-ui"=>viewer::tools_ui::terminal(io,rx,&args[1],&args[2]).await,
             #[cfg(uu_gtk)] "files-ui"=>viewer::tools_ui::files(io,rx,&args[2]).await,
             #[cfg(uu_gtk)] "portmap-ui"=>viewer::tools_ui::portmap(io,rx,&args[2]).await,
-            "portmap"=>viewer::tools::cli::portmap(io,rx,&rules).await
+            "portmap"=>viewer::tools::cli::portmap(io,rx,&rules).await,
             _=>Err("Tool windows require the GTK build".into())}};
         tokio::pin!(operation);
         let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
