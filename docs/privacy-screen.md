@@ -19,6 +19,20 @@ X11 会话（Xorg，或显式 `UU_DESKTOP_BACKEND=x11`）支持关屏：用 `xra
 模式；会覆盖夜间模式等自定义 gamma；本地键鼠不会被禁用（这一点与 KDE 关屏不同）。进入前把各输出的
 gamma/亮度写进恢复记录，退出、服务停止或崩溃后由 guard 恢复（读到的亮度为 0 视为上次崩溃残留，恢复为 1.0）。
 
+Hyprland（wlroots 原生 Wayland 后端）支持隐私屏保和关屏两种模式：通过主机已有的 Wayland 连接和
+`wlr-gamma-control-unstable-v1` 协议把每个输出的 gamma LUT 全部置零，物理屏扫描输出变黑，而合成器
+继续正常渲染，采集和远控画面不变、可继续操作。不使用 DPMS 关屏（Hyprland 在 DPMS 关闭时停止渲染，
+screencopy 会出黑帧或卡住），也不屏蔽本地键鼠。两种模式在物理屏上都表现为黑屏；会覆盖自定义 gamma
+（`hyprsunset` 使用的 CTM 不受影响）。退出、断开或正常停止时销毁 gamma 控制对象恢复 LUT；主机崩溃时
+Wayland 连接关闭也会让 Hyprland 自动恢复，guard 和下次启动仍会清理恢复记录。
+
+Hyprland（wlroots 原生 Wayland 后端）支持隐私屏保和关屏：通过主机已有 Wayland 连接上的
+`wlr-gamma-control-unstable-v1` 把每个输出的 DRM gamma LUT 全部置零，物理扫描输出变黑而合成器继续
+正常渲染，所以 screencopy 远程采集和远控输入都不受影响，DPMS 保持开启（DPMS 关闭会让 Hyprland 停止渲染，
+采集变成黑帧）。两种请求都显示纯黑，主机按控制端请求的模式上报状态。该方式不占用 CTM，不影响 hyprsunset
+等夜间模式；不修改输入设备，本地键鼠不会被禁用（与 X11 相同）。退出或服务正常停止时销毁 gamma control
+恢复原始 LUT；主机崩溃时 Wayland 连接断开，合成器自动重置 LUT，guard 和下次启动再清除恢复记录。
+
 壁纸模式：窗口随物理屏禁用迁到虚拟输出后，重新启用物理屏，把虚拟输出设为主屏、用 KWin 脚本把窗口
 留在虚拟输出上，再由 `privacy-wallpaper` 子进程在每块物理屏上全屏置顶显示 Plasma 当前桌面壁纸和
 “此设备正在被远程控制”。物理屏开着时 uinput 绝对坐标覆盖整个布局，主机按虚拟输出在布局中的位置换算。
@@ -46,6 +60,25 @@ framebuffer stays untouched, so capture and the remote picture are unaffected. S
 mode; it overrides custom gamma such as night light; local input is not disabled (unlike KDE screen-off).
 Each output's gamma and brightness is written to the recovery record first, and the guard restores it on
 exit, service stop or after a crash (a brightness read as 0 is a crash left-over restored to 1.0).
+
+Hyprland (native wlroots Wayland backend) supports both picture and screen-off modes: using the host's
+existing Wayland connection and `wlr-gamma-control-unstable-v1`, every output's gamma LUT is set to zero, so
+physical scanout turns black while the compositor keeps rendering and capture/remote control keep working.
+It does not turn DPMS off (Hyprland stops rendering while DPMS is off, producing black or stalled screencopy
+frames) and does not block local input. Both modes look black on the physical screen; custom gamma is
+overridden (`hyprsunset`'s CTM is unaffected). Destroying the gamma controls on leave, disconnect or normal
+stop restores the LUT; on a host crash the closed Wayland connection makes Hyprland reset it, and the guard
+and next start still clear the recovery record.
+
+Hyprland (the native wlroots Wayland backend) supports both picture and screen-off through
+`wlr-gamma-control-unstable-v1` on the host's existing Wayland connection: every output's DRM gamma LUT is
+set to zero, so physical scanout turns black while the compositor keeps rendering normally. Screencopy
+capture and remote input are unaffected, and DPMS stays on (turning DPMS off stops Hyprland rendering and
+makes capture return black or stall). Both requests show pure black; the host reports the mode the viewer
+asked for. It does not use the CTM, so night light such as hyprsunset keeps working, and it does not touch
+input devices, so local input is not disabled (like X11). Leaving or a normal stop destroys the gamma
+controls and restores the original LUTs; on a host crash the Wayland connection closes and the compositor
+resets the LUTs itself, and the guard or next start clears the recovery record.
 
 Wallpaper mode: after the windows have moved to the virtual output, the physical outputs are turned
 back on as secondary outputs, a KWin script keeps the windows on the virtual one, and the
@@ -211,6 +244,8 @@ The module has a desktop-independent controller with shared parts, and one backe
 | `kde/` | KDE 后端：`outputs.rs` kscreen-doctor 布局，`input.rs` KWin 输入设备，`kwin.rs` KWin 脚本，`mod.rs` 编排 |
 | `gnome.rs` | GNOME 后端：Mutter PowerSaveMode 关屏，唤醒后重新关屏 / Mutter PowerSaveMode screen-off, re-off after a wake |
 | `x11.rs` | X11 后端：`xrandr` gamma/亮度归零关屏，崩溃后由 guard 恢复 / xrandr gamma screen-off, guard-restored after a crash |
+| `hyprland.rs` | Hyprland 后端：通过 `wlr-gamma-control` 把输出 gamma 归零黑屏，崩溃自动恢复 / wlr-gamma-control zero gamma blackout, restored on leave or connection close |
+| `hyprland.rs` | Hyprland 后端：`wlr-gamma-control` 把每个输出 gamma LUT 置零（屏保/关屏均为物理黑屏，采集不受影响），退出或崩溃后恢复 / zero gamma LUTs via wlr-gamma-control, restored on leave or crash |
 
 新增桌面（X11、GNOME…）只需实现 `Backend` 并在 `backend::detect` / `backend::named` 登记：
 `enter` 在每一步改动之前通过 `Journal::save` 写入足以撤销它的数据；`leave` 只依据这些数据撤销，

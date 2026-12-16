@@ -87,11 +87,9 @@ pub(crate) async fn wait(completion: Option<Completion>) {
 
 pub(crate) async fn lock(commands: &[String], kind: SessionKind) -> bool {
     if commands.is_empty() {
-        let mut command = Command::new("loginctl");
-        command.arg("lock-session").stdin(Stdio::null()).stdout(Stdio::null())
-            .stderr(Stdio::null()).kill_on_drop(true);
-        return matches!(timeout_at(Instant::now() + COMMAND_TIMEOUT, command.status()).await,
-            Ok(Ok(status)) if status.success());
+        // logind's lock-session is a no-op on Hyprland/Omarchy (Quickshell owns the lock screen),
+        // so the default lock action goes through the Omarchy lock screen there.
+        return crate::session_lock::lock_system();
     }
     run("lock", commands, kind, Instant::now() + BACKGROUND_BUDGET).await
 }

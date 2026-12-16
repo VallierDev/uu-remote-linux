@@ -1,11 +1,12 @@
 //! Host privacy screen (防窥): the viewer's RPC 7 hides the local screen and blocks local input
 //! while it controls the desktop. This module is the desktop-independent controller: it counts
 //! desktop sessions, switches modes, rolls back failures, keeps the recovery record and the guard,
-//! and serves the protocol. Desktop work lives behind `backend::Backend` (kde, x11).
+//! and serves the protocol. Desktop work lives behind `backend::Backend` (kde, gnome, hyprland, x11).
 mod backend;
 mod cover;
 mod guard;
 mod gnome;
+mod hyprland;
 mod kde;
 mod mode;
 mod protocol;
@@ -16,6 +17,8 @@ mod x11;
 pub use mode::Mode;
 /// Backend name of the X11 implementation, for callers that must know it does not use the portal.
 pub use x11::NAME as X11_BACKEND;
+/// Backend name of the Hyprland implementation, which also dims outputs without a portal.
+pub use hyprland::NAME as HYPRLAND_BACKEND;
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex};
 
 struct Active { mode: Mode, record: Option<record::Record> }
@@ -45,10 +48,14 @@ pub fn set_viewer_controller(controller: crate::input::Controller) {
     VIEWER_WINDOWS.store(controller == crate::input::Controller::Windows, Ordering::Relaxed);
 }
 pub fn active() -> bool { ACTIVE.load(Ordering::Relaxed) }
-/// Whether the running privacy backend is the X11 gamma one: it only recolors outputs, owning
-/// neither a portal idle inhibitor nor an input block, so idle keep-alive must keep running.
-pub fn x11_gamma_active() -> bool {
-    active() && backend::detect().is_some_and(|backend| backend.name() == X11_BACKEND)
+/// Whether the running privacy backend only recolors outputs (X11 gamma or Hyprland
+/// wlr-gamma-control): it owns neither a portal idle inhibitor nor an input block, so idle
+/// keep-alive must keep running.
+pub fn gamma_only_active() -> bool {
+    active()
+        && backend::detect().is_some_and(|backend| {
+            backend.name() == X11_BACKEND || backend.name() == HYPRLAND_BACKEND
+        })
 }
 /// The viewer's privacy_type now in effect.
 pub fn current_type() -> u8 {
@@ -231,35 +238,48 @@ fn auto_enable(mode: Mode, generation: u64) {
     // the lock screen the viewer needs to unlock, so wait for the local unlock first. Bounded:
     // a viewer that never unlocks, or leaves, must not hold this thread forever.
     let current = || AUTO_GENERATION.load(Ordering::Acquire) == generation;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while currently_locked() {
-        if !current() { return; }
-        if VIEWER_OVERRIDE.load(Ordering::Relaxed) {
-            log::info!("Privacy auto: skipped, the viewer already chose a mode");
-            return;
+    // Only portal backends ride the capture's portal session and switch to a virtual output,
+    // which would hide the lock screen the viewer needs to unlock. The X11 and Hyprland gamma
+    // backends dim/lock on their own without touching the share, so they enable right away —
+    // Hyprland's privacy itself locks the seat, so waiting for an unlock would only delay it and
+    // make the viewer unlock twice.
+    let portal_backend = backend::detect().is_some_and(|backend| {
+        backend.name() != X11_BACKEND && backend.name() != HYPRLAND_BACKEND
+    });
+    if portal_backend {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while currently_locked() {
+            if !current() { return; }
+            if VIEWER_OVERRIDE.load(Ordering::Relaxed) {
+                log::info!("Privacy auto: skipped, the viewer already chose a mode");
+                return;
+            }
+            if STATE.try_lock().is_ok_and(|state| state.sessions == 0) {
+                log::info!("Privacy auto: skipped, the desktop session ended");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                log::info!("Privacy auto: desktop stayed locked; not covering it");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        if STATE.try_lock().is_ok_and(|state| state.sessions == 0) {
-            log::info!("Privacy auto: skipped, the desktop session ended");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            log::info!("Privacy auto: desktop stayed locked; not covering it");
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    // Only portal backends ride the capture's portal session; the X11 backend dims outputs on
-    // its own, so waiting for a portal on an Xorg session would stall the auto-enable forever.
-    let portal_backend = backend::detect().is_some_and(|backend| backend.name() != X11_BACKEND);
-    for attempt in 1..=5 {
+    for attempt in 1..=10 {
         if !current() { return; }
         if VIEWER_OVERRIDE.load(Ordering::Relaxed) {
             log::info!("Privacy auto: skipped, the viewer already chose a mode");
             return;
         }
-        // Not a failure yet: the desktop capture opens its portal session a moment after the peer
-        // connects, and entering without it would roll back and log a restore for nothing. A live
-        // Session object alone is not proof either — a stale one from the previous peer still
+        // The X11 and Hyprland backends detect themselves through their engine connection
+        // (gamma availability), which comes up with the capture a moment after the peer connects.
+        // Retry rather than giving up on the first pass.
+        if backend::detect().is_none() {
+            log::info!("Privacy auto: desktop backend not ready (attempt {attempt})");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // A live Session object alone is not proof either — a stale one from the previous peer still
         // reads available — so require a fresh frame from the capture that is running now
         // (counter reset when the installed handle changes). ScreenOff before the first real
         // frame makes GNOME fail the pending restore (display-off deadlock).
@@ -272,8 +292,8 @@ fn auto_enable(mode: Mode, generation: u64) {
             Ok(true) => { log::info!("Privacy auto: enabled mode={mode:?} on attempt {attempt}"); return; }
             Ok(false) => { log::info!("Privacy auto: skipped, the viewer already chose a mode"); return; }
             Err(e) if e.contains("no active desktop session") => return,
-            Err(e) if e.contains("Portal desktop unavailable") => {
-                log::info!("Privacy auto: desktop capture not ready (attempt {attempt})");
+            Err(e) if e.contains("Portal desktop unavailable") || e.contains("not supported on this desktop") => {
+                log::info!("Privacy auto: desktop not ready (attempt {attempt}): {e}");
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
             Err(e) => { log::warn!("Privacy auto failed: {e}"); return; }

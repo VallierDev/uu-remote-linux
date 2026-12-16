@@ -16,6 +16,9 @@ crate::engine_ffi! { crate::engine_plugin::Engine::Wayland;
     fn uu_wl_button(button: i32, pressed: i32) -> i32;
     fn uu_wl_key(symbol: u64, pressed: i32) -> i32;
     fn uu_wl_wake() -> i32;
+    fn uu_wl_gamma_available() -> i32;
+    fn uu_wl_gamma_black() -> i32;
+    fn uu_wl_gamma_restore() -> i32;
     fn uu_wl_release_all() -> i32;
     fn uu_wl_type_utf8(text: *const libc::c_char) -> i32;
     fn uu_wl_text_ready() -> i32;
@@ -151,6 +154,36 @@ pub fn wake()->Result<(),String> {
     { let result=unsafe { uu_wl_wake() }; if result==0 { return Ok(()); } return Err("Wayland output power control unavailable".into()); }
     #[cfg(not(all(target_os="linux", feature="wayland")))]
     Err("Wayland output power control unavailable".into())
+}
+/// Whether the connected compositor exposes wlr-gamma-control on this engine connection.
+pub fn gamma_available() -> bool {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    { return unsafe { uu_wl_gamma_available() } == 1; }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    { false }
+}
+/// Zero every output's scanout gamma LUT, keeping the compositor rendering. The gamma controls
+/// stay alive until `gamma_restore` or process exit (when the compositor resets the LUT).
+pub fn gamma_black() -> Result<(),String> {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    {
+        let result=unsafe { uu_wl_gamma_black() };
+        if result==0 { return Ok(()); }
+        return Err("Wayland gamma control failed (wlr-gamma-control unavailable or an output rejected the zero gamma table)".into());
+    }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    Err("Wayland gamma control unavailable in this build".into())
+}
+/// Destroy the gamma controls, restoring the original output gamma tables.
+pub fn gamma_restore() -> Result<(),String> {
+    #[cfg(all(target_os="linux", feature="wayland"))]
+    {
+        let result=unsafe { uu_wl_gamma_restore() };
+        if result==0 { return Ok(()); }
+        return Err("Wayland gamma restore failed".into());
+    }
+    #[cfg(not(all(target_os="linux", feature="wayland")))]
+    Err("Wayland gamma control unavailable in this build".into())
 }
 pub fn move_pointer(x:i32,y:i32,relative:bool)->i32 {
     #[cfg(all(target_os="linux", feature="wayland"))]

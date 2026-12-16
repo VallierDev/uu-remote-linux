@@ -654,8 +654,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().nth(1).as_deref() == Some("privacy-screen-probe") {
         let screen = ScreenCapture::new()?;
-        // KDE and GNOME drive a portal session; the X11 backend dims outputs on its own.
-        if screen.portal.is_none() && privacy_screen::backend_name() != Some(privacy_screen::X11_BACKEND) {
+        // KDE and GNOME drive a portal session; the X11 and Hyprland gamma backends dim outputs on their own.
+        let backend = privacy_screen::backend_name();
+        if screen.portal.is_none()
+            && backend != Some(privacy_screen::X11_BACKEND)
+            && backend != Some(privacy_screen::HYPRLAND_BACKEND)
+        {
             return Err(std::io::Error::other("privacy screen needs the portal backend").into());
         }
         let _input = input::InputInjector::new(); // the privacy screen requires its uinput devices
