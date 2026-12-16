@@ -142,6 +142,39 @@ async fn cancel_download_rejects_host_and_removes_staging(){
     assert!(tokio::time::timeout(Duration::from_secs(4),op).await.unwrap().unwrap_err().contains("canceled"));host.await.unwrap();assert!(!target.exists());assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(),0);
 }
 #[tokio::test]
+async fn forwarding_multiple_rules_share_one_session(){
+    let mut echoes=tokio::task::JoinSet::new();let mut ports=Vec::new();
+    for byte in [b'a',b'b']{
+        let target=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();ports.push(target.local_addr().unwrap().port());
+        echoes.spawn(async move{let(mut s,_)=target.accept().await.unwrap();let mut b=[0u8;16];let n=s.read(&mut b).await.unwrap();s.write_all(&vec![byte;n]).await.unwrap();});
+    }
+    let(io,rx,input,mut out)=pair();let p=portmap::PortMap::new(io,rx);
+    let host=tokio::spawn(async move{
+        let mut tcp:std::collections::HashMap<(u64,u64),tokio::net::TcpStream>=std::collections::HashMap::new();
+        while let Some((c,b))=out.recv().await{
+            assert_eq!(c,FILE);let f=blob(&b,27).unwrap();let(s,r,t)=(uint(f,1),uint(f,2),uint(f,3));
+            match uint(f,4){
+                0=>{let v:serde_json::Value=serde_json::from_slice(blob(f,5).unwrap()).unwrap();let target=v["target_port"].as_u64().unwrap()as u16;
+                    let ok=tcp.insert((r,t),tokio::net::TcpStream::connect(("127.0.0.1",target)).await.unwrap()).is_none();assert!(ok);
+                    input.send((FILE,portmap::frame(s,r,t,3,br#"{"version":1,"ok":true}"#))).await.unwrap();},
+                2=>{let payload=blob(f,5).unwrap();let socket=tcp.get_mut(&(r,t)).unwrap();socket.write_all(payload).await.unwrap();let mut b=vec![0;payload.len()];socket.read_exact(&mut b).await.unwrap();input.send((FILE,portmap::frame(s,r,t,2,&b))).await.unwrap();},
+                1=>{tcp.remove(&(r,t));},_=>panic!(),
+            }
+        }
+    });
+    let mut ids=Vec::new();
+    for &port in &ports{ids.push(p.add_rule("multi",0,"127.0.0.1",port).await.unwrap());}
+    assert_eq!(p.status().len(),2);
+    for (idx,&id) in ids.iter().enumerate(){
+        let local=p.status().into_iter().find(|s|s.id==id).unwrap().local_port;
+        let mut socket=tokio::net::TcpStream::connect(("127.0.0.1",local)).await.unwrap();
+        socket.write_all(b"ping").await.unwrap();let mut b=[0u8;4];tokio::time::timeout(TIMEOUT,socket.read_exact(&mut b)).await.unwrap().unwrap();
+        assert_eq!(&b,&[b'a'+idx as u8;4]);
+    }
+    for id in ids{p.remove_rule(id).await.unwrap();}
+    assert!(p.status().is_empty());host.abort();echoes.abort_all();
+}
+#[tokio::test]
 async fn forwarding_transport_close_stops_listener(){
     let(io,rx,input,_out)=pair();let p=portmap::PortMap::new(io,rx);let id=p.add_rule("closed",0,"127.0.0.1",1).await.unwrap();let port=p.status()[0].local_port;
     drop(input);tokio::time::timeout(Duration::from_secs(1),p.closed()).await.unwrap();
