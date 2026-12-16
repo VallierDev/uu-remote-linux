@@ -19,19 +19,18 @@ X11 会话（Xorg，或显式 `UU_DESKTOP_BACKEND=x11`）支持关屏：用 `xra
 模式；会覆盖夜间模式等自定义 gamma；本地键鼠不会被禁用（这一点与 KDE 关屏不同）。进入前把各输出的
 gamma/亮度写进恢复记录，退出、服务停止或崩溃后由 guard 恢复（读到的亮度为 0 视为上次崩溃残留，恢复为 1.0）。
 
-Hyprland（wlroots 原生 Wayland 后端）支持隐私屏保和关屏两种模式：通过主机已有的 Wayland 连接和
-`wlr-gamma-control-unstable-v1` 协议把每个输出的 gamma LUT 全部置零，物理屏扫描输出变黑，而合成器
-继续正常渲染，采集和远控画面不变、可继续操作。不使用 DPMS 关屏（Hyprland 在 DPMS 关闭时停止渲染，
-screencopy 会出黑帧或卡住），也不屏蔽本地键鼠。两种模式在物理屏上都表现为黑屏；会覆盖自定义 gamma
-（`hyprsunset` 使用的 CTM 不受影响）。退出、断开或正常停止时销毁 gamma 控制对象恢复 LUT；主机崩溃时
-Wayland 连接关闭也会让 Hyprland 自动恢复，guard 和下次启动仍会清理恢复记录。
-
-Hyprland（wlroots 原生 Wayland 后端）支持隐私屏保和关屏：通过主机已有 Wayland 连接上的
-`wlr-gamma-control-unstable-v1` 把每个输出的 DRM gamma LUT 全部置零，物理扫描输出变黑而合成器继续
-正常渲染，所以 screencopy 远程采集和远控输入都不受影响，DPMS 保持开启（DPMS 关闭会让 Hyprland 停止渲染，
-采集变成黑帧）。两种请求都显示纯黑，主机按控制端请求的模式上报状态。该方式不占用 CTM，不影响 hyprsunset
-等夜间模式；不修改输入设备，本地键鼠不会被禁用（与 X11 相同）。退出或服务正常停止时销毁 gamma control
-恢复原始 LUT；主机崩溃时 Wayland 连接断开，合成器自动重置 LUT，guard 和下次启动再清除恢复记录。
+Hyprland / Omarchy（wlroots 原生 Wayland 后端）支持隐私屏保和关屏两种模式：进入时先通过
+`omarchy-system-lock` 锁定会话（Quickshell 的 ext-session-lock，需要密码解锁），再用 `hyprctl eval`
+的 `hl.device` 禁用本机物理键盘、鼠标、触摸屏和触摸板（保留远程虚拟键盘/指针 `hl-virtual-*` /
+`unknown-device`、电源键、合盖开关和 `video-bus`），并通过主机已有 Wayland 连接上的
+`wlr-gamma-control-unstable-v1` 把每个物理输出的 gamma LUT 全部置零。两种模式本机物理屏都保持黑屏；
+合成器继续正常渲染，采集和远控画面不变、可继续操作。不使用 DPMS 关屏（Hyprland 在 DPMS 关闭时停止渲染，
+screencopy 会出黑帧或卡住），而是循环唤醒显示器并在显示器出现后重新置零 gamma，避免 Omarchy 锁屏
+空闲 5 秒关屏后掉成 headless 兜底屏。物理屏因休眠/断开只剩 headless 兜底输出时 gamma 控制跳过该输出
+（依赖会话锁），物理输出回来后再置零。`hyprsunset` 使用的 CTM 不受影响。退出、断开或正常停止时
+重新启用本机输入、销毁 gamma 控制对象恢复 LUT 并唤醒显示，但不会自动解锁会话（锁是 Quickshell 的，
+需要密码）。主机崩溃时 Wayland 连接关闭会让 Hyprland 自动恢复 LUT，guard 用 `hyprctl` 重新启用输入，
+下次启动也会清理恢复记录。
 
 壁纸模式：窗口随物理屏禁用迁到虚拟输出后，重新启用物理屏，把虚拟输出设为主屏、用 KWin 脚本把窗口
 留在虚拟输出上，再由 `privacy-wallpaper` 子进程在每块物理屏上全屏置顶显示 Plasma 当前桌面壁纸和
@@ -61,24 +60,22 @@ mode; it overrides custom gamma such as night light; local input is not disabled
 Each output's gamma and brightness is written to the recovery record first, and the guard restores it on
 exit, service stop or after a crash (a brightness read as 0 is a crash left-over restored to 1.0).
 
-Hyprland (native wlroots Wayland backend) supports both picture and screen-off modes: using the host's
-existing Wayland connection and `wlr-gamma-control-unstable-v1`, every output's gamma LUT is set to zero, so
-physical scanout turns black while the compositor keeps rendering and capture/remote control keep working.
-It does not turn DPMS off (Hyprland stops rendering while DPMS is off, producing black or stalled screencopy
-frames) and does not block local input. Both modes look black on the physical screen; custom gamma is
-overridden (`hyprsunset`'s CTM is unaffected). Destroying the gamma controls on leave, disconnect or normal
-stop restores the LUT; on a host crash the closed Wayland connection makes Hyprland reset it, and the guard
-and next start still clear the recovery record.
-
-Hyprland (the native wlroots Wayland backend) supports both picture and screen-off through
-`wlr-gamma-control-unstable-v1` on the host's existing Wayland connection: every output's DRM gamma LUT is
-set to zero, so physical scanout turns black while the compositor keeps rendering normally. Screencopy
-capture and remote input are unaffected, and DPMS stays on (turning DPMS off stops Hyprland rendering and
-makes capture return black or stall). Both requests show pure black; the host reports the mode the viewer
-asked for. It does not use the CTM, so night light such as hyprsunset keeps working, and it does not touch
-input devices, so local input is not disabled (like X11). Leaving or a normal stop destroys the gamma
-controls and restores the original LUTs; on a host crash the Wayland connection closes and the compositor
-resets the LUTs itself, and the guard or next start clears the recovery record.
+Hyprland / Omarchy (native wlroots Wayland backend) supports both picture and screen-off modes: entering
+locks the session through `omarchy-system-lock` (Quickshell's ext-session-lock, unlock needs the password),
+disables local physical keyboards, pointers, touchscreens and touchpads with `hyprctl eval` `hl.device`
+(keeping the remote virtual keyboard/pointer `hl-virtual-*` / `unknown-device`, power buttons, lid switch
+and `video-bus`), and sets every physical output's gamma LUT to zero through `wlr-gamma-control-unstable-v1`
+on the host's existing Wayland connection. Both modes keep the physical screen black while the compositor
+keeps rendering, so capture and remote control keep working. It does not turn DPMS off (Hyprland stops
+rendering while DPMS is off, producing black or stalled screencopy frames); instead a loop keeps the
+display awake and re-applies the zero gamma when an output appears, so Omarchy's 5 s idle blank does not
+drop the compositor to a headless fallback. An output that cannot take a gamma table (the headless fallback
+left when the monitor sleeps/disconnects) is skipped and covered by the session lock; the LUT is zeroed
+again when a physical output returns. `hyprsunset`'s CTM is unaffected. Leaving, disconnecting or a normal
+stop re-enables local input, destroys the gamma controls to restore the LUT and wakes the display, but does
+not unlock the session (the lock is Quickshell's and needs the password). On a host crash the closed
+Wayland connection makes Hyprland reset the LUT, the guard re-enables input with `hyprctl`, and the next
+start still clears the recovery record.
 
 Wallpaper mode: after the windows have moved to the virtual output, the physical outputs are turned
 back on as secondary outputs, a KWin script keeps the windows on the virtual one, and the
