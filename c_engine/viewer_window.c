@@ -96,6 +96,10 @@ static GtkWidget *page_box(int spacing) {
 static GtkWidget *page_scroll(GtkWidget *page) {
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    // Do not propagate the page's full height as the window's minimum height: in a small
+    // tiling tile the compositor would otherwise squeeze the window and click/hover targets
+    // would drift vertically away from what is drawn.
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 0);
     gtk_container_add(GTK_CONTAINER(scroll), page);
     return scroll;
 }
@@ -933,6 +937,7 @@ static void *run(void *arg) {
         gtk_list_box_insert(GTK_LIST_BOX(device_list), all_nav, -1);
         gtk_box_pack_start(GTK_BOX(my_section), device_list, FALSE, FALSE, 0);
         GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL); gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 0);
         GtkWidget *side_inner = vbox(0); gtk_box_pack_start(GTK_BOX(side_inner), my_section, FALSE, FALSE, 0);
         GtkWidget *welcome_nav = gtk_list_box_new(); g_signal_connect(welcome_nav, "row-activated", G_CALLBACK(on_row), NULL);
         GtkWidget *ah = hbox(8); gtk_widget_set_margin_start(ah, 18); gtk_widget_set_margin_top(ah, 16); gtk_widget_set_margin_bottom(ah, 6);
@@ -965,6 +970,7 @@ static void *run(void *arg) {
         GtkWidget *overlay = gtk_overlay_new();
         stack = gtk_stack_new();
         gtk_stack_set_hhomogeneous(GTK_STACK(stack), FALSE);
+        gtk_stack_set_vhomogeneous(GTK_STACK(stack), FALSE);
         gtk_stack_add_named(GTK_STACK(stack), build_welcome(), "welcome");
         gtk_stack_add_named(GTK_STACK(stack), build_login(), "login");
         gtk_stack_add_named(GTK_STACK(stack), build_device(), "device");
