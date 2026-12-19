@@ -1,7 +1,7 @@
 use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
-pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool,
+pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32),
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
@@ -36,7 +36,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){self.mac=mac;}
@@ -86,6 +86,13 @@ impl Window {
             if !consumed {forward.push(event);}
         }
         let result=translate_actions(forward,input,viewport,&mut self.focused,&mut self.files);
+        let size=self.canvas.window().size();
+        if size.0>0 && size.1>0 && size!=self.last_window_size {
+            self.last_window_size=size;
+            // While the remote resolution follows this window, resend the new size after a
+            // compositor resize (fullscreen/maximize/tiling) so the host changes mode with it.
+            if !self.chrome.state.follow_remote { self.chrome.commands.push(hud::Command::FollowRemote(false)); }
+        }
         // A compositor resize (tiling, maximize) leaves the surface without a buffer of the new size
         // until the next frame; a static remote desktop sends none, so repaint the last frame now.
         if redraw {if let Some(frame)=self.last_frame.take(){
@@ -412,6 +419,21 @@ impl FrameSink for Window {
         self.draw(frame)
     }
 }
+fn follow_local_fields(mac:bool, screens:Option<&super::rtc::ScreenSources>, ww:u32, hh:u32)->Vec<(u32,u64)> {
+    let (w,h)=(u64::from(ww&!1),u64::from(hh&!1));
+    let mut fields=if let Some((screen_id,r))=screens.and_then(|s|super::rtc::select_resolution(s,w,h)) {
+        // Use a size the host actually advertised, with its logical width/height and pixel size.
+        let mut f=vec![(5,u64::from(r.width)),(6,u64::from(r.height)),(10,4),(16,u64::from(r.pixel_width)),(17,u64::from(r.pixel_height))];
+        if screen_id!=0 { f.push((4,u64::from(screen_id))); }
+        f
+    } else {
+        vec![(5,w),(6,h),(10,2),(16,w),(17,h)]
+    };
+    // Official Mac hosts only keep the requested resolution when the frame quality is 原画 (4);
+    // quality 自动/HD caps the stream back to 1080p/1440p.
+    if mac { fields.push((2,4)); }
+    fields
+}
 pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super::desktop::Decoder,view_only:bool,device:&str)->Result<(),String>{
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
@@ -535,8 +557,13 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&[(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))])),
                         hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&[(7,u64::from(c))])),
                         hud::Command::FollowRemote(true)=>Some(super::wire::capture_setting(seq,&[(10,3)])),
-                        hud::Command::FollowRemote(false)=>{let (w,h)=window.window_size();let (w,h)=(u64::from(w&!1),u64::from(h&!1));
-                            Some(super::wire::capture_setting(seq,&[(5,w),(6,h),(16,w),(17,h)]))},
+                        hud::Command::FollowRemote(false)=>{
+                            let (ww,hh)=window.window_size();
+                            let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let fields=follow_local_fields(window.mac,screens.as_ref(),ww,hh);
+                            log::info!("Viewer follow-local request: window={}x{} fields={:?}",ww,hh,fields);
+                            Some(super::wire::capture_setting(seq,&fields))
+                        },
                         // 远程结束后自动锁屏: SimpleAction 19, value 2 = on, 1 = off.
                         hud::Command::AutoLock(on)=>Some(super::wire::simple_action(seq,19,Some(if on {2} else {1}))),
                         // 静音运行: on = SimpleAction 14 then 18, off = 16 (src/system_actions.rs).
@@ -1081,5 +1108,18 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             let _=std::fs::remove_dir_all(&dir);
             std::env::remove_var("UU_CONFIG");
         }
+    }
+}
+
+
+#[cfg(test)] mod follow_local_tests {
+    use super::*;
+    #[test]
+    fn uses_advertised_logical_and_pixel_size_and_mac_quality() {
+        // No advertised screen info: fall back to the window size.
+        let f=follow_local_fields(false,None,1696,1200);
+        assert_eq!(f,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200)]);
+        let mac=follow_local_fields(true,None,1696,1200);
+        assert_eq!(mac.last(),Some(&(2,4)));
     }
 }

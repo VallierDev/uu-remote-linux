@@ -34,8 +34,77 @@ pub fn configuration(result:&Value)->Result<RTCConfiguration,String> {
 }
 #[derive(Clone,Copy)]
 pub enum ReadyPolicy { EchoOnly, Explicit }
+#[derive(Clone,Debug,Default,PartialEq)]
+pub struct RectInfo { pub left:i32, pub top:i32, pub width:u32, pub height:u32, pub pixel_width:u32, pub pixel_height:u32 }
+#[derive(Clone,Debug,Default)]
+pub struct ScreenInfo {
+    pub id:u32, pub fps:u32, pub resolutions:Vec<RectInfo>, pub current:Option<RectInfo>,
+    pub screen_type:u32, pub primary:bool, pub dpr:f64, pub resolution_type:u32,
+    pub video_track_index:i32, pub builtin_screen_type:u32,
+}
+#[derive(Clone,Debug,Default)]
+pub struct ScreenSources { pub screens:Vec<ScreenInfo>, pub current_id:i32 }
+/// Pick the advertised screen resolution closest to the viewer's window size.
+pub fn select_resolution(src:&ScreenSources, w:u64, h:u64)->Option<(u32,RectInfo)> {
+    if w==0 || h==0 { return None; }
+    let (ww,wh)=(w as f64,h as f64);
+    let screen=src.screens.iter().find(|s| s.id as i32==src.current_id)
+        .or_else(|| src.screens.iter().find(|s| s.video_track_index==0))
+        .or_else(|| src.screens.first())?;
+    let mut best=None;
+    for r in &screen.resolutions {
+        if r.width==0 || r.height==0 { continue; }
+        let dx=(f64::from(r.width)-ww)/ww; let dy=(f64::from(r.height)-wh)/wh;
+        let score=dx*dx+dy*dy;
+        if best.as_ref().is_none_or(|(s,_)| score<*s) { best=Some((score,r.clone())); }
+    }
+    best.map(|(_,r)|(screen.id,r))
+}
+fn parse_rect(b:&[u8])->RectInfo {
+    let mut r=RectInfo::default();
+    if let Ok(fields)=crate::protocol::decode_wire(b) {
+        for f in fields { if let crate::protocol::WireValue::Varint(v)=f.value {
+            match f.number {1=>r.left=v as i32,2=>r.top=v as i32,3=>r.width=v as u32,4=>r.height=v as u32,5=>r.pixel_width=v as u32,6=>r.pixel_height=v as u32,_=>{}}
+        }}
+    }
+    r
+}
+pub fn parse_screen_sources(data:&[u8])->Option<ScreenSources> {
+    let outer=crate::protocol::decode_wire(data).ok()?;
+    let payload=outer.iter().find_map(|f|match (f.number,&f.value){(7,crate::protocol::WireValue::Bytes(b))=>Some(b),_=>None})?;
+    let fields=crate::protocol::decode_wire(payload).ok()?;
+    let mut src=ScreenSources::default();
+    for f in &fields {
+        match (f.number,&f.value) {
+            (1,crate::protocol::WireValue::Bytes(s))=>{
+                let Ok(sf)=crate::protocol::decode_wire(s) else { continue };
+                let mut info=ScreenInfo::default();
+                for x in sf {
+                    match (x.number,&x.value) {
+                        (1,crate::protocol::WireValue::Varint(v))=>info.id=*v as u32,
+                        (2,crate::protocol::WireValue::Varint(v))=>info.fps=*v as u32,
+                        (3,crate::protocol::WireValue::Bytes(b))=>info.resolutions.push(parse_rect(b)),
+                        (4,crate::protocol::WireValue::Bytes(b))=>info.current=Some(parse_rect(b)),
+                        (5,crate::protocol::WireValue::Varint(v))=>info.screen_type=*v as u32,
+                        (7,crate::protocol::WireValue::Varint(v))=>info.primary=*v!=0,
+                        (8,crate::protocol::WireValue::Fixed64(b))=>info.dpr=f64::from_le_bytes(*b),
+                        (11,crate::protocol::WireValue::Varint(v))=>info.resolution_type=*v as u32,
+                        (12,crate::protocol::WireValue::Varint(v))=>info.video_track_index=*v as i32,
+                        (13,crate::protocol::WireValue::Varint(v))=>info.builtin_screen_type=*v as u32,
+                        _=>{}
+                    }
+                }
+                if !info.resolutions.is_empty() || info.id!=0 || info.fps!=0 { src.screens.push(info); }
+            },
+            (2,crate::protocol::WireValue::Varint(v))=>src.current_id=*v as i32,
+            _=>{}
+        }
+    }
+    if src.screens.is_empty() { None } else { Some(src) }
+}
 #[derive(Default)]
 pub struct Observed {
+    pub screens:std::sync::Mutex<Option<ScreenSources>>,
     pub control_open:AtomicBool,
     pub echo_received:AtomicBool,
     pub clipboard_supported:AtomicBool,
@@ -222,6 +291,10 @@ impl Peer {
                 let control_for_echo=if index==0 {Arc::downgrade(&channel)} else {std::sync::Weak::new()};
                 channel.on_message(Box::new(move |message| {let state=state.clone();let inbox=inbox.clone();let control_for_echo=control_for_echo.clone();let clipboard_tx=clipboard_tx.clone();let feedback=feedback.clone();let pointer=pointer.clone();Box::pin(async move {
                     if index==0 {
+                        if let Some(src)=parse_screen_sources(&message.data) {
+                            log::debug!("Viewer ScreenSources updated: screens={}", src.screens.len());
+                            if let Ok(mut slot)=state.screens.lock() { *slot=Some(src); }
+                        }
                         feedback.receive(&message.data);pointer.receive(&message.data);
                         let (codecs,chroma)=wire::media_control(&message.data);
                         if let Some(codecs)=codecs {state.encoder_codecs.store(codecs,Ordering::Release);}
@@ -364,6 +437,43 @@ fn answer_sdp(body:&Value)->Result<String,String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screen_sources_parse_and_select_closest_advertised_size() {
+        use crate::viewer::wire;
+        fn rect(w:u32,h:u32,pw:u32,ph:u32)->Vec<u8>{
+            let mut b=Vec::new(); wire::int(1,0,&mut b); wire::int(2,0,&mut b);
+            wire::int(3,u64::from(w),&mut b); wire::int(4,u64::from(h),&mut b);
+            wire::int(5,u64::from(pw),&mut b); wire::int(6,u64::from(ph),&mut b); b
+        }
+        let mut screen=Vec::new(); wire::int(1,7,&mut screen); wire::int(2,60,&mut screen);
+        wire::bytes(3,&rect(1600,900,3200,1800),&mut screen);
+        wire::bytes(3,&rect(1728,972,3456,1944),&mut screen);
+        wire::bytes(4,&rect(1600,900,3200,1800),&mut screen);
+        screen.push(0x41); screen.extend_from_slice(&2.0f64.to_le_bytes()); // field 8 Double dpr=2.0
+        wire::int(12,0,&mut screen);
+        let mut src=Vec::new(); wire::bytes(1,&screen,&mut src); wire::int(2,7,&mut src);
+        let mut msg=Vec::new(); wire::bytes(7,&src,&mut msg);
+        let parsed=parse_screen_sources(&msg).unwrap();
+        assert_eq!(parsed.current_id,7);
+        assert_eq!(parsed.screens.len(),1);
+        assert_eq!(parsed.screens[0].resolutions.len(),2);
+        let (id,r)=select_resolution(&parsed,1696,1200).unwrap();
+        assert_eq!(id,7);
+        assert_eq!((r.width,r.height,r.pixel_width,r.pixel_height),(1728,972,3456,1944));
+        assert!(select_resolution(&parsed,0,1200).is_none());
+        // screen with matching current_id wins over another screen on track 0
+        let mut other=screen.clone();
+        // replace id 7 with 9 in an encoded screen (id is field 1 varint: tag 0x08, value 0x09)
+        other[1]=9;
+        let mut both=Vec::new(); wire::bytes(1,&other,&mut both); wire::bytes(1,&screen,&mut both); wire::int(2,9,&mut both);
+        let mut msg2=Vec::new(); wire::bytes(7,&both,&mut msg2);
+        let both=parse_screen_sources(&msg2).unwrap();
+        assert_eq!(both.screens.len(),2);
+        assert_eq!(both.screens[0].id,9);
+        assert_eq!(select_resolution(&both,1696,1200).unwrap().0,9);
+        assert_eq!(parsed.screens[0].dpr,2.0);
+    }
+
     #[test]
     fn compressed_answers_are_supported_and_bounded() {
         use base64::Engine;use std::io::Write;
