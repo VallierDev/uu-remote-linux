@@ -39,7 +39,13 @@ impl Window {
         Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
-    pub fn set_mac(&mut self,mac:bool){self.mac=mac;}
+    fn sync_mac_follow_quality(&mut self){
+        if self.mac && !self.chrome.state.follow_remote && self.chrome.state.quality!=4 {
+            self.chrome.state.quality=4;
+            hud::save_prefs(&self.chrome.state);
+        }
+    }
+    pub fn set_mac(&mut self,mac:bool){self.mac=mac;self.sync_mac_follow_quality();}
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
         let tab=hud::tab_rect(self.chrome.font.as_ref(),self.canvas.window().size(),self.chrome.scale);
@@ -584,6 +590,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         // An explicit click always resends: the host might have rejected the
                         // previous RPC (e.g. no active output) or the user changed quality since.
                         hud::Command::FollowRemote(false)=>{
+                            window.sync_mac_follow_quality();
                             let (ww,hh)=window.window_size();
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
