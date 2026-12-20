@@ -811,6 +811,7 @@ pub struct ShortcutRouter {
     released_context_mods: Vec<Scancode>,
     remote_held: Vec<Scancode>,
     pending_release: Vec<PendingReleaseKey>,
+    local_super_mods: Vec<u8>,
     input_generation: u64,
     pub local_binds: Vec<LocalBind>,
     pub active_submap: String,
@@ -823,9 +824,10 @@ pub struct ShortcutRouter {
 impl ShortcutRouter {
     pub fn new() -> Self {
         Self { held: Vec::new(), tap_mods: Vec::new(), released_context_mods: Vec::new(),
-            remote_held: Vec::new(), pending_release: Vec::new(), input_generation: 0,
-            local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false,
-            hyprland_live: false, suppress_remote: false, keymap: active_keycode_for_scancode }
+            remote_held: Vec::new(), pending_release: Vec::new(), local_super_mods: Vec::new(),
+            input_generation: 0, local_binds: Vec::new(), active_submap: String::new(),
+            binds_loaded: false, hyprland_live: false, suppress_remote: false,
+            keymap: active_keycode_for_scancode }
     }
     pub fn set_keymap(&mut self, keymap: fn(Scancode) -> i32) {
         self.keymap = keymap;
@@ -836,7 +838,7 @@ impl ShortcutRouter {
     pub fn reset(&mut self) {
         let had_held_vk = self.pending_release.iter().any(|p| p.held_vk);
         self.held.clear(); self.tap_mods.clear(); self.released_context_mods.clear();
-        self.remote_held.clear(); self.pending_release.clear();
+        self.remote_held.clear(); self.pending_release.clear(); self.local_super_mods.clear();
         if had_held_vk { release_all_local_holds(); }
     }
     pub fn cancel_held_release(&mut self, held: Shortcut) {
@@ -1126,6 +1128,12 @@ impl ShortcutRouter {
             }
         }
     }
+    fn has_pending_blacklisted_super(&self) -> bool {
+        if self.local_super_mods.is_empty() { return false; }
+        let held_bits = self.held_mod_bits();
+        (held_bits & MOD_SUPER) != 0
+            && self.local_super_mods.iter().any(|&m| (m & held_bits) == held_bits)
+    }
     pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         if self.suppress_remote { return; }
         self.reconcile_input(input);
@@ -1135,7 +1143,7 @@ impl ShortcutRouter {
             return;
         }
         let now = Instant::now();
-        let skip_super = !remote_first;
+        let skip_super = !remote_first || self.has_pending_blacklisted_super();
         let mut has_pending = false;
         let all_expired = self.held.iter()
             .filter(|h| !h.forward && !h.used && !(skip_super && modifier_bit(h.scan) == Some(MOD_SUPER)))
@@ -1231,6 +1239,14 @@ impl ShortcutRouter {
                               input: &mut super::input::Input, out: &mut Vec<Value>,
                               replay: &mut dyn FnMut(ReplayOp) -> bool) {
         self.reconcile_input(input);
+        self.local_super_mods.clear();
+        if remote_first {
+            for s in local_list {
+                if (s.mods & MOD_SUPER) != 0 && !self.local_super_mods.contains(&s.mods) {
+                    self.local_super_mods.push(s.mods);
+                }
+            }
+        }
         if is_modifier_scancode(code) {
             if repeat { return; }
             if !self.held.iter().any(|h| h.scan == code) {
@@ -1548,7 +1564,8 @@ impl ShortcutRouter {
             return;
         }
         if remote_first && allow_tap && input.key_held(code as i32) {
-            self.flush_modifiers(input, out, true, true, false, false);
+            let skip_super = self.has_pending_blacklisted_super();
+            self.flush_modifiers(input, out, true, true, skip_super, false);
         }
         if let Some(message) = input.key(code as i32, false) { out.push(message); }
     }
@@ -2822,5 +2839,49 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(replayed, vec![Shortcut { mods: MOD_SUPER, key: Scancode::Menu }]);
         assert_eq!(replayed[0].evdev_key(), Some(139));
+    }
+    #[test] fn blacklisted_super_prefix_held_past_timeout_does_not_emit_remote_win_tap() {
+        use serde_json::json;
+        let local = [parse("Super+F")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        // Hold Super past MOD_WAIT and press blacklisted F: no Win↓/Win↑ tap may reach the remote host.
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        assert!(out.is_empty());
+        router.handle_key_down(Scancode::F, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::F, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(replayed, vec![parse("Super+F")]);
+        // Holding Super past MOD_WAIT and pressing non-blacklisted E still forwards Win+E remotely.
+        replayed.clear();
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        router.handle_key_down(Scancode::E, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::E, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x5b}),
+            json!({"action":"kbd_press","key":0x45}),
+            json!({"action":"kbd_release","key":0x45}),
+            json!({"action":"kbd_release","key":0x5b}),
+        ]);
+        // Holding Super past MOD_WAIT and releasing it alone still opens the remote Start menu.
+        out.clear();
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x5b}),
+            json!({"action":"kbd_release","key":0x5b}),
+        ]);
     }
 }

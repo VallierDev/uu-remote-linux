@@ -636,6 +636,7 @@ fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Eve
     let chord=op.chord();
     let mut consumed_down=Vec::with_capacity(5);
     let mut open_replay_down=Vec::with_capacity(5);
+    let mut retained_down=Vec::with_capacity(5);
     if let shortcuts::ReplayOp::Release{held,..}=op {
         open_replay_down.extend(shortcuts::replay_injected_scancodes(held));
     }
@@ -644,17 +645,26 @@ fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Eve
     let mut kept=Vec::new();
     for event in events {
         match &event {
-            Event::KeyDown{scancode:Some(code),keymod,..}
+            Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>{
                 if allow_down && !consumed_down.contains(code)
-                    && shortcuts::is_replay_generated_key(chord,*code,*keymod)=>{
+                    && shortcuts::is_replay_generated_key(chord,*code,*keymod)
+                {
                     consumed_down.push(*code);
                     if allow_up { open_replay_down.push(*code); }
                     continue;
                 }
-            Event::KeyUp{scancode:Some(code),..} if allow_up=>{
-                if let Some(pos)=open_replay_down.iter().position(|c|c==code) {
-                    open_replay_down.swap_remove(pos);
-                    continue;
+                if !*repeat && !retained_down.contains(code) {
+                    retained_down.push(*code);
+                }
+            }
+            Event::KeyUp{scancode:Some(code),..}=>{
+                if let Some(pos)=retained_down.iter().position(|c|c==code) {
+                    retained_down.swap_remove(pos);
+                } else if allow_up {
+                    if let Some(pos)=open_replay_down.iter().position(|c|c==code) {
+                        open_replay_down.swap_remove(pos);
+                        continue;
+                    }
                 }
             }
             _=>{}
@@ -1587,6 +1597,15 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let after_mismatch=filter_replay_events(shortcuts::ReplayOp::Release{held:esc,chord:caps},mismatched);
         assert_eq!(after_mismatch.len(),1,"only unrelated F8 release should remain: {after_mismatch:?}");
         assert!(matches!(after_mismatch[0],Event::KeyUp{scancode:Some(S::F8),..}));
+        // When the compositor consumes a paired Super+F8 release without echoing it, an ordinary
+        // physical F8 tap queued during release replay keeps both its press and release.
+        let super_f8=Shortcut::parse("Super+F8").unwrap();
+        let physical_f8=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_f8=filter_replay_events(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},physical_f8);
+        assert_eq!(kept_f8.len(),2,"physical F8 tap during release replay must stay paired: {kept_f8:?}");
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};
