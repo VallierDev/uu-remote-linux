@@ -117,8 +117,12 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
     #[cfg(feature="viewer-sdl")]
     if let Some((window,_))=desktop.as_mut(){
         // Set the platform for view-only windows too: resolution selection and resizes depend
-        // on it even though keyboard/mouse input is disabled.
-        window.set_mac(*target_mac.as_ref().map_err(|e|e.to_string())?);
+        // on it even though keyboard/mouse input is disabled. An unknown platform (e.g. a
+        // assistance room without publisher_platform) stays non-fatal for view-only watching.
+        match target_mac.as_ref() {
+            Ok(mac)=>window.set_mac(*mac),
+            Err(e)=>if !view_only { return Err(e.to_string()); },
+        }
     }
     #[cfg(feature="viewer-sdl")]
     let mut clipboard=desktop.as_ref().map(|(window,_)|window.clipboard_bridge()).unwrap_or_else(||clipboard::Bridge::new(false));
