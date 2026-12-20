@@ -106,6 +106,7 @@ impl Input {
         Some(json!({"action":"mouse_scroll","delta_x":dx,"delta_y":dy}))
     }
     pub fn generation(&self)->u64 {self.generation}
+    pub fn key_held(&self,scan:i32)->bool {self.keys.contains_key(&scan)}
     pub fn pointer_held(&self)->bool {!self.buttons.is_empty()}
     pub fn release_all(&mut self)->Vec<Value> {
         self.generation=self.generation.wrapping_add(1);
