@@ -247,6 +247,7 @@ impl Window {
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
             let was_active=self.routing_active;
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
+            self.key_router.set_suppress_remote(self.chrome.menu.open);
             let active=was_active||self.routing_active;
             if consumed {
                 let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
@@ -342,7 +343,13 @@ impl Window {
                 if !repeat { match command {None=>self.chrome.menu.open^=true,Some(c)=>self.command(c)} }
                 return (true,true)
             }}
-            if self.chrome.menu.open { if *code==Scancode::Escape {self.chrome.menu.open=false;} return (true,true) }
+            if self.chrome.menu.open {
+                if *code==Scancode::Escape && shortcuts::mods_from_sdl(*keymod)==0 {
+                    self.chrome.menu.open=false;
+                    return (true,true);
+                }
+                if !self.shortcut_routing_active() {return (true,true)}
+            }
             // Local-first keeps Linux system shortcuts on the local desktop. Bound shortcuts are
             // consumed by the compositor before they reach us; also drop unbound ones so they are
             // never sent to the remote host. Key-up still passes through to release forwarded keys.
@@ -384,7 +391,8 @@ impl Window {
                 (true,true)
             },
             Event::MouseButtonUp{..}=>{self.chrome.tab_down=false;if std::mem::take(&mut self.chrome.menu.dragging){hud::save_prefs(&self.chrome.state);}(true,true)},
-            Event::MouseButtonDown{..}|Event::MouseWheel{..}|Event::KeyUp{..}|Event::TextInput{..}=>(true,false),
+            Event::KeyUp{..} if !self.shortcut_routing_active()=>(true,false),
+            Event::MouseButtonDown{..}|Event::MouseWheel{..}|Event::TextInput{..}=>(true,false),
             _=>(false,false),
         }
     }
@@ -1686,6 +1694,64 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         ]);
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn open_control_center_still_replays_local_shortcuts_and_blocks_remote_keys(){
+        if std::env::var_os("UU_VIEWER_MENU_SHORTCUT_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::open_control_center_still_replays_local_shortcuts_and_blocks_remote_keys","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_MENU_SHORTCUT_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        // Open control center with Ctrl+Alt+M, then press local Super+F while menu is open.
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::M),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:id,keycode:None,scancode:Some(S::M),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:7,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:8,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:9,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:10,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.chrome.menu.open);
+        assert!(msgs.is_empty(),"{msgs:?}");
+        assert_eq!(window.replay_job.as_ref().map(|j|j.op),Some(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap())));
+        window.replay_job=None;
+        let (_,msgs)=window.poll(&mut input);
+        assert!(msgs.is_empty(),"{msgs:?}");
+        // Whitelisted remote Super+Tab and regular typing do not replay or forward while menu is open.
+        for e in [
+            Event::KeyDown{timestamp:11,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:12,window_id:id,keycode:None,scancode:Some(S::Tab),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:13,window_id:id,keycode:None,scancode:Some(S::Tab),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:14,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:15,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:16,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:17,window_id:id,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:18,window_id:id,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.replay_job.is_none());
+        assert!(msgs.is_empty(),"{msgs:?}");
+        assert!(!window.chrome.menu.open);
     }
 }
 

@@ -786,6 +786,7 @@ pub struct ShortcutRouter {
     pub active_submap: String,
     pub binds_loaded: bool,
     hyprland_live: bool,
+    suppress_remote: bool,
     keymap: fn(Scancode) -> i32,
 }
 
@@ -794,10 +795,13 @@ impl ShortcutRouter {
         Self { held: Vec::new(), tap_mods: Vec::new(), released_context_mods: Vec::new(),
             remote_held: Vec::new(), pending_release: Vec::new(), input_generation: 0,
             local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false,
-            hyprland_live: false, keymap: active_keycode_for_scancode }
+            hyprland_live: false, suppress_remote: false, keymap: active_keycode_for_scancode }
     }
     pub fn set_keymap(&mut self, keymap: fn(Scancode) -> i32) {
         self.keymap = keymap;
+    }
+    pub fn set_suppress_remote(&mut self, suppress: bool) {
+        self.suppress_remote = suppress;
     }
     pub fn reset(&mut self) {
         let had_held_vk = self.pending_release.iter().any(|p| p.held_vk);
@@ -1043,7 +1047,7 @@ impl ShortcutRouter {
     }
     fn emit_remote_taps(&self, taps: &[Scancode], remote_first: bool, super_active: bool,
                         input: &mut super::input::Input, out: &mut Vec<Value>) {
-        if taps.is_empty() { return; }
+        if self.suppress_remote || taps.is_empty() { return; }
         if !remote_first && (super_active || self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))) {
             return;
         }
@@ -1068,6 +1072,16 @@ impl ShortcutRouter {
         self.released_context_mods.clear();
         let taps = std::mem::take(&mut self.tap_mods);
         let had_taps = !taps.is_empty();
+        if self.suppress_remote {
+            if mark_used || had_taps {
+                for held in &mut self.held {
+                    if only_unused && held.used { continue; }
+                    if skip_super && modifier_bit(held.scan) == Some(MOD_SUPER) { continue; }
+                    held.used = true;
+                }
+            }
+            return;
+        }
         for pass in 0..2 {
             for held in &mut self.held {
                 if held.forward || (only_unused && held.used) { continue; }
@@ -1083,6 +1097,7 @@ impl ShortcutRouter {
         }
     }
     pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
+        if self.suppress_remote { return; }
         self.reconcile_input(input);
         if !remote_first && (self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))
             || self.tap_mods.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER))
@@ -1100,6 +1115,7 @@ impl ShortcutRouter {
         }
     }
     pub fn needs_pointer_flush(&self, input: &super::input::Input, remote_first: bool) -> bool {
+        if self.suppress_remote { return false; }
         if input.generation() != self.input_generation && (!self.held.is_empty() || !self.tap_mods.is_empty()) {
             return true;
         }
@@ -1305,6 +1321,10 @@ impl ShortcutRouter {
             && self.dispatch_local_chord(code, chord, is_official_system_chord(chord), input, out, replay)
         {
             self.remote_held.retain(|&c| c != code);
+            return;
+        }
+        if self.suppress_remote {
+            self.mark_used();
             return;
         }
         self.flush_modifiers(input, out, remote_first, false, false, true);
@@ -2642,5 +2662,45 @@ mod tests {
         out.clear();
         router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
         assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+    }
+    #[test] fn suppress_remote_allows_local_chords_and_blocks_remote_forwarding() {
+        use serde_json::json;
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut ops = Vec::new();
+        // Pre-held remote W before opening the control center must still release on KeyUp.
+        router.handle_key_down_op(Scancode::W, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0x57})]);
+        out.clear();
+        router.set_suppress_remote(true);
+        router.handle_key_up_op(Scancode::W, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0x57})]);
+        out.clear();
+        // Local Super+F and standalone Super tap still replay locally while remote forwarding is suppressed.
+        router.handle_key_down_op(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_down_op(Scancode::F, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::F, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::LGui, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(ops, vec![ReplayOp::Tap(parse("Super+F"))]);
+        assert!(out.is_empty());
+        ops.clear();
+        router.handle_key_down_op(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::LGui, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(ops, vec![ReplayOp::Tap(Shortcut { mods: 0, key: Scancode::LGui })]);
+        assert!(out.is_empty());
+        ops.clear();
+        // Whitelisted remote Super+Tab, plain keys, and non-local modifier taps do not replay or leak remotely.
+        router.handle_key_down_op(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_down_op(Scancode::Tab, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::Tab, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::LGui, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_down_op(Scancode::A, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::A, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_down_op(Scancode::LCtrl, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::LCtrl, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert!(ops.is_empty());
+        assert!(out.is_empty());
     }
 }
