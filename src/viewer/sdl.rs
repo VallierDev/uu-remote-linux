@@ -572,8 +572,11 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if !restored && session.peer.ready(super::rtc::ReadyPolicy::EchoOnly,false) {restored=true;window.restore_remote_settings();}
                 for command in window.take_commands() {
                     seq+=1;
+                    let mut follow_local_to_cache:Option<Vec<(u32,u64)>>=None;
                     let control=match command {
-                        hud::Command::Quality(q)=>Some(super::wire::capture_setting(seq,&[(2,q)])),
+                        // A quality change can override (or be overridden by) the Mac follow-local
+                        // quality preset; do not suppress a later Match-this-window resend.
+                        hud::Command::Quality(q)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(2,q)]))},
                         hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&[(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))])),
                         hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&[(7,u64::from(c))])),
                         hud::Command::FollowRemote(true)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(10,3)]))},
@@ -582,8 +585,8 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
                             if last_follow_local.as_ref()==Some(&fields) { None } else {
-                                last_follow_local=Some(fields.clone());
                                 log::info!("Viewer follow-local request: window={}x{} fields={:?}",ww,hh,fields);
+                                follow_local_to_cache=Some(fields.clone());
                                 Some(super::wire::capture_setting(seq,&fields))
                             }
                         },
@@ -598,7 +601,14 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Disconnect=>return Ok(()),
                         _=>None,
                     };
-                    if let Some(data)=control { if let Err(e)=session.peer.send_control(data).await {log::warn!("Viewer control command not sent: {e}");} }
+                    if let Some(data)=control {
+                        match session.peer.send_control(data).await {
+                            // Cache only a sent request: a CONTROL-not-open failure before setup
+                            // must not suppress a later Match-this-window click.
+                            Ok(())=>{ if let Some(fields)=follow_local_to_cache { last_follow_local=Some(fields); } },
+                            Err(e)=>{ log::warn!("Viewer control command not sent: {e}"); }
+                        }
+                    }
                 }
                 window.poll_clipboard();
                 requested|=std::mem::take(&mut window.files);
