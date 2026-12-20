@@ -5,7 +5,8 @@ pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
-struct ReplayJob { chord:Shortcut, result:std::sync::mpsc::Receiver<bool> }
+struct ReplayJob { chord:Shortcut, stage:ReplayStage }
+enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<bool>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
@@ -143,35 +144,57 @@ impl Window {
         if ensure {self.key_router.ensure_local_binds();}
         self.sync_routing_state();
     }
-    fn finish_replay(&mut self){
-        let Some(job)=self.replay_job.take() else {return};
-        match job.result.try_recv() {
-            Ok(ok)=>{
-                self.canvas.window_mut().set_keyboard_grab(true);
-                self.events.pump_events();
-                let mut synthetic=vec![job.chord.key];
-                for bit in [shortcuts::MOD_CTRL,shortcuts::MOD_ALT,shortcuts::MOD_SHIFT,shortcuts::MOD_SUPER] {
-                    if job.chord.mods&bit!=0 {if let Some(scan)=shortcuts::modifier_scancode(bit){synthetic.push(scan);}}
-                }
-                for event in poll_events(&mut self.events) {
-                    if let Event::KeyDown{scancode:Some(code),..}=&event {
-                        if synthetic.contains(code) {continue}
-                    }
-                    self.deferred_events.push(event);
-                }
-                log::debug!("Local shortcut replay: ok={ok}");
+    fn finish_injected_replay(&mut self,chord:Shortcut,ok:bool){
+        self.canvas.window_mut().set_keyboard_grab(true);
+        self.events.pump_events();
+        for event in poll_events(&mut self.events) {
+            if let Event::KeyDown{scancode:Some(code),keymod,..}=&event {
+                if shortcuts::is_replay_generated_key(chord,*code,*keymod) {continue}
             }
-            Err(std::sync::mpsc::TryRecvError::Empty)=>self.replay_job=Some(job),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
-                self.canvas.window_mut().set_keyboard_grab(true);
-                self.events.pump_events();
-                log::debug!("Local shortcut replay: ok=false");
+            self.deferred_events.push(event);
+        }
+        log::debug!("Local shortcut replay: ok={ok}");
+    }
+    /// Advance a replay worker. During the pre-injection wait the inhibitor is already off, so
+    /// poll and defer physical input; while the worker injects, leave SDL events queued.
+    fn advance_replay(&mut self)->bool{
+        let Some(mut job)=self.replay_job.take() else {return false};
+        match job.stage {
+            ReplayStage::Wait(until) if std::time::Instant::now()<until=>{
+                let events=poll_events(&mut self.events);
+                self.deferred_events.extend(events);
+                self.replay_job=Some(job);
+                true
+            }
+            ReplayStage::Wait(_)=>{
+                let (tx,rx)=std::sync::mpsc::channel();
+                let chord=job.chord;
+                std::thread::spawn(move||{
+                    let ok=shortcuts::replay_local(chord);
+                    let _=tx.send(ok);
+                });
+                job.stage=ReplayStage::Inject(rx);
+                self.replay_job=Some(job);
+                true
+            }
+            ReplayStage::Inject(rx)=>{
+                match rx.try_recv() {
+                    Ok(ok)=>{self.finish_injected_replay(job.chord,ok);false}
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{
+                        job.stage=ReplayStage::Inject(rx);
+                        self.replay_job=Some(job);
+                        true
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
+                        self.finish_injected_replay(job.chord,false);
+                        false
+                    }
+                }
             }
         }
     }
     pub fn poll(&mut self,input:&mut Input)->(bool,Vec<serde_json::Value>){
-        self.finish_replay();
-        if self.replay_job.is_some() {return (false,Vec::new())}
+        if self.advance_replay() {return (false,Vec::new())}
         let viewport=self.viewport();
         let mut redraw=false;
         let mut events=std::mem::take(&mut self.deferred_events);
@@ -530,13 +553,7 @@ fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump
                       job:&mut Option<ReplayJob>,chord:Shortcut)->bool{
     canvas.window_mut().set_keyboard_grab(false);
     pump.pump_events();
-    let (tx,rx)=std::sync::mpsc::channel();
-    std::thread::spawn(move||{
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let ok=shortcuts::replay_local(chord);
-        let _=tx.send(ok);
-    });
-    *job=Some(ReplayJob{chord,result:rx});
+    *job=Some(ReplayJob{chord,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
     true
 }
 fn drain_forward(forward:&mut Vec<Event>,input:&mut Input,viewport:Viewport,focused:&mut bool,files:&mut bool,quit:&mut bool,messages:&mut Vec<serde_json::Value>){

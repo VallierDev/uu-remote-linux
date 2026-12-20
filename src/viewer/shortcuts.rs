@@ -260,6 +260,17 @@ pub fn scancode_to_evdev(code: Scancode) -> Option<u16> {
     })
 }
 
+/// Whether a queued keydown was produced by our own virtual-keyboard replay rather than the
+/// physical keyboard. Replay injects only left-side modifiers and the exact chord modifiers.
+pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> bool {
+    let mods = mods_from_sdl(keymod);
+    if code == chord.key { return mods == chord.mods; }
+    if let Some(bit) = modifier_bit(code) {
+        return chord.mods & bit != 0 && mods & bit != 0 &&
+            matches!(code, Scancode::LCtrl | Scancode::LAlt | Scancode::LShift | Scancode::LGui);
+    }
+    false
+}
 pub fn parse_shortcut_list(value: &Value) -> (Vec<Shortcut>, usize) {
     let Some(items) = value.as_array() else { return (Vec::new(), usize::from(!value.is_null())); };
     let mut out = Vec::new();
@@ -381,25 +392,22 @@ impl ShortcutRouter {
     }
     /// Reconcile physical modifier state from the event snapshot; handles modifiers held before
     /// focus or across chords whose keydown was consumed by the viewer UI.
-    fn sync_modifiers(&mut self, mods: u8, input: &mut super::input::Input, out: &mut Vec<Value>) {
+    fn sync_modifiers(&mut self, keymod: Mod, input: &mut super::input::Input, out: &mut Vec<Value>) {
         self.tap_mods.clear();
-        for bit in [MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_SUPER] {
-            let want = mods & bit != 0;
-            let mut found = false;
-            let mut i = 0;
-            while i < self.held.len() {
-                if modifier_bit(self.held[i].scan) == Some(bit) {
-                    if want { found = true; i += 1; }
-                    else {
-                        let held = self.held.remove(i);
-                        if held.forward { if let Some(m) = input.key(held.scan as i32, false) { out.push(m); } }
-                    }
-                } else { i += 1; }
-            }
-            if want && !found {
-                if let Some(scan) = modifier_scancode(bit) {
-                    self.held.push(HeldMod { scan, forward: false, used: true });
-                }
+        let flags = [
+            (Scancode::LCtrl, Mod::LCTRLMOD), (Scancode::RCtrl, Mod::RCTRLMOD),
+            (Scancode::LAlt, Mod::LALTMOD), (Scancode::RAlt, Mod::RALTMOD),
+            (Scancode::LShift, Mod::LSHIFTMOD), (Scancode::RShift, Mod::RSHIFTMOD),
+            (Scancode::LGui, Mod::LGUIMOD), (Scancode::RGui, Mod::RGUIMOD),
+        ];
+        for (scan, flag) in flags {
+            let want = keymod.intersects(flag);
+            let found = self.held.iter().position(|h| h.scan == scan);
+            if want {
+                if found.is_none() { self.held.push(HeldMod { scan, forward: false, used: true }); }
+            } else if let Some(index) = found {
+                let held = self.held.remove(index);
+                if held.forward { if let Some(m) = input.key(scan as i32, false) { out.push(m); } }
             }
         }
     }
@@ -434,7 +442,14 @@ impl ShortcutRouter {
     }
     pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         self.reconcile_input(input);
-        self.flush_unused(input, out, !remote_first);
+        for held in &mut self.held {
+            if !held.forward && !(!remote_first && modifier_bit(held.scan) == Some(MOD_SUPER)) {
+                if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
+                held.forward = true;
+                held.used = true;
+            }
+        }
+        if self.held.iter().all(|h| h.forward || h.used) { self.pending_since = None; }
     }
     pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
         self.reconcile_input(input);
@@ -465,9 +480,16 @@ impl ShortcutRouter {
             }
             return;
         }
-        if repeat { return; }
         let Some(chord) = Shortcut::from_event(code, keymod) else { return; };
-        self.sync_modifiers(chord.mods, input, out);
+        if repeat {
+            if self.should_replay_local(chord, remote_first, local_list, remote_list) {
+                self.cancel_modifiers(input, out);
+                let ok = replay(chord);
+                log::debug!("Local shortcut repeat replay: ok={}", ok);
+            }
+            return;
+        }
+        self.sync_modifiers(keymod, input, out);
         if self.should_replay_local(chord, remote_first, local_list, remote_list) {
             self.mark_used();
             self.cancel_modifiers(input, out);
@@ -683,6 +705,54 @@ mod tests {
         }
         assert!(out.is_empty());
         assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
+    }
+    #[test] fn rebuilds_right_side_modifiers_and_releases_them() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::C, Mod::RCTRLMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa3}), json!({"action":"kbd_press","key":0x43})]);
+        out.clear();
+        router.handle_key_up(Scancode::RCtrl, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa3})]);
+        assert!(router.held.is_empty());
+    }
+    #[test] fn pointer_restores_modifier_held_across_local_replay() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let local = vec![parse("Ctrl+Super+F")];
+        router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::LGui, Mod::LCTRLMOD | Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+        // A local blacklisted chord with Ctrl held marks modifiers used and releases them remotely.
+        router.handle_key_down(Scancode::F, Mod::LCTRLMOD | Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+        out.clear();
+        router.flush_before_pointer(&mut input, &mut out, true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2}), json!({"action":"kbd_press","key":0x5b})]);
+    }
+    #[test] fn repeat_replays_locally_but_not_remotely_held_keys() {
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let local = vec![parse("VolumeUp")];
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::VolumeUp, Mod::NOMOD, true, true, &local, &[], &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Space, Mod::NOMOD, true, true, &local, &[], &mut input, &mut out, &mut replay);
+        }
+        assert_eq!(replayed, vec![parse("VolumeUp")]);
+        assert!(out.is_empty());
+    }
+    #[test] fn replay_generated_filter_keeps_physical_typing() {
+        let chord = parse("Super+F");
+        assert!(is_replay_generated_key(chord, Scancode::F, Mod::LGUIMOD));
+        assert!(is_replay_generated_key(chord, Scancode::LGui, Mod::LGUIMOD));
+        assert!(!is_replay_generated_key(chord, Scancode::F, Mod::NOMOD));
+        assert!(!is_replay_generated_key(chord, Scancode::RGui, Mod::RGUIMOD));
+        assert!(!is_replay_generated_key(chord, Scancode::A, Mod::LGUIMOD));
     }
     #[test] fn remote_first_unused_modifier_tap_forwards_press_and_release() {
         let mut input = super::super::input::Input::new(false);
