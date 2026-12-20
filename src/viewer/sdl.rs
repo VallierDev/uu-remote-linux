@@ -147,7 +147,7 @@ impl Window {
         if let Some(submap)=submap {self.key_router.set_active_submap(submap);}
         else if !ok {
             self.key_router.set_active_submap(prev_submap);
-            if let shortcuts::ReplayOp::Hold(chord)=op {self.key_router.cancel_held_release(chord.key);}
+            if let shortcuts::ReplayOp::Hold(held)=op {self.key_router.cancel_held_release(held);}
         }
         let want=self.wants_keyboard_grab();
         self.canvas.window_mut().set_keyboard_grab(want);
@@ -226,7 +226,8 @@ impl Window {
                 if (was_key&&active)||files_chord {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
                     if was_key&&active {match &event {
-                        Event::KeyDown{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
+                        Event::KeyDown{scancode:Some(code),repeat:false,..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
+                        Event::KeyDown{scancode:Some(_),repeat:true,..}=>self.key_router.cancel_modifiers(input,&mut messages),
                         Event::KeyUp{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,false,input,&mut messages),
                         _=>{}
                     }}
@@ -574,10 +575,10 @@ fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Eve
     let chord=op.chord();
     let mut consumed_down=Vec::with_capacity(5);
     let mut open_replay_down=Vec::with_capacity(5);
-    if matches!(op,shortcuts::ReplayOp::Release(_)) {
-        open_replay_down.extend(shortcuts::replay_injected_scancodes(chord));
+    if let shortcuts::ReplayOp::Release{held,..}=op {
+        open_replay_down.extend(shortcuts::replay_injected_scancodes(held));
     }
-    let allow_down=!matches!(op,shortcuts::ReplayOp::Release(_));
+    let allow_down=!matches!(op,shortcuts::ReplayOp::Release{held,chord} if held==chord);
     let allow_up=!matches!(op,shortcuts::ReplayOp::Hold(_));
     let mut kept=Vec::new();
     for event in events {
@@ -1512,6 +1513,19 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         ];
         let kept=filter_replay_events(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap()),physical_f);
         assert_eq!(kept.len(),2,"physical press and release must stay paired: {kept:?}");
+        // Mismatched held/release replay (e.g. CapsLock remapped to Escape paired with code:66 release)
+        // filters both the held Escape release and the tapped CapsLock press+release.
+        let esc=Shortcut{mods:0,key:S::Escape};
+        let caps=Shortcut{mods:0,key:S::CapsLock};
+        let mismatched=vec![
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let after_mismatch=filter_replay_events(shortcuts::ReplayOp::Release{held:esc,chord:caps},mismatched);
+        assert_eq!(after_mismatch.len(),1,"only unrelated F8 release should remain: {after_mismatch:?}");
+        assert!(matches!(after_mismatch[0],Event::KeyUp{scancode:Some(S::F8),..}));
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};

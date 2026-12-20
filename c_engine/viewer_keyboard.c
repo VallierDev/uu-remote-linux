@@ -50,15 +50,25 @@ struct vk_api {
 };
 static struct vk_api api;
 static int api_ready;
+static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
 static const struct wl_interface *registry_iface, *seat_iface;
 static struct wl_interface vk_iface;
 static struct wl_interface manager_iface;
 static const struct wl_interface *manager_types[2];
 
 static int load_api(void) {
-    if (api_ready) return api.lib != NULL;
+    pthread_mutex_lock(&api_lock);
+    if (api_ready) {
+        int ok = api.lib != NULL;
+        pthread_mutex_unlock(&api_lock);
+        return ok;
+    }
     api.lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!api.lib) { api_ready = 1; return 0; }
+    if (!api.lib) {
+        api_ready = 1;
+        pthread_mutex_unlock(&api_lock);
+        return 0;
+    }
 #define LOAD(field, symbol) do { *(void **)(&api.field) = dlsym(api.lib, symbol); if (!api.field) goto fail; } while (0)
     LOAD(connect_display, "wl_display_connect");
     LOAD(disconnect_display, "wl_display_disconnect");
@@ -90,11 +100,13 @@ static int load_api(void) {
     manager_types[0] = seat_iface;
     manager_types[1] = &vk_iface;
     api_ready = 1;
+    pthread_mutex_unlock(&api_lock);
     return 1;
 fail:
     dlclose(api.lib);
     api.lib = NULL;
     api_ready = 1;
+    pthread_mutex_unlock(&api_lock);
     return 0;
 }
 
@@ -130,9 +142,18 @@ static struct xkb_sym_api xkb_api;
 static int xkb_api_ready;
 
 static int load_xkb_api(void) {
-    if (xkb_api_ready) return xkb_api.lib != NULL;
+    pthread_mutex_lock(&api_lock);
+    if (xkb_api_ready) {
+        int ok = xkb_api.lib != NULL;
+        pthread_mutex_unlock(&api_lock);
+        return ok;
+    }
     xkb_api.lib = dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!xkb_api.lib) { xkb_api_ready = 1; return 0; }
+    if (!xkb_api.lib) {
+        xkb_api_ready = 1;
+        pthread_mutex_unlock(&api_lock);
+        return 0;
+    }
 #define LOAD_XKB(field, symbol) do { *(void **)(&xkb_api.field) = dlsym(xkb_api.lib, symbol); if (!xkb_api.field) goto fail; } while (0)
     LOAD_XKB(from_name, "xkb_keysym_from_name");
     LOAD_XKB(to_lower, "xkb_keysym_to_lower");
@@ -141,11 +162,13 @@ static int load_xkb_api(void) {
     LOAD_XKB(utf32_to_keysym, "xkb_utf32_to_keysym");
 #undef LOAD_XKB
     xkb_api_ready = 1;
+    pthread_mutex_unlock(&api_lock);
     return 1;
 fail:
     dlclose(xkb_api.lib);
     xkb_api.lib = NULL;
     xkb_api_ready = 1;
+    pthread_mutex_unlock(&api_lock);
     return 0;
 }
 
