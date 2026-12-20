@@ -145,7 +145,9 @@ impl Window {
         self.sync_routing_state();
     }
     fn finish_injected_replay(&mut self,chord:Shortcut,ok:bool){
-        self.canvas.window_mut().set_keyboard_grab(true);
+        let want=self.wants_keyboard_grab();
+        self.canvas.window_mut().set_keyboard_grab(want);
+        self.grab_applied=want;
         self.events.pump_events();
         for event in poll_events(&mut self.events) {
             if let Event::KeyDown{scancode:Some(code),keymod,..}=&event {
@@ -208,8 +210,9 @@ impl Window {
             if matches!(event,Event::Window{win_event:WindowEvent::FocusLost,..}){self.key_router.reset();}
             redraw|=needs_redraw(&event);
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
+            let was_active=self.routing_active;
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
-            let active=self.routing_active;
+            let active=was_active||self.routing_active;
             if consumed {
                 let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
                     if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD|sdl2::keyboard::Mod::RCTRLMOD)

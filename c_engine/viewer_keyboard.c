@@ -149,17 +149,28 @@ int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key) {
     /* Send modifier key events and the modifier mask, matching the order of a physical chord. */
     unsigned mod_keys[4];
     unsigned mod_count = 0;
+    uint32_t key_mod = 0;
     if (mods & 4u) mod_keys[mod_count++] = 29;   /* KEY_LEFTCTRL */
     if (mods & 8u) mod_keys[mod_count++] = 56;   /* KEY_LEFTALT */
     if (mods & 1u) mod_keys[mod_count++] = 42;   /* KEY_LEFTSHIFT */
     if (mods & 64u) mod_keys[mod_count++] = 125; /* KEY_LEFTMETA */
+    if (key == 29u || key == 97u) key_mod = 4u;
+    else if (key == 56u || key == 100u) key_mod = 8u;
+    else if (key == 42u || key == 54u) key_mod = 1u;
+    else if (key == 125u || key == 126u) key_mod = 64u;
     api.marshal_flags(vk, 2, NULL, 1, 0, mods, 0u, 0u, 0u);
     for (unsigned i = 0; i < mod_count; i++)
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), mod_keys[i], 1u);
-    if (key) api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 1u);
+    if (key) {
+        api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 1u);
+        if (key_mod) api.marshal_flags(vk, 2, NULL, 1, 0, mods | key_mod, 0u, 0u, 0u);
+    }
     api.flush(display);
     usleep(20000);
-    if (key) api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 0u);
+    if (key) {
+        api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 0u);
+        if (key_mod && mods) api.marshal_flags(vk, 2, NULL, 1, 0, mods, 0u, 0u, 0u);
+    }
     for (unsigned i = mod_count; i > 0; i--)
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), mod_keys[i - 1], 0u);
     api.marshal_flags(vk, 2, NULL, 1, 0, 0u, 0u, 0u, 0u);
