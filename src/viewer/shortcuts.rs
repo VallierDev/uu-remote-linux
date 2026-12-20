@@ -192,6 +192,19 @@ pub fn mods_from_sdl(keymod: Mod) -> u8 {
     if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) { mods |= MOD_SUPER; }
     mods
 }
+fn phys_mod_mask() -> Mod {
+    Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LALTMOD | Mod::RALTMOD
+        | Mod::LSHIFTMOD | Mod::RSHIFTMOD | Mod::LGUIMOD | Mod::RGUIMOD
+}
+fn scancode_mod_flag(code: Scancode) -> Mod {
+    match code {
+        Scancode::LCtrl => Mod::LCTRLMOD, Scancode::RCtrl => Mod::RCTRLMOD,
+        Scancode::LAlt => Mod::LALTMOD, Scancode::RAlt => Mod::RALTMOD,
+        Scancode::LShift => Mod::LSHIFTMOD, Scancode::RShift => Mod::RSHIFTMOD,
+        Scancode::LGui => Mod::LGUIMOD, Scancode::RGui => Mod::RGUIMOD,
+        _ => Mod::NOMOD,
+    }
+}
 pub fn is_modifier_scancode(code: Scancode) -> bool {
     matches!(code, Scancode::LCtrl | Scancode::RCtrl | Scancode::LShift | Scancode::RShift |
         Scancode::LAlt | Scancode::RAlt | Scancode::LGui | Scancode::RGui)
@@ -450,8 +463,25 @@ pub fn active_replay_keysyms(chord: Shortcut) -> (u32, u32) {
     replay_keysyms_for_keymap(chord, active_keycode_for_scancode)
 }
 
+fn xkb_special_scancode(token: &str) -> Option<Scancode> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "menu" => Some(Scancode::Application),
+        "xf86menukb" => Some(Scancode::Menu),
+        "kp_delete" | "kp_separator" => Some(Scancode::KpPeriod),
+        "break" => Some(Scancode::Pause),
+        "xf86tools" => Some(Scancode::F13),
+        "xf86launch5" => Some(Scancode::F14),
+        "xf86launch6" => Some(Scancode::F15),
+        "xf86launch7" => Some(Scancode::F16),
+        "xf86launch8" => Some(Scancode::F17),
+        "xf86launch9" => Some(Scancode::F18),
+        "xf86audiomicmute" => Some(Scancode::F20),
+        _ => None,
+    }
+}
+
 fn symbol_from_token(token: &str) -> Option<(i32, Option<Scancode>)> {
-    if let Some(us_scan) = key_from_token(token) {
+    if let Some(us_scan) = xkb_special_scancode(token).or_else(|| key_from_token(token)) {
         return Some((us_keycode_for_scancode(us_scan), Some(us_scan)));
     }
     let trimmed = token.trim();
@@ -1211,6 +1241,10 @@ impl ShortcutRouter {
                 self.released_context_mods.clear();
                 if !self.tap_mods.is_empty() {
                     self.flush_modifiers(input, out, remote_first, false, !remote_first, true);
+                }
+                let phys = keymod & phys_mod_mask();
+                if !phys.is_empty() {
+                    self.sync_modifiers(phys & !scancode_mod_flag(code), input, out);
                 }
                 if !remote_first {
                     self.refresh_active_submap_fast();
@@ -2738,5 +2772,55 @@ mod tests {
             json!({"action":"kbd_press","key":0x57}),
             json!({"action":"kbd_release","key":0x57}),
         ]);
+    }
+    #[test] fn inherited_modifier_snapshot_is_reconciled_before_fresh_modifier_bind() {
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":8,"key":"Shift_L","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        for release_shift_first in [true, false] {
+            let mut input = super::super::input::Input::new(false);
+            let mut router = ShortcutRouter::new();
+            router.local_binds = parse_hyprland_binds(&binds_json);
+            router.reset();
+            let mut out = Vec::new();
+            let mut replayed = Vec::new();
+            // Regain focus with Alt already held (no Alt keydown event) and tap Shift_L.
+            router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            if release_shift_first {
+                router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            } else {
+                router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            }
+            assert!(out.is_empty(), "release_shift_first={release_shift_first}: {out:?}");
+            assert_eq!(replayed, vec![Shortcut { mods: MOD_ALT, key: Scancode::LShift }]);
+        }
+    }
+    #[test] fn xkb_menu_symbol_maps_to_application_scancode_while_xf86menukb_maps_to_menu() {
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":0,"key":"Menu","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":64,"key":"XF86MenuKB","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&binds_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        router.handle_key_down(Scancode::Application, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::Application, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::Application }]);
+        assert_eq!(replayed[0].evdev_key(), Some(127));
+        replayed.clear();
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::Menu, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::Menu, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: MOD_SUPER, key: Scancode::Menu }]);
+        assert_eq!(replayed[0].evdev_key(), Some(139));
     }
 }
