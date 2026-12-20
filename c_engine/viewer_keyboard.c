@@ -54,10 +54,9 @@ static const struct wl_interface *manager_types[2];
 
 static int load_api(void) {
     if (api_ready) return api.lib != NULL;
-    api_ready = 1;
     api.lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!api.lib) return 0;
-#define LOAD(field, symbol) do { *(void **)(&api.field) = dlsym(api.lib, symbol); if (!api.field) return 0; } while (0)
+    if (!api.lib) { api_ready = 1; return 0; }
+#define LOAD(field, symbol) do { *(void **)(&api.field) = dlsym(api.lib, symbol); if (!api.field) goto fail; } while (0)
     LOAD(connect_display, "wl_display_connect");
     LOAD(disconnect_display, "wl_display_disconnect");
     LOAD(roundtrip, "wl_display_roundtrip");
@@ -67,7 +66,7 @@ static int load_api(void) {
 #undef LOAD
     registry_iface = dlsym(api.lib, "wl_registry_interface");
     seat_iface = dlsym(api.lib, "wl_seat_interface");
-    if (!registry_iface || !seat_iface) return 0;
+    if (!registry_iface || !seat_iface) goto fail;
     static const struct wl_interface *vk_keymap_types[] = {NULL, NULL, NULL, NULL};
     static const struct wl_interface *vk_key_types[] = {NULL, NULL, NULL, NULL};
     static const struct wl_interface *vk_mod_types[] = {NULL, NULL, NULL, NULL};
@@ -86,7 +85,13 @@ static int load_api(void) {
                                           manager_requests, 0, NULL};
     manager_types[0] = seat_iface;
     manager_types[1] = &vk_iface;
+    api_ready = 1;
     return 1;
+fail:
+    dlclose(api.lib);
+    api.lib = NULL;
+    api_ready = 1;
+    return 0;
 }
 
 struct globals {

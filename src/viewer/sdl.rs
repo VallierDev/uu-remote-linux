@@ -149,13 +149,17 @@ impl Window {
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
             if consumed {
-                if was_key&&active {
+                let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
+                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD|sdl2::keyboard::Mod::RCTRLMOD)
+                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD|sdl2::keyboard::Mod::RALTMOD));
+                if (was_key&&active)||files_chord {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-                    match &event {
+                    if was_key&&active {match &event {
                         Event::KeyDown{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
                         Event::KeyUp{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,false,input,&mut messages),
                         _=>{}
-                    }
+                    }}
+                    if files_chord {messages.extend(input.release_all());}
                 }
                 continue;
             }
@@ -212,6 +216,7 @@ impl Window {
             let chord=keymod.intersects(Mod::LCTRLMOD|Mod::RCTRLMOD)&&keymod.intersects(Mod::LALTMOD|Mod::RALTMOD);
             let command=match code {
                 Scancode::M=>Some(None),
+                Scancode::F=>Some(Some(hud::Command::Files)),
                 Scancode::G=>Some(Some(hud::Command::Stats(!self.chrome.state.stats))),
                 Scancode::K=>Some(Some(hud::Command::GrabKeys(!self.chrome.state.grab_keys))),
                 Scancode::Return=>Some(Some(hud::Command::Fullscreen)),
@@ -490,7 +495,7 @@ fn replay_local_shortcut(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,p
         if chord.mods&bit!=0 {if let Some(scan)=shortcuts::modifier_scancode(bit){synthetic.push(scan);}}
     }
     for event in poll_events(pump) {
-        if let Event::KeyDown{scancode:Some(code),..}|Event::KeyUp{scancode:Some(code),..}=&event {
+        if let Event::KeyDown{scancode:Some(code),..}=&event {
             if synthetic.contains(code) {continue}
         }
         deferred.push(event);
@@ -1312,6 +1317,14 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         assert!(!window.state().grab_keys);
         hud::load_prefs(&mut reloaded);
         assert!(!reloaded.grab_keys);
+        window.chrome.state.grab_keys=true;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        assert!(window.shortcut_routing_active());
+        let files_key=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false};
+        let (consumed,changed)=window.chrome_event(&files_key);
+        assert!(consumed && changed);
+        assert!(window.files);
+        assert!(window.take_commands().contains(&hud::Command::Files));
         if let Some(dir)=custom_dir{
             let _=std::fs::remove_dir_all(&dir);
             std::env::remove_var("UU_CONFIG");

@@ -321,13 +321,22 @@ pub fn load_hyprland_binds() -> Vec<Shortcut> {
     binds
 }
 
+#[cfg(target_os = "linux")]
 extern "C" {
     fn uu_viewer_keyboard_replay(mods: u32, key: u32) -> i32;
 }
 pub fn replay_local(shortcut: Shortcut) -> bool {
     let Some(key) = shortcut.evdev_key() else { return false; };
-    // SAFETY: the C helper only reads the plain values and dynamically loads Wayland.
-    unsafe { uu_viewer_keyboard_replay(shortcut.xkb_modmask(), key) != 0 }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the C helper only reads the plain values and dynamically loads Wayland.
+        unsafe { uu_viewer_keyboard_replay(shortcut.xkb_modmask(), key) != 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = key;
+        false
+    }
 }
 
 const MOD_WAIT: Duration = Duration::from_millis(200);
@@ -339,16 +348,17 @@ struct HeldMod { scan: Scancode, forward: bool, used: bool }
 pub struct ShortcutRouter {
     held: Vec<HeldMod>,
     pending_since: Option<Instant>,
+    tap_mods: Vec<Scancode>,
     pub local_binds: Vec<Shortcut>,
     pub binds_loaded: bool,
 }
 
 impl ShortcutRouter {
     pub fn new() -> Self {
-        Self { held: Vec::new(), pending_since: None, local_binds: Vec::new(), binds_loaded: false }
+        Self { held: Vec::new(), pending_since: None, tap_mods: Vec::new(), local_binds: Vec::new(), binds_loaded: false }
     }
     pub fn reset(&mut self) {
-        self.held.clear(); self.pending_since = None;
+        self.held.clear(); self.pending_since = None; self.tap_mods.clear();
     }
     pub fn ensure_local_binds(&mut self) {
         if !self.binds_loaded {
@@ -358,10 +368,12 @@ impl ShortcutRouter {
     }
     fn mark_used(&mut self) {
         for held in &mut self.held { held.used = true; }
+        self.tap_mods.clear();
     }
     /// Reconcile physical modifier state from the event snapshot; handles modifiers held before
     /// focus or across chords whose keydown was consumed by the viewer UI.
     fn sync_modifiers(&mut self, mods: u8, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        self.tap_mods.clear();
         for bit in [MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_SUPER] {
             let want = mods & bit != 0;
             let mut found = false;
@@ -416,6 +428,7 @@ impl ShortcutRouter {
         out.extend(input.release_modifiers());
         for held in &mut self.held { held.forward = false; held.used = true; }
         self.pending_since = None;
+        self.tap_mods.clear();
     }
     pub fn should_replay_local(&self, chord: Shortcut, remote_first: bool,
                               local_list: &[Shortcut], remote_list: &[Shortcut]) -> bool {
@@ -456,14 +469,33 @@ impl ShortcutRouter {
                          input: &mut super::input::Input, out: &mut Vec<Value>,
                          replay: &mut dyn FnMut(Shortcut) -> bool) {
         if is_modifier_scancode(code) {
-            let Some(index) = self.held.iter().position(|h| h.scan == code) else { return; };
+            let Some(index) = self.held.iter().position(|h| h.scan == code) else {
+                // A modifier may have been forwarded before exception routing became active.
+                if let Some(message) = input.key(code as i32, false) { out.push(message); }
+                return;
+            };
             let held = self.held.remove(index);
             if held.forward {
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
-            } else if !held.used && allow_tap && self.held.is_empty() && !remote_first &&
-                matches!(code, Scancode::LGui | Scancode::RGui) {
-                let ok = replay(Shortcut { mods: 0, key: code });
-                log::debug!("Local modifier replay: ok={}", ok);
+                if held.used { self.tap_mods.clear(); }
+            } else if !held.used {
+                self.tap_mods.push(code);
+            } else {
+                self.tap_mods.clear();
+            }
+            if self.held.is_empty() {
+                let taps = std::mem::take(&mut self.tap_mods);
+                if !taps.is_empty() && allow_tap {
+                    if !remote_first && taps.len() == 1 && matches!(taps[0], Scancode::LGui | Scancode::RGui) {
+                        let ok = replay(Shortcut { mods: 0, key: taps[0] });
+                        log::debug!("Local modifier replay: ok={}", ok);
+                    } else {
+                        for scan in taps {
+                            if let Some(message) = input.key(scan as i32, true) { out.push(message); }
+                            if let Some(message) = input.key(scan as i32, false) { out.push(message); }
+                        }
+                    }
+                }
             }
             if self.held.iter().all(|h| h.forward || h.used) { self.pending_since = None; }
             return;
@@ -634,6 +666,30 @@ mod tests {
         }
         assert!(out.is_empty());
         assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
+    }
+    #[test] fn remote_first_unused_modifier_tap_forwards_press_and_release() {
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            serde_json::json!({"action":"kbd_press","key":0x5b}),
+            serde_json::json!({"action":"kbd_release","key":0x5b}),
+        ]);
+    }
+    #[test] fn modifier_keyup_from_before_routing_releases_remote_modifier() {
+        let mut input = super::super::input::Input::new(false);
+        input.key(Scancode::LCtrl as i32, true);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
     }
     #[test] fn local_first_official_chord_is_local_even_if_unbound() {
         let router = ShortcutRouter::new();
