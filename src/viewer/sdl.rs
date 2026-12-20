@@ -5,7 +5,7 @@ pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
-struct ReplayJob { chord:Shortcut, prev_submap:String, stage:ReplayStage }
+struct ReplayJob { chord:Shortcut, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
 enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
@@ -169,10 +169,10 @@ impl Window {
             }
             ReplayStage::Wait(_)=>{
                 let (tx,rx)=std::sync::mpsc::channel();
-                let chord=job.chord;
+                let (chord,keysyms)=(job.chord,job.keysyms);
                 let query_submap=self.key_router.tracks_hyprland_submap();
                 std::thread::spawn(move||{
-                    let ok=shortcuts::replay_local(chord);
+                    let ok=shortcuts::replay_local_with_keysyms(chord,keysyms);
                     let submap=query_submap.then(shortcuts::query_hyprland_submap).flatten();
                     let _=tx.send((ok,submap));
                 });
@@ -236,7 +236,7 @@ impl Window {
                     let Window{key_router,canvas,chrome,events,replay_job,..}=&mut *self;
                     let state=&chrome.state;
                     let prev_submap=key_router.active_submap.clone();
-                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord,prev_submap.clone());
+                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord,shortcuts::active_replay_keysyms(chord),prev_submap.clone());
                     match &event {
                         Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
                             &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
@@ -560,10 +560,10 @@ fn read_clipboard()->Result<Option<String>,()>{
 /// Start replaying a local compositor chord on a worker thread: the run loop keeps ticking
 /// (sending input heartbeats) while the inhibitor is temporarily dropped.
 fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,
-                      job:&mut Option<ReplayJob>,chord:Shortcut,prev_submap:String)->bool{
+                      job:&mut Option<ReplayJob>,chord:Shortcut,keysyms:(u32,u32),prev_submap:String)->bool{
     canvas.window_mut().set_keyboard_grab(false);
     pump.pump_events();
-    *job=Some(ReplayJob{chord,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
+    *job=Some(ReplayJob{chord,keysyms,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
     true
 }
 fn filter_replay_events(chord:Shortcut,events:impl IntoIterator<Item=Event>)->Vec<Event>{

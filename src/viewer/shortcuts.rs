@@ -33,6 +33,7 @@ const KEYS: &[(&str, Scancode)] = &[
     ("Tab", Scancode::Tab), ("Space", Scancode::Space), ("Minus", Scancode::Minus),
     ("Equals", Scancode::Equals), ("LeftBracket", Scancode::LeftBracket),
     ("RightBracket", Scancode::RightBracket), ("Backslash", Scancode::Backslash),
+    ("NonUsHash", Scancode::NonUsHash), ("NonUsBackslash", Scancode::NonUsBackslash),
     ("Semicolon", Scancode::Semicolon), ("Apostrophe", Scancode::Apostrophe),
     ("Grave", Scancode::Grave), ("Comma", Scancode::Comma), ("Period", Scancode::Period),
     ("Slash", Scancode::Slash), ("CapsLock", Scancode::CapsLock),
@@ -62,6 +63,7 @@ fn key_from_token(token: &str) -> Option<Scancode> {
     let alias = match lower.as_str() {
         "enter" | "return" => "Return",
         "esc" | "escape" => "Escape",
+        "iso_left_tab" => "Tab",
         "bksp" => "Backspace",
         "spacebar" => "Space",
         "del" => "Delete",
@@ -241,7 +243,9 @@ pub fn scancode_to_evdev(code: Scancode) -> Option<u16> {
         Scancode::Return => 28, Scancode::Escape => 1, Scancode::Backspace => 14,
         Scancode::Tab => 15, Scancode::Space => 57, Scancode::Minus => 12,
         Scancode::Equals => 13, Scancode::LeftBracket => 26, Scancode::RightBracket => 27,
-        Scancode::Backslash => 43, Scancode::Semicolon => 39, Scancode::Apostrophe => 40,
+        Scancode::Backslash | Scancode::NonUsHash => 43,
+        Scancode::NonUsBackslash => 86,
+        Scancode::Semicolon => 39, Scancode::Apostrophe => 40,
         Scancode::Grave => 41, Scancode::Comma => 51, Scancode::Period => 52,
         Scancode::Slash => 53, Scancode::CapsLock => 58, Scancode::PrintScreen => 99,
         Scancode::ScrollLock => 70, Scancode::Pause => 119, Scancode::Insert => 110,
@@ -272,7 +276,8 @@ pub fn scancode_to_evdev(code: Scancode) -> Option<u16> {
 }
 
 /// Whether a queued keydown was produced by our own virtual-keyboard replay rather than the
-/// physical keyboard. Replay injects only left-side modifiers and the exact chord modifiers.
+/// physical keyboard. Replay injects left-side modifiers (or the opposite side when `chord.key`
+/// is itself that left-side modifier) and the exact chord modifiers.
 pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> bool {
     let mods = mods_from_sdl(keymod);
     if code == chord.key {
@@ -280,8 +285,18 @@ pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> 
         return mods == chord.mods || mods == (chord.mods | self_bit);
     }
     if let Some(bit) = modifier_bit(code) {
-        return chord.mods & bit != 0 && mods & bit != 0 &&
-            matches!(code, Scancode::LCtrl | Scancode::LAlt | Scancode::LShift | Scancode::LGui);
+        let expected = match bit {
+            MOD_CTRL if chord.key == Scancode::LCtrl => Scancode::RCtrl,
+            MOD_CTRL => Scancode::LCtrl,
+            MOD_ALT if chord.key == Scancode::LAlt => Scancode::RAlt,
+            MOD_ALT => Scancode::LAlt,
+            MOD_SHIFT if chord.key == Scancode::LShift => Scancode::RShift,
+            MOD_SHIFT => Scancode::LShift,
+            MOD_SUPER if chord.key == Scancode::LGui => Scancode::RGui,
+            MOD_SUPER => Scancode::LGui,
+            _ => return false,
+        };
+        return chord.mods & bit != 0 && mods & bit != 0 && code == expected;
     }
     false
 }
@@ -321,10 +336,183 @@ fn truthy(value: &Value) -> bool {
     value.as_bool().unwrap_or_else(|| value.as_str() == Some("true"))
 }
 
+pub fn us_keycode_for_scancode(code: Scancode) -> i32 {
+    let s = code as i32;
+    match s {
+        4..=29 => 'a' as i32 + (s - 4),
+        30..=38 => '1' as i32 + (s - 30),
+        39 => '0' as i32,
+        40 => '\r' as i32,
+        41 => 0x1b,
+        42 => 0x08,
+        43 => '\t' as i32,
+        44 => ' ' as i32,
+        45 => '-' as i32,
+        46 => '=' as i32,
+        47 => '[' as i32,
+        48 => ']' as i32,
+        49 => '\\' as i32,
+        50 => '#' as i32,
+        51 => ';' as i32,
+        52 => '\'' as i32,
+        53 => '`' as i32,
+        54 => ',' as i32,
+        55 => '.' as i32,
+        56 => '/' as i32,
+        76 => 0x7f,
+        _ => s | (1 << 30),
+    }
+}
+
+pub fn active_keycode_for_scancode(code: Scancode) -> i32 {
+    const _: () = assert!(std::mem::size_of::<sdl2::sys::SDL_Scancode>() == std::mem::size_of::<u32>());
+    // SAFETY: `Scancode` uses SDL's numeric scancode values; `SDL_GetKeyFromScancode` returns 0 when uninitialized.
+    let raw = unsafe { std::mem::transmute::<u32, sdl2::sys::SDL_Scancode>(code as u32) };
+    let mapped = unsafe { sdl2::sys::SDL_GetKeyFromScancode(raw) };
+    if mapped != 0 { mapped } else { us_keycode_for_scancode(code) }
+}
+
+fn modifier_from_token(token: &str) -> Option<Scancode> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "control_l" | "ctrl_l" | "lctrl" | "lcontrol" => Some(Scancode::LCtrl),
+        "control_r" | "ctrl_r" | "rctrl" | "rcontrol" => Some(Scancode::RCtrl),
+        "shift_l" | "lshift" => Some(Scancode::LShift),
+        "shift_r" | "rshift" => Some(Scancode::RShift),
+        "alt_l" | "lalt" => Some(Scancode::LAlt),
+        "alt_r" | "ralt" | "altgr" | "iso_level3_shift" | "mode_switch" => Some(Scancode::RAlt),
+        "super_l" | "lsuper" | "win_l" | "lwin" | "gui_l" | "lgui" | "meta_l" | "hyper_l" => Some(Scancode::LGui),
+        "super_r" | "rsuper" | "win_r" | "rwin" | "gui_r" | "rgui" | "meta_r" | "hyper_r" => Some(Scancode::RGui),
+        _ => None,
+    }
+}
+
+fn xkb_symbol_from_name(name: &str) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let c_name = std::ffi::CString::new(name).ok()?;
+        let mut utf32 = 0u32;
+        // SAFETY: `c_name` is NUL-terminated and `utf32` is a valid out-pointer.
+        let ok = unsafe { uu_viewer_xkb_symbol_from_name(c_name.as_ptr(), &mut utf32) };
+        if ok != 0 && (0x20..=(i32::MAX as u32)).contains(&utf32) {
+            return Some(utf32 as i32);
+        }
+    }
+    let _ = name;
+    None
+}
+
+fn xkb_keysyms_for_utf32(utf32: u32) -> (u32, u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let (mut lo, mut hi) = (0u32, 0u32);
+        // SAFETY: plain scalar input and valid out-pointers.
+        unsafe { uu_viewer_xkb_keysyms_for_utf32(utf32, &mut lo, &mut hi) };
+        if lo != 0 { return (lo, hi); }
+    }
+    if (0x20..=0xff).contains(&utf32) {
+        let lo = char::from_u32(utf32).and_then(|c| c.to_lowercase().next()).map_or(utf32, |c| c as u32);
+        let hi = char::from_u32(lo).and_then(|c| c.to_uppercase().next()).map_or(lo, |c| c as u32);
+        (lo, hi)
+    } else if (0x100..=0x10ffff).contains(&utf32) {
+        let ks = 0x0100_0000 | utf32;
+        (ks, ks)
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn replay_keysyms_for_keymap(chord: Shortcut, keymap: fn(Scancode) -> i32) -> (u32, u32) {
+    if is_modifier_scancode(chord.key) { return (0, 0); }
+    let sym = keymap(chord.key);
+    if sym < 0x20 || (sym & (1 << 30)) != 0 || sym == us_keycode_for_scancode(chord.key) {
+        return (0, 0);
+    }
+    xkb_keysyms_for_utf32(sym as u32)
+}
+
+pub fn active_replay_keysyms(chord: Shortcut) -> (u32, u32) {
+    replay_keysyms_for_keymap(chord, active_keycode_for_scancode)
+}
+
+fn symbol_from_token(token: &str) -> Option<(i32, Option<Scancode>)> {
+    if let Some(us_scan) = key_from_token(token) {
+        return Some((us_keycode_for_scancode(us_scan), Some(us_scan)));
+    }
+    let trimmed = token.trim();
+    if trimmed.chars().count() == 1 {
+        let ch = trimmed.chars().next()?.to_lowercase().next()?;
+        let sym = ch as i32;
+        return (sym >= 0x20).then_some((sym, None));
+    }
+    let builtin = match trimmed.to_ascii_lowercase().as_str() {
+        "plus" => Some('+' as i32),
+        "numbersign" | "hash" => Some('#' as i32),
+        "less" => Some('<' as i32),
+        "greater" => Some('>' as i32),
+        "ampersand" => Some('&' as i32),
+        "parenleft" => Some('(' as i32),
+        "parenright" => Some(')' as i32),
+        "exclam" => Some('!' as i32),
+        "quotedbl" => Some('"' as i32),
+        "dollar" => Some('$' as i32),
+        "percent" => Some('%' as i32),
+        "asterisk" => Some('*' as i32),
+        "colon" => Some(':' as i32),
+        "question" => Some('?' as i32),
+        "at" => Some('@' as i32),
+        "asciicircum" | "caret" => Some('^' as i32),
+        "underscore" => Some('_' as i32),
+        "braceleft" => Some('{' as i32),
+        "bar" => Some('|' as i32),
+        "braceright" => Some('}' as i32),
+        "asciitilde" => Some('~' as i32),
+        "odiaeresis" => Some('ö' as i32),
+        "adiaeresis" => Some('ä' as i32),
+        "udiaeresis" => Some('ü' as i32),
+        "ssharp" => Some('ß' as i32),
+        "eacute" => Some('é' as i32),
+        "egrave" => Some('è' as i32),
+        "ecircumflex" => Some('ê' as i32),
+        "agrave" => Some('à' as i32),
+        "ugrave" => Some('ù' as i32),
+        "ccedilla" => Some('ç' as i32),
+        "ntilde" => Some('ñ' as i32),
+        "aring" => Some('å' as i32),
+        "ae" => Some('æ' as i32),
+        "oslash" => Some('ø' as i32),
+        _ => None,
+    };
+    builtin.or_else(|| xkb_symbol_from_name(trimmed)).map(|sym| (sym, None))
+}
+
+fn evdev_to_scancode(evdev: u16) -> Option<Scancode> {
+    match evdev {
+        29 => return Some(Scancode::LCtrl),
+        42 => return Some(Scancode::LShift),
+        56 => return Some(Scancode::LAlt),
+        125 => return Some(Scancode::LGui),
+        97 => return Some(Scancode::RCtrl),
+        54 => return Some(Scancode::RShift),
+        100 => return Some(Scancode::RAlt),
+        126 => return Some(Scancode::RGui),
+        _ => {}
+    }
+    KEYS.iter().find_map(|(_, code)| (scancode_to_evdev(*code) == Some(evdev)).then_some(*code))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindTrigger {
+    CatchAll,
+    Physical(Scancode),
+    Symbol { sym: i32, us_scan: Option<Scancode> },
+    Modifier(Scancode),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LocalBind {
-    pub shortcut: Option<Shortcut>,
-    pub catch_all: bool,
+    pub mods: u8,
+    pub trigger: BindTrigger,
+    pub release: bool,
     pub submap: String,
     pub universal: bool,
     pub target_submap: Option<String>,
@@ -339,7 +527,7 @@ pub fn normalize_hyprland_submap(name: &str) -> String {
     }
 }
 
-/// Parse `hyprctl binds -j` without logging keys, preserving per-submap bindings and transitions.
+/// Parse `hyprctl binds -j` without logging keys, preserving per-submap, symbol, keycode, and modifier binds.
 pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
     let Some(items) = value.as_array() else { return Vec::new(); };
     let mut out: Vec<LocalBind> = Vec::new();
@@ -347,12 +535,13 @@ pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
         if truthy(&item["mouse"]) { continue; }
         let submap = normalize_hyprland_submap(item["submap"].as_str().unwrap_or(""));
         let universal = truthy(&item["submap_universal"]);
+        let release = truthy(&item["release"]);
         let catch_all = truthy(&item["catch_all"]);
         let target_submap = item["dispatcher"].as_str()
             .filter(|d| d.trim().eq_ignore_ascii_case("submap"))
             .map(|_| normalize_hyprland_submap(item["arg"].as_str().unwrap_or("")));
-        let shortcut = if catch_all {
-            None
+        let (mods, trigger) = if catch_all {
+            (0, BindTrigger::CatchAll)
         } else {
             let mask = item["modmask"].as_u64().unwrap_or(0);
             if mask & !((1 << 0) | (1 << 2) | (1 << 3) | (1 << 6)) != 0 { continue; }
@@ -361,35 +550,45 @@ pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
             if mask & (1 << 2) != 0 { mods |= MOD_CTRL; }
             if mask & (1 << 3) != 0 { mods |= MOD_ALT; }
             if mask & (1 << 6) != 0 { mods |= MOD_SUPER; }
-            let key = item["key"].as_str().filter(|k| !k.is_empty()).and_then(key_from_token)
-                .or_else(|| {
-                    let keycode = item["keycode"].as_u64()?;
-                    let evdev = keycode.checked_sub(8)?;
-                    KEYS.iter().find_map(|(_, code)| {
-                        (scancode_to_evdev(*code) == Some(evdev as u16)).then_some(*code)
-                    })
-                });
-            let Some(key) = key else { continue; };
-            if is_modifier_scancode(key) { continue; }
-            Some(Shortcut { mods, key })
+            let from_key = item["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).and_then(|k| {
+                if let Some(mod_scan) = modifier_from_token(k) {
+                    Some(BindTrigger::Modifier(mod_scan))
+                } else {
+                    symbol_from_token(k).map(|(sym, us_scan)| BindTrigger::Symbol { sym, us_scan })
+                }
+            });
+            let trigger = from_key.or_else(|| {
+                let keycode = item["keycode"].as_u64()?;
+                let evdev = keycode.checked_sub(8)?;
+                let scan = evdev_to_scancode(evdev as u16)?;
+                Some(if is_modifier_scancode(scan) { BindTrigger::Modifier(scan) } else { BindTrigger::Physical(scan) })
+            });
+            let Some(trigger) = trigger else { continue; };
+            (mods, trigger)
         };
         if let Some(existing) = out.iter_mut().find(|b| {
-            b.shortcut == shortcut && b.catch_all == catch_all && b.submap == submap && b.universal == universal
+            b.mods == mods && b.trigger == trigger && b.release == release && b.submap == submap && b.universal == universal
         }) {
             if target_submap.is_some() { existing.target_submap = target_submap; }
         } else {
-            out.push(LocalBind { shortcut, catch_all, submap, universal, target_submap });
+            out.push(LocalBind { mods, trigger, release, submap, universal, target_submap });
         }
     }
     out
 }
 
-/// Default/universal shortcuts from `hyprctl binds -j`.
+/// Default/universal non-modifier shortcuts from `hyprctl binds -j` (US reference positions).
 pub fn hyprland_binds_from_json(value: &Value) -> Vec<Shortcut> {
     let mut out = Vec::new();
     for bind in parse_hyprland_binds(value) {
         if bind.submap.is_empty() || bind.universal {
-            if let Some(shortcut) = bind.shortcut {
+            let key = match bind.trigger {
+                BindTrigger::Physical(scan) => Some(scan),
+                BindTrigger::Symbol { us_scan: Some(scan), .. } => Some(scan),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let shortcut = Shortcut { mods: bind.mods, key };
                 if !out.contains(&shortcut) { out.push(shortcut); }
             }
         }
@@ -450,20 +649,25 @@ pub fn load_hyprland_binds() -> Vec<LocalBind> {
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    fn uu_viewer_keyboard_replay(mods: u32, key: u32) -> i32;
+    fn uu_viewer_keyboard_replay(mods: u32, key: u32, keysym_lo: u32, keysym_hi: u32) -> i32;
+    fn uu_viewer_xkb_symbol_from_name(name: *const libc::c_char, out_utf32: *mut u32) -> i32;
+    fn uu_viewer_xkb_keysyms_for_utf32(utf32: u32, out_lo: *mut u32, out_hi: *mut u32);
 }
-pub fn replay_local(shortcut: Shortcut) -> bool {
+pub fn replay_local_with_keysyms(shortcut: Shortcut, keysyms: (u32, u32)) -> bool {
     let Some(key) = shortcut.evdev_key() else { return false; };
     #[cfg(target_os = "linux")]
     {
         // SAFETY: the C helper only reads the plain values and dynamically loads Wayland.
-        unsafe { uu_viewer_keyboard_replay(shortcut.xkb_modmask(), key) != 0 }
+        unsafe { uu_viewer_keyboard_replay(shortcut.xkb_modmask(), key, keysyms.0, keysyms.1) != 0 }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = key;
+        let _ = (key, keysyms);
         false
     }
+}
+pub fn replay_local(shortcut: Shortcut) -> bool {
+    replay_local_with_keysyms(shortcut, active_replay_keysyms(shortcut))
 }
 
 const MOD_WAIT: Duration = Duration::from_millis(200);
@@ -480,12 +684,17 @@ pub struct ShortcutRouter {
     pub active_submap: String,
     pub binds_loaded: bool,
     hyprland_live: bool,
+    keymap: fn(Scancode) -> i32,
 }
 
 impl ShortcutRouter {
     pub fn new() -> Self {
         Self { held: Vec::new(), tap_mods: Vec::new(), input_generation: 0,
-            local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false, hyprland_live: false }
+            local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false,
+            hyprland_live: false, keymap: active_keycode_for_scancode }
+    }
+    pub fn set_keymap(&mut self, keymap: fn(Scancode) -> i32) {
+        self.keymap = keymap;
     }
     pub fn reset(&mut self) {
         self.held.clear(); self.tap_mods.clear();
@@ -521,21 +730,106 @@ impl ShortcutRouter {
             if let Some(submap) = query_hyprland_submap_fast() { self.active_submap = submap; }
         }
     }
+    pub fn replay_keysyms(&self, chord: Shortcut) -> (u32, u32) {
+        replay_keysyms_for_keymap(chord, self.keymap)
+    }
     fn bind_is_active(&self, bind: &LocalBind) -> bool {
         bind.universal || bind.submap == self.active_submap
     }
-    pub fn matches_local_bind(&self, chord: Shortcut) -> bool {
-        self.local_binds.iter().any(|b| self.bind_is_active(b) && (b.catch_all || b.shortcut == Some(chord)))
-    }
-    fn apply_local_bind_submap(&mut self, chord: Shortcut) {
-        let exact = self.local_binds.iter()
-            .find(|b| self.bind_is_active(b) && !b.catch_all && b.shortcut == Some(chord));
-        let matched = exact.or_else(|| {
-            self.local_binds.iter().find(|b| self.bind_is_active(b) && b.catch_all)
-        });
-        if let Some(target) = matched.and_then(|b| b.target_submap.clone()) {
-            self.active_submap = target;
+    fn bind_matches_chord(&self, bind: &LocalBind, chord: Shortcut) -> Option<Shortcut> {
+        if !self.bind_is_active(bind) { return None; }
+        match bind.trigger {
+            BindTrigger::CatchAll => Some(chord),
+            BindTrigger::Physical(scan) if bind.mods == chord.mods && scan == chord.key => Some(chord),
+            BindTrigger::Symbol { sym, us_scan }
+                if bind.mods == chord.mods && (self.keymap)(chord.key) == sym =>
+            {
+                let key = if sym < 0x20 || (sym & (1 << 30)) != 0 {
+                    us_scan.unwrap_or(chord.key)
+                } else {
+                    chord.key
+                };
+                Some(Shortcut { mods: chord.mods, key })
+            }
+            _ => None,
         }
+    }
+    fn resolve_local_bind(&self, chord: Shortcut) -> Option<(Shortcut, Option<String>)> {
+        for want_release in [false, true] {
+            if let Some(found) = self.local_binds.iter().find_map(|b| {
+                (!matches!(b.trigger, BindTrigger::CatchAll) && b.release == want_release)
+                    .then(|| self.bind_matches_chord(b, chord).map(|c| (c, b.target_submap.clone())))
+                    .flatten()
+            }) {
+                return Some(found);
+            }
+        }
+        self.local_binds.iter().find_map(|b| {
+            (matches!(b.trigger, BindTrigger::CatchAll) && !b.release)
+                .then(|| self.bind_matches_chord(b, chord).map(|c| (c, b.target_submap.clone())))
+                .flatten()
+        })
+    }
+    pub fn matches_local_bind(&self, chord: Shortcut) -> bool {
+        self.resolve_local_bind(chord).is_some()
+    }
+    fn held_mod_bits(&self) -> u8 {
+        let mut bits = 0;
+        for h in &self.held { bits |= modifier_bit(h.scan).unwrap_or(0); }
+        bits
+    }
+    fn modifier_bind_replay_chord(mods: u8, scan: Scancode, pair_held: bool) -> Shortcut {
+        let self_bit = modifier_bit(scan).unwrap_or(0);
+        Shortcut { mods: if pair_held { mods | self_bit } else { mods & !self_bit }, key: scan }
+    }
+    fn find_modifier_press_bind(&self, code: Scancode, total_mods: u8, pair_held: bool)
+        -> Option<(Shortcut, Option<String>)>
+    {
+        self.local_binds.iter().find_map(|b| {
+            if !self.bind_is_active(b) || b.release { return None; }
+            let BindTrigger::Modifier(scan) = b.trigger else { return None; };
+            let self_bit = modifier_bit(scan)?;
+            if scan != code || (b.mods | self_bit) != total_mods { return None; }
+            if b.mods == self_bit && !pair_held { return None; }
+            Some((Self::modifier_bind_replay_chord(b.mods, scan, pair_held && (b.mods & self_bit != 0)), b.target_submap.clone()))
+        })
+    }
+    fn find_modifier_release_bind(&self, code: Scancode, scans: &[Scancode])
+        -> Option<(Shortcut, Option<String>)>
+    {
+        let mut total_mods = 0u8;
+        for &s in scans { total_mods |= modifier_bit(s).unwrap_or(0); }
+        self.local_binds.iter().find_map(|b| {
+            if !self.bind_is_active(b) || !b.release { return None; }
+            let BindTrigger::Modifier(scan) = b.trigger else { return None; };
+            let self_bit = modifier_bit(scan)?;
+            if scan != code || (b.mods | self_bit) != total_mods { return None; }
+            let pair = scans.iter().filter(|&&s| modifier_bit(s) == Some(self_bit)).count() > 1;
+            Some((Self::modifier_bind_replay_chord(b.mods, scan, pair && (b.mods & self_bit != 0)), b.target_submap.clone()))
+        })
+    }
+    fn find_modifier_group_bind(&self, scans: &[Scancode]) -> Option<(Shortcut, Option<String>)> {
+        let mut total_mods = 0u8;
+        for &s in scans { total_mods |= modifier_bit(s).unwrap_or(0); }
+        self.local_binds.iter().find_map(|b| {
+            if !self.bind_is_active(b) || !b.release { return None; }
+            let BindTrigger::Modifier(scan) = b.trigger else { return None; };
+            let self_bit = modifier_bit(scan)?;
+            if !scans.contains(&scan) || (b.mods | self_bit) != total_mods { return None; }
+            let pair = scans.iter().filter(|&&s| modifier_bit(s) == Some(self_bit)).count() > 1;
+            Some((Self::modifier_bind_replay_chord(b.mods, scan, pair && (b.mods & self_bit != 0)), b.target_submap.clone()))
+        })
+    }
+    fn has_pending_local_modifier_bind(&self) -> bool {
+        let mut scans: Vec<Scancode> = self.held.iter().filter(|h| !h.used).map(|h| h.scan).collect();
+        if scans.is_empty() { return false; }
+        for &s in &self.tap_mods {
+            if !scans.contains(&s) { scans.push(s); }
+        }
+        for h in &self.held {
+            if h.used && !scans.contains(&h.scan) { scans.push(h.scan); }
+        }
+        self.find_modifier_group_bind(&scans).is_some()
     }
     fn mark_used(&mut self) {
         for held in &mut self.held { held.used = true; }
@@ -606,7 +900,8 @@ impl ShortcutRouter {
     pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         self.reconcile_input(input);
         if !remote_first && (self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))
-            || self.tap_mods.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER))) {
+            || self.tap_mods.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER))
+            || self.has_pending_local_modifier_bind()) {
             return;
         }
         let now = Instant::now();
@@ -657,6 +952,28 @@ impl ShortcutRouter {
                 if !self.tap_mods.is_empty() {
                     self.flush_modifiers(input, out, remote_first, false, !remote_first);
                 }
+                if !remote_first {
+                    self.refresh_active_submap_fast();
+                    let pair_flag = match code {
+                        Scancode::LCtrl => Mod::RCTRLMOD, Scancode::RCtrl => Mod::LCTRLMOD,
+                        Scancode::LAlt => Mod::RALTMOD, Scancode::RAlt => Mod::LALTMOD,
+                        Scancode::LShift => Mod::RSHIFTMOD, Scancode::RShift => Mod::LSHIFTMOD,
+                        Scancode::LGui => Mod::RGUIMOD, Scancode::RGui => Mod::LGUIMOD,
+                        _ => Mod::NOMOD,
+                    };
+                    let pair_held = keymod.intersects(pair_flag)
+                        || self.held.iter().any(|h| h.scan != code && modifier_bit(h.scan) == modifier_bit(code));
+                    let total_mods = self.held_mod_bits() | mods_from_sdl(keymod) | modifier_bit(code).unwrap_or(0);
+                    if let Some((replay_chord, target)) = self.find_modifier_press_bind(code, total_mods, pair_held) {
+                        self.held.push(HeldMod { scan: code, forward: false, used: true, since: Instant::now() });
+                        self.mark_used();
+                        self.cancel_modifiers(input, out);
+                        let ok = replay(replay_chord);
+                        if ok { if let Some(target) = target { self.active_submap = target; } }
+                        log::debug!("Local modifier shortcut replay: ok={}", ok);
+                        return;
+                    }
+                }
                 self.held.push(HeldMod { scan: code, forward: false, used: false, since: Instant::now() });
             }
             return;
@@ -665,19 +982,29 @@ impl ShortcutRouter {
         if !remote_first { self.refresh_active_submap_fast(); }
         if repeat {
             if self.should_replay_local(chord, remote_first, local_list, remote_list) {
+                let (replay_chord, target) = if remote_first {
+                    (chord, None)
+                } else {
+                    self.resolve_local_bind(chord).unwrap_or((chord, None))
+                };
                 self.cancel_modifiers(input, out);
-                let ok = replay(chord);
-                if ok && !remote_first { self.apply_local_bind_submap(chord); }
+                let ok = replay(replay_chord);
+                if ok { if let Some(target) = target { self.active_submap = target; } }
                 log::debug!("Local shortcut repeat replay: ok={}", ok);
             }
             return;
         }
         self.sync_modifiers(keymod, input, out);
         if self.should_replay_local(chord, remote_first, local_list, remote_list) {
+            let (replay_chord, target) = if remote_first {
+                (chord, None)
+            } else {
+                self.resolve_local_bind(chord).unwrap_or((chord, None))
+            };
             self.mark_used();
             self.cancel_modifiers(input, out);
-            let ok = replay(chord);
-            if ok && !remote_first { self.apply_local_bind_submap(chord); }
+            let ok = replay(replay_chord);
+            if ok { if let Some(target) = target { self.active_submap = target; } }
             log::debug!("Local shortcut replay: ok={}", ok);
         } else {
             self.flush_modifiers(input, out, remote_first, false, false);
@@ -697,21 +1024,48 @@ impl ShortcutRouter {
             };
             let held = self.held.remove(index);
             if held.forward {
-                let taps = std::mem::take(&mut self.tap_mods);
+                if !remote_first && allow_tap {
+                    let mut group = vec![code];
+                    for h in &self.held { group.push(h.scan); }
+                    for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
+                    if let Some((replay_chord, target)) = self.find_modifier_release_bind(code, &group) {
+                        self.mark_used();
+                        self.cancel_modifiers(input, out);
+                        let ok = replay(replay_chord);
+                        if ok { if let Some(target) = target { self.active_submap = target; } }
+                        log::debug!("Local modifier shortcut replay: ok={}", ok);
+                        return;
+                    }
+                }
                 let super_active = modifier_bit(code) == Some(MOD_SUPER);
                 if allow_tap {
                     if remote_first || (!super_active && !self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))) {
-                        self.tap_mods = taps;
                         self.flush_modifiers(input, out, remote_first, true, !remote_first);
                     } else {
+                        let taps = std::mem::take(&mut self.tap_mods);
                         self.emit_remote_taps(&taps, remote_first, super_active, input, out);
                     }
+                } else {
+                    self.tap_mods.clear();
                 }
                 if !remote_first && super_active {
                     for h in &mut self.held { if !h.forward { h.used = true; } }
                 }
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
             } else if !held.used {
+                if !remote_first && allow_tap {
+                    let mut group = vec![code];
+                    for h in &self.held { group.push(h.scan); }
+                    for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
+                    if let Some((replay_chord, target)) = self.find_modifier_release_bind(code, &group) {
+                        self.mark_used();
+                        self.cancel_modifiers(input, out);
+                        let ok = replay(replay_chord);
+                        if ok { if let Some(target) = target { self.active_submap = target; } }
+                        log::debug!("Local modifier shortcut replay: ok={}", ok);
+                        return;
+                    }
+                }
                 self.tap_mods.push(code);
             } else {
                 self.tap_mods.clear();
@@ -722,14 +1076,22 @@ impl ShortcutRouter {
             if self.held.is_empty() {
                 let taps = std::mem::take(&mut self.tap_mods);
                 if !taps.is_empty() && allow_tap {
-                    if !remote_first && taps.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER)) {
-                        if let Some(chord) = modifier_tap_shortcut(&taps) {
-                            let ok = replay(chord);
-                            log::debug!("Local modifier replay: ok={}", ok);
+                    if !remote_first {
+                        if let Some((replay_chord, target)) = self.find_modifier_group_bind(&taps) {
+                            let ok = replay(replay_chord);
+                            if ok { if let Some(target) = target { self.active_submap = target; } }
+                            log::debug!("Local modifier shortcut replay: ok={}", ok);
+                            return;
                         }
-                    } else {
-                        self.emit_remote_taps(&taps, remote_first, false, input, out);
+                        if taps.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER)) {
+                            if let Some(chord) = modifier_tap_shortcut(&taps) {
+                                let ok = replay(chord);
+                                log::debug!("Local modifier replay: ok={}", ok);
+                            }
+                            return;
+                        }
                     }
+                    self.emit_remote_taps(&taps, remote_first, false, input, out);
                 }
             }
             return;
@@ -1290,5 +1652,154 @@ mod tests {
         assert_eq!(query_hyprland_submap_socket(&sock).as_deref(), Some(""));
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn symbol_binds_follow_active_layout_while_keycode_binds_stay_physical() {
+        use serde_json::json;
+        fn qwertz_keymap(code: Scancode) -> i32 {
+            match code {
+                Scancode::Y => 'z' as i32,
+                Scancode::Z => 'y' as i32,
+                Scancode::Semicolon => 'ö' as i32,
+                Scancode::NonUsBackslash => '<' as i32,
+                other => us_keycode_for_scancode(other),
+            }
+        }
+        // Alt+Z (symbol bind), Alt+odiaeresis (non-US symbol bind), Alt+less (ISO key),
+        // and Ctrl+code:29 (evdev 21 = physical Scancode::Y).
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":8,"key":"Z","keycode":0,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":8,"key":"odiaeresis","keycode":0,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":8,"key":"less","keycode":0,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":4,"key":"","keycode":29,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.set_keymap(qwertz_keymap);
+        router.local_binds = parse_hyprland_binds(&binds_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        // Physical Alt+Y on QWERTZ produces logical Alt+Z -> kept local with z/Z replay keysyms.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Y, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Y, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: MOD_ALT, key: Scancode::Y }]);
+        assert_eq!(router.replay_keysyms(replayed[0]), ('z' as u32, 'Z' as u32));
+        replayed.clear();
+        // Non-US symbols (`ö` on Semicolon and `<` on ISO NonUsBackslash) also match and synthesize XKB keysyms.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Semicolon, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Semicolon, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::NonUsBackslash, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::NonUsBackslash, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![
+            Shortcut { mods: MOD_ALT, key: Scancode::Semicolon },
+            Shortcut { mods: MOD_ALT, key: Scancode::NonUsBackslash },
+        ]);
+        assert_eq!(router.replay_keysyms(replayed[0]), ('ö' as u32, 'Ö' as u32));
+        assert_eq!(router.replay_keysyms(replayed[1]), ('<' as u32, '<' as u32));
+        replayed.clear();
+        // Physical Alt+Z on QWERTZ is logical Alt+Y (not bound locally) -> forwarded remotely.
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::Z, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa4}), json!({"action":"kbd_press","key":0x5a})]);
+        router.handle_key_up(Scancode::Z, false, true, &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut |_| true);
+        out.clear();
+        // Explicit keycode bind Ctrl+code:29 stays physical (Scancode::Y) under QWERTZ, and Ctrl+Z goes remote.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Y, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Y, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LCtrl, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: MOD_CTRL, key: Scancode::Y }]);
+    }
+    #[test] fn modifier_only_compositor_binds_stay_local_on_press_and_release() {
+        use serde_json::json;
+        let remote = [parse("Super+Tab")];
+        // Press-triggered `bind = ALT, Shift_L` (and paired `bind = SHIFT, Shift_R`) replay on press.
+        let press_json: Value = serde_json::from_str(r#"[
+          {"modmask":8,"key":"Shift_L","keycode":0,"release":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":1,"key":"Shift_R","keycode":0,"release":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&press_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut replay);
+            // Single RShift alone must not fire `bind = SHIFT, Shift_R`, whereas LShift+RShift fires it.
+            router.handle_key_down(Scancode::RShift, Mod::RSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::RShift, false, true, &mut input, &mut out, &mut replay);
+            out.clear();
+            router.handle_key_down(Scancode::LShift, Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::RShift, Mod::LSHIFTMOD | Mod::RSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::RShift, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![
+            Shortcut { mods: MOD_ALT, key: Scancode::LShift },
+            Shortcut { mods: MOD_SHIFT, key: Scancode::RShift },
+        ]);
+        // Release-triggered `bindr = ALT, Shift_L` replays on modifier-only tap (either release order,
+        // even past MOD_WAIT), while still forwarding Alt+Shift+C remotely when a regular key is pressed.
+        let release_json: Value = serde_json::from_str(r#"[
+          {"modmask":8,"key":"Shift_L","keycode":0,"release":true,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        for release_alt_first in [false, true] {
+            let mut input = super::super::input::Input::new(false);
+            let mut router = ShortcutRouter::new();
+            router.local_binds = parse_hyprland_binds(&release_json);
+            let mut out = Vec::new();
+            let mut replayed = Vec::new();
+            {
+                let mut replay = |chord| { replayed.push(chord); true };
+                router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+                router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+                age_held(&mut router);
+                router.flush_expired(&mut input, &mut out, false);
+                assert!(out.is_empty());
+                if release_alt_first {
+                    router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut replay);
+                    router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut replay);
+                } else {
+                    router.handle_key_up(Scancode::LShift, false, true, &mut input, &mut out, &mut replay);
+                    router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut replay);
+                }
+            }
+            assert!(out.is_empty(), "release_alt_first={release_alt_first}: {out:?}");
+            assert_eq!(replayed, vec![Shortcut { mods: MOD_ALT, key: Scancode::LShift }]);
+        }
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&release_json);
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::C, Mod::LALTMOD | Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa4}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x43}),
+        ]);
     }
 }
