@@ -168,23 +168,47 @@ impl Window {
         self.grab_applied=want;
         self.events.pump_events();
         let events=poll_events(&mut self.events);
-        if ok {self.deferred_events.extend(filter_replay_events(op,events));}
+        if ok {
+            let retained=open_physical_downs(&self.deferred_events);
+            self.deferred_events.extend(filter_replay_events_with_retained(op,&retained,events));
+        }
         else {self.deferred_events.extend(events);}
         log::debug!("Local shortcut replay: ok={ok}");
+    }
+    fn deferred_cancels_replay(&self)->bool{
+        !self.focused || self.deferred_events.iter().any(|e|matches!(
+            e,
+            Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}
+        ))
+    }
+    fn cancel_pending_replay(&mut self,job:ReplayJob){
+        self.key_router.set_active_submap(job.prev_submap);
+        match job.op {
+            shortcuts::ReplayOp::Hold(held)=>self.key_router.cancel_held_release(held),
+            shortcuts::ReplayOp::Release{held,..}=>shortcuts::release_local_hold(held),
+            shortcuts::ReplayOp::Tap(_)=>{}
+        }
+        let want=self.wants_keyboard_grab();
+        self.canvas.window_mut().set_keyboard_grab(want);
+        self.grab_applied=want;
     }
     /// Advance a replay worker. During the pre-injection wait the inhibitor is already off, so
     /// poll and defer physical input; while the worker injects, leave SDL events queued.
     fn advance_replay(&mut self)->bool{
         let Some(mut job)=self.replay_job.take() else {return false};
         match job.stage {
-            ReplayStage::Wait(until) if std::time::Instant::now()<until=>{
+            ReplayStage::Wait(until)=>{
                 let events=poll_events(&mut self.events);
                 self.deferred_events.extend(events);
                 self.deferred_events=coalesce_repeat_events(std::mem::take(&mut self.deferred_events));
-                self.replay_job=Some(job);
-                true
-            }
-            ReplayStage::Wait(_)=>{
+                if self.deferred_cancels_replay() {
+                    self.cancel_pending_replay(job);
+                    return false;
+                }
+                if std::time::Instant::now()<until {
+                    self.replay_job=Some(job);
+                    return true;
+                }
                 let (tx,rx)=std::sync::mpsc::channel();
                 let (op,keysyms)=(job.op,job.keysyms);
                 let query_submap=self.key_router.tracks_hyprland_submap();
@@ -303,6 +327,11 @@ impl Window {
                 }
                 if self.replay_job.is_some() {
                     self.deferred_events.extend(remaining.by_ref());
+                    if self.deferred_cancels_replay() {
+                        if let Some(job)=self.replay_job.take() {self.cancel_pending_replay(job);}
+                        remaining=std::mem::take(&mut self.deferred_events).into_iter();
+                        continue;
+                    }
                     break;
                 }
             } else {
@@ -632,11 +661,29 @@ fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump
     *job=Some(ReplayJob{op,keysyms,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
     true
 }
+fn open_physical_downs(events:&[Event])->Vec<sdl2::keyboard::Scancode>{
+    let mut open=Vec::new();
+    for event in events {
+        match event {
+            Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>open.clear(),
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                if !open.contains(code) {open.push(*code);}
+            }
+            Event::KeyUp{scancode:Some(code),..}=>open.retain(|c|c!=code),
+            _=>{}
+        }
+    }
+    open
+}
 fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    filter_replay_events_with_retained(op,&[],events)
+}
+fn filter_replay_events_with_retained(op:shortcuts::ReplayOp,initial_retained:&[sdl2::keyboard::Scancode],
+                                      events:impl IntoIterator<Item=Event>)->Vec<Event>{
     let chord=op.chord();
     let mut consumed_down=Vec::with_capacity(5);
     let mut open_replay_down=Vec::with_capacity(5);
-    let mut retained_down=Vec::with_capacity(5);
+    let mut retained_down=initial_retained.to_vec();
     if let shortcuts::ReplayOp::Release{held,..}=op {
         open_replay_down.extend(shortcuts::replay_injected_scancodes(held));
     }
@@ -1606,6 +1653,16 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         ];
         let kept_f8=filter_replay_events(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},physical_f8);
         assert_eq!(kept_f8.len(),2,"physical F8 tap during release replay must stay paired: {kept_f8:?}");
+        // Same physical F8 tap split across Wait (KeyDown in deferred_events) and Inject (KeyUp polled after injection).
+        let wait_deferred=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let inject_polled=vec![
+            Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let retained=open_physical_downs(&wait_deferred);
+        let kept_split=filter_replay_events_with_retained(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},&retained,inject_polled);
+        assert_eq!(kept_split.len(),1,"split physical F8 release must be preserved: {kept_split:?}");
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};
@@ -1842,6 +1899,69 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             json!({"action":"kbd_press","key":0x42}),
             json!({"action":"kbd_release","key":0x42}),
         ]);
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn pre_injection_focus_loss_cancels_pending_replay_and_split_wait_inject_tap_stays_paired(){
+        if std::env::var_os("UU_VIEWER_WAIT_FOCUS_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::pre_injection_focus_loss_cancels_pending_replay_and_split_wait_inject_tap_stays_paired","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_WAIT_FOCUS_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        // Start Super+F local replay (entering the 40-ms Wait phase) while W is remotely held.
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::W),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert_eq!(msgs,vec![json!({"action":"kbd_press","key":0x57})]);
+        assert!(window.replay_job.is_some());
+        // Expire the pre-injection wait with FocusLost queued: advance_replay must cancel without spawning Inject.
+        if let Some(job)=window.replay_job.as_mut() {
+            job.stage=ReplayStage::Wait(std::time::Instant::now()-std::time::Duration::from_millis(1));
+        }
+        ev.push_event(Event::Window{timestamp:4,window_id:id,win_event:WindowEvent::FocusLost}).unwrap();
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.replay_job.is_none());
+        assert!(!window.focused);
+        assert_eq!(msgs,vec![json!({"action":"kbd_release","key":0x57})]);
+        // Regain focus and verify a physical F8 tap split across Wait (down) and Inject (up) stays paired.
+        ev.push_event(Event::Window{timestamp:5,window_id:id,win_event:WindowEvent::FocusGained}).unwrap();
+        let _=window.poll(&mut input);
+        assert!(window.focused);
+        let super_f8=Shortcut::parse("Super+F8").unwrap();
+        let rel_op=shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8};
+        window.replay_job=Some(ReplayJob{
+            op:rel_op,keysyms:(0,0),prev_submap:String::new(),
+            stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_secs(5)),
+        });
+        ev.push_event(Event::KeyDown{timestamp:6,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false}).unwrap();
+        assert!(window.advance_replay());
+        window.replay_job=None;
+        ev.push_event(Event::KeyUp{timestamp:7,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false}).unwrap();
+        window.finish_injected_replay(rel_op,String::new(),true,None);
+        let (_,msgs)=window.poll(&mut input);
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x77}),
+            json!({"action":"kbd_release","key":0x77}),
+        ]);
+        assert!(!input.key_held(S::F8 as i32));
     }
 }
 
