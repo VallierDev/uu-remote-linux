@@ -568,20 +568,22 @@ fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump
 }
 fn filter_replay_events(chord:Shortcut,events:impl IntoIterator<Item=Event>)->Vec<Event>{
     let mut consumed_down=Vec::with_capacity(5);
-    let mut consumed_up=Vec::with_capacity(5);
+    let mut open_replay_down=Vec::with_capacity(5);
     let mut kept=Vec::new();
     for event in events {
         match &event {
             Event::KeyDown{scancode:Some(code),keymod,..}
                 if !consumed_down.contains(code) && shortcuts::is_replay_generated_key(chord,*code,*keymod)=>{
                     consumed_down.push(*code);
+                    open_replay_down.push(*code);
                     continue;
                 }
-            Event::KeyUp{scancode:Some(code),..}
-                if !consumed_up.contains(code) && shortcuts::is_replay_generated_keyup(chord,*code)=>{
-                    consumed_up.push(*code);
+            Event::KeyUp{scancode:Some(code),..}=>{
+                if let Some(pos)=open_replay_down.iter().position(|c|c==code) {
+                    open_replay_down.swap_remove(pos);
                     continue;
                 }
+            }
             _=>{}
         }
         kept.push(event);
@@ -1448,6 +1450,13 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         router.flush_before_pointer(&mut input,&mut out,true);
         assert_eq!(out,vec![json!({"action":"kbd_press","key":0xa2})]);
         assert!(!router.needs_pointer_flush(&input,true));
+        // When the compositor consumes Super+F without echoing it, an ordinary physical F tap keeps its release.
+        let physical_f=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept=filter_replay_events(Shortcut::parse("Super+F").unwrap(),physical_f);
+        assert_eq!(kept.len(),2,"physical press and release must stay paired: {kept:?}");
     }
     #[cfg_attr(target_os="macos",ignore)]
     #[test] fn active_drag_coalesces_motions_with_exception_routing_enabled(){

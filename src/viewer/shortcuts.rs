@@ -286,16 +286,6 @@ pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> 
     false
 }
 
-/// Whether a queued keyup matches one of the keys released by our virtual-keyboard replay.
-pub fn is_replay_generated_keyup(chord: Shortcut, code: Scancode) -> bool {
-    if code == chord.key { return true; }
-    if let Some(bit) = modifier_bit(code) {
-        return chord.mods & bit != 0 &&
-            matches!(code, Scancode::LCtrl | Scancode::LAlt | Scancode::LShift | Scancode::LGui);
-    }
-    false
-}
-
 /// Build a local replay chord from a modifier-only tap group (e.g. standalone Super or Super+Shift).
 fn modifier_tap_shortcut(taps: &[Scancode]) -> Option<Shortcut> {
     let key = taps.iter().copied()
@@ -708,9 +698,17 @@ impl ShortcutRouter {
             let held = self.held.remove(index);
             if held.forward {
                 let taps = std::mem::take(&mut self.tap_mods);
+                let super_active = modifier_bit(code) == Some(MOD_SUPER);
                 if allow_tap {
-                    let super_active = modifier_bit(code) == Some(MOD_SUPER);
-                    self.emit_remote_taps(&taps, remote_first, super_active, input, out);
+                    if remote_first || (!super_active && !self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))) {
+                        self.tap_mods = taps;
+                        self.flush_modifiers(input, out, remote_first, true, !remote_first);
+                    } else {
+                        self.emit_remote_taps(&taps, remote_first, super_active, input, out);
+                    }
+                }
+                if !remote_first && super_active {
+                    for h in &mut self.held { if !h.forward { h.used = true; } }
                 }
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
             } else if !held.used {
@@ -980,6 +978,23 @@ mod tests {
             json!({"action":"kbd_press","key":0xa0}),
             json!({"action":"kbd_release","key":0xa0}),
             json!({"action":"kbd_release","key":0xa4}),
+        ]);
+        // Releasing the forwarded modifier first while the second modifier is still buffered must also preserve overlap.
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa4})]);
+        out.clear();
+        router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa4}),
+            json!({"action":"kbd_release","key":0xa0}),
         ]);
     }
     #[test] fn remote_first_unused_modifier_tap_forwards_press_and_release() {
