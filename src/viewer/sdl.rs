@@ -1,7 +1,7 @@
 use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
-pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>,
+pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
@@ -36,16 +36,19 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
-    fn sync_mac_follow_quality(&mut self){
-        if self.mac && !self.chrome.state.follow_remote && self.chrome.state.quality!=4 {
-            self.chrome.state.quality=4;
-            hud::save_prefs(&self.chrome.state);
-        }
+    pub fn set_mac(&mut self,mac:bool){
+        self.mac=mac;
+        if mac && self.follow_quality_pending {
+            self.follow_quality_pending=false;
+            if !self.chrome.state.follow_remote && self.chrome.state.quality!=4 {
+                self.chrome.state.quality=4;
+                hud::save_prefs(&self.chrome.state);
+            }
+        } else if !mac { self.follow_quality_pending=false; }
     }
-    pub fn set_mac(&mut self,mac:bool){self.mac=mac;self.sync_mac_follow_quality();}
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
         let tab=hud::tab_rect(self.chrome.font.as_ref(),self.canvas.window().size(),self.chrome.scale);
@@ -179,14 +182,18 @@ impl Window {
     fn command(&mut self,command:hud::Command){
         let st=&mut self.chrome.state;
         match command {
-            hud::Command::Quality(q)=>{st.quality=q;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
+            hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
             hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
             hud::Command::FollowRemote(b)=>{
                 st.follow_remote=b;
                 self.resize_pending_at=None;
                 // Official Mac hosts require 原画 to keep the requested resolution; reflect the
                 // effective quality in the HUD and saved prefs instead of overriding only on wire.
-                if !b && self.mac { st.quality=4; hud::save_prefs(st); }
+                // Before platform detection, defer the override so a later explicit quality choice
+                // made while loading is not overwritten; `set_mac` applies it in command order.
+                if b { self.follow_quality_pending=false; }
+                else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
+                else { self.follow_quality_pending=true; }
             }, hud::Command::FollowLocalResize=>{},
             hud::Command::Volume(v)=>st.volume=v,
             hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
@@ -438,6 +445,11 @@ impl FrameSink for Window {
         self.draw(frame)
     }
 }
+fn log_follow_local_request(ww:u32, hh:u32, fields:&[(u32,u64)]) {
+    // Field numbers only: field 4 carries the remote screen id.
+    let numbers:Vec<u32>=fields.iter().map(|(field,_)| *field).collect();
+    log::info!("Viewer follow-local request: window={}x{} fields={:?}", ww, hh, numbers);
+}
 fn follow_local_fields(mac:bool, quality:u64, screens:Option<&super::rtc::ScreenSources>, ww:u32, hh:u32)->Vec<(u32,u64)> {
     let (w,h)=(u64::from(ww&!1),u64::from(hh&!1));
     let mut fields=if mac {
@@ -590,11 +602,10 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         // An explicit click always resends: the host might have rejected the
                         // previous RPC (e.g. no active output) or the user changed quality since.
                         hud::Command::FollowRemote(false)=>{
-                            window.sync_mac_follow_quality();
                             let (ww,hh)=window.window_size();
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
-                            log::info!("Viewer follow-local request: window={}x{} fields={:?}",ww,hh,fields);
+                            log_follow_local_request(ww,hh,&fields);
                             follow_local_to_cache=Some(fields.clone());
                             Some(super::wire::capture_setting(seq,&fields))
                         },
@@ -604,7 +615,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
                             if last_follow_local.as_ref()==Some(&fields) { None } else {
-                                log::info!("Viewer follow-local request: window={}x{} fields={:?}",ww,hh,fields);
+                                log_follow_local_request(ww,hh,&fields);
                                 follow_local_to_cache=Some(fields.clone());
                                 Some(super::wire::capture_setting(seq,&fields))
                             }
