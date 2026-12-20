@@ -45,6 +45,7 @@ struct vk_api {
     int (*flush)(struct wl_display *);
     void *(*marshal_flags)(struct wl_proxy *, uint32_t, const struct wl_interface *,
                            uint32_t, uint32_t, ...);
+    void (*destroy_proxy)(struct wl_proxy *);
     int (*add_listener)(struct wl_proxy *, void (**)(void), void *);
 };
 static struct vk_api api;
@@ -64,6 +65,7 @@ static int load_api(void) {
     LOAD(roundtrip, "wl_display_roundtrip");
     LOAD(flush, "wl_display_flush");
     LOAD(marshal_flags, "wl_proxy_marshal_flags");
+    LOAD(destroy_proxy, "wl_proxy_destroy");
     LOAD(add_listener, "wl_proxy_add_listener");
 #undef LOAD
     registry_iface = dlsym(api.lib, "wl_registry_interface");
@@ -102,6 +104,7 @@ struct globals {
 static void on_global(void *data, struct wl_registry *registry, uint32_t name,
                       const char *interface, uint32_t version) {
     (void)registry; (void)version;
+    if (!data || !interface) return;
     struct globals *g = data;
     if (!strcmp(interface, "wl_seat") && !g->seat) g->seat = name;
     else if (!strcmp(interface, "zwp_virtual_keyboard_manager_v1") && !g->manager) g->manager = name;
@@ -203,18 +206,27 @@ static int open_virtual_keyboard(uint32_t key, uint32_t key_mod, uint32_t keysym
     if (!load_api()) return 0;
     struct wl_display *display = api.connect_display(NULL);
     if (!display) return 0;
-    struct wl_registry *registry = api.marshal_flags((struct wl_proxy *)display, 1, registry_iface, 1, 0, NULL);
+    struct wl_registry *registry = NULL;
+    struct wl_proxy *seat = NULL, *manager = NULL, *vk = NULL;
+    registry = api.marshal_flags((struct wl_proxy *)display, 1, registry_iface, 1, 0, NULL);
     if (!registry) goto fail;
     static const struct wl_registry_listener listener = {on_global, on_remove};
     struct globals g = {0, 0};
     if (api.add_listener((struct wl_proxy *)registry, (void (**)(void))&listener, &g) < 0) goto fail;
     if (api.roundtrip(display) < 0 || !g.seat || !g.manager) goto fail;
-    struct wl_proxy *seat = api.marshal_flags((struct wl_proxy *)registry, 0, seat_iface, 1, 0,
-                                              g.seat, "wl_seat", 1, NULL);
-    struct wl_proxy *manager = api.marshal_flags((struct wl_proxy *)registry, 0, &manager_iface, 1, 0,
-                                                 g.manager, "zwp_virtual_keyboard_manager_v1", 1, NULL);
+    seat = api.marshal_flags((struct wl_proxy *)registry, 0, seat_iface, 1, 0,
+                             g.seat, "wl_seat", 1, NULL);
+    manager = api.marshal_flags((struct wl_proxy *)registry, 0, &manager_iface, 1, 0,
+                                g.manager, "zwp_virtual_keyboard_manager_v1", 1, NULL);
+    /* Destroy the registry before returning so later round trips never dispatch into `g`. */
+    api.destroy_proxy((struct wl_proxy *)registry);
+    registry = NULL;
     if (!seat || !manager) goto fail;
-    struct wl_proxy *vk = api.marshal_flags(manager, 0, &vk_iface, 1, 0, seat, NULL);
+    vk = api.marshal_flags(manager, 0, &vk_iface, 1, 0, seat, NULL);
+    api.destroy_proxy(manager);
+    manager = NULL;
+    api.destroy_proxy(seat);
+    seat = NULL;
     if (!vk) goto fail;
     char keymap[384];
     int n;
@@ -250,6 +262,10 @@ static int open_virtual_keyboard(uint32_t key, uint32_t key_mod, uint32_t keysym
     *out_vk = vk;
     return 1;
 fail:
+    if (vk) api.marshal_flags(vk, 3, NULL, 1, 1u /* WL_MARSHAL_FLAG_DESTROY */);
+    if (manager) api.destroy_proxy(manager);
+    if (seat) api.destroy_proxy(seat);
+    if (registry) api.destroy_proxy((struct wl_proxy *)registry);
     api.disconnect_display(display);
     return 0;
 }
@@ -291,6 +307,7 @@ int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, u
     api.flush(display);
     usleep(20000);
     send_chord_up(vk, mods, key, key_mod, mod_keys, mod_count);
+    api.marshal_flags(vk, 3, NULL, 1, 1u /* WL_MARSHAL_FLAG_DESTROY */);
     api.flush(display);
     int ok = api.roundtrip(display) >= 0;
     api.disconnect_display(display);
@@ -315,6 +332,7 @@ static int release_held_slot(struct held_vk *s) {
     int ok = 0;
     if (s->vk) {
         send_chord_up(s->vk, s->mods, s->key, s->key_mod, s->mod_keys, s->mod_count);
+        api.marshal_flags(s->vk, 3, NULL, 1, 1u /* WL_MARSHAL_FLAG_DESTROY */);
         api.flush(s->display);
         ok = api.roundtrip(s->display) >= 0;
     }
@@ -346,6 +364,7 @@ int uu_viewer_keyboard_hold(uint32_t mods, uint32_t key, uint32_t keysym_lo, uin
     send_chord_down(vk, mods, key, key_mod, mod_keys, mod_count);
     api.flush(display);
     if (api.roundtrip(display) < 0) {
+        api.marshal_flags(vk, 3, NULL, 1, 1u /* WL_MARSHAL_FLAG_DESTROY */);
         api.disconnect_display(display);
         return 0;
     }

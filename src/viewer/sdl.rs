@@ -166,6 +166,7 @@ impl Window {
             ReplayStage::Wait(until) if std::time::Instant::now()<until=>{
                 let events=poll_events(&mut self.events);
                 self.deferred_events.extend(events);
+                self.deferred_events=coalesce_repeat_events(std::mem::take(&mut self.deferred_events));
                 self.replay_job=Some(job);
                 true
             }
@@ -204,6 +205,7 @@ impl Window {
         let mut redraw=false;
         let mut events=std::mem::take(&mut self.deferred_events);
         events.extend(poll_events(&mut self.events));
+        let events=coalesce_repeat_events(events);
         let mut messages=Vec::new();
         let mut forward=Vec::with_capacity(events.len());
         let mut quit=false;
@@ -598,6 +600,50 @@ fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Eve
         kept.push(event);
     }
     kept
+}
+fn coalesce_repeat_events(events:Vec<Event>)->Vec<Event>{
+    if !events.iter().any(|e|matches!(e,Event::KeyDown{repeat:true,..})) {return events}
+    let mut kept_rev=Vec::with_capacity(events.len());
+    let mut seen_repeat=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut cancelled_repeat=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut cancel_all=false;
+    for event in events.into_iter().rev() {
+        match &event {
+            Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>{
+                cancel_all=true;
+            }
+            Event::KeyUp{scancode:Some(code),..}=>{
+                if !cancelled_repeat.contains(code) {cancelled_repeat.push(*code);}
+                seen_repeat.retain(|c|c!=code);
+            }
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                cancelled_repeat.retain(|c|c!=code);
+                seen_repeat.retain(|c|c!=code);
+            }
+            Event::KeyDown{scancode:Some(code),repeat:true,..}=>{
+                if cancel_all || cancelled_repeat.contains(code) || seen_repeat.contains(code) {
+                    continue;
+                }
+                seen_repeat.push(*code);
+            }
+            _=>{}
+        }
+        kept_rev.push(event);
+    }
+    let mut fresh_press=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut out=Vec::with_capacity(kept_rev.len());
+    for event in kept_rev.into_iter().rev() {
+        match &event {
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                if !fresh_press.contains(code) {fresh_press.push(*code);}
+            }
+            Event::KeyUp{scancode:Some(code),..}=>fresh_press.retain(|c|c!=code),
+            Event::KeyDown{scancode:Some(code),repeat:true,..} if fresh_press.contains(code)=>continue,
+            _=>{}
+        }
+        out.push(event);
+    }
+    out
 }
 fn is_motion_message(m:&serde_json::Value)->bool{
     m.get("action").and_then(serde_json::Value::as_str)==Some("mouse_move_absolute")
@@ -1466,6 +1512,47 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         ];
         let kept=filter_replay_events(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap()),physical_f);
         assert_eq!(kept.len(),2,"physical press and release must stay paired: {kept:?}");
+    }
+    #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        // Multiple queued repeats while held collapse to the newest one, letting intervening remote input run first.
+        let burst=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:5,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+        ];
+        let collapsed=coalesce_repeat_events(burst);
+        assert_eq!(collapsed.len(),3,"{collapsed:?}");
+        assert!(matches!(collapsed[0],Event::KeyDown{scancode:Some(S::A),repeat:false,..}));
+        assert!(matches!(collapsed[1],Event::KeyUp{scancode:Some(S::A),..}));
+        assert!(matches!(collapsed[2],Event::KeyDown{scancode:Some(S::VolumeUp),repeat:true,timestamp:5,..}));
+        // Once physical KeyUp or Quit arrives, all preceding queued repeats for that hold are dropped.
+        let released=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:false},
+        ];
+        let after_up=coalesce_repeat_events(released);
+        assert_eq!(after_up.len(),1,"{after_up:?}");
+        assert!(matches!(after_up[0],Event::KeyUp{scancode:Some(S::VolumeUp),..}));
+        let closing=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::Quit{timestamp:2},
+        ];
+        let after_quit=coalesce_repeat_events(closing);
+        assert_eq!(after_quit.len(),1,"{after_quit:?}");
+        assert!(matches!(after_quit[0],Event::Quit{..}));
+        // Repeats already queued in the same batch as the initial press do not schedule a second replay ahead of time.
+        let initial_plus_repeats=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+        ];
+        let after_initial=coalesce_repeat_events(initial_plus_repeats);
+        assert_eq!(after_initial.len(),1,"{after_initial:?}");
+        assert!(matches!(after_initial[0],Event::KeyDown{scancode:Some(S::VolumeUp),repeat:false,..}));
     }
     #[cfg_attr(target_os="macos",ignore)]
     #[test] fn active_drag_coalesces_motions_with_exception_routing_enabled(){

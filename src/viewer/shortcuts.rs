@@ -998,6 +998,7 @@ impl ShortcutRouter {
     fn flush_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>,
                        remote_first: bool, only_unused: bool, skip_super: bool, mark_used: bool) {
         let taps = std::mem::take(&mut self.tap_mods);
+        let had_taps = !taps.is_empty();
         for pass in 0..2 {
             for held in &mut self.held {
                 if held.forward || (only_unused && held.used) { continue; }
@@ -1005,7 +1006,7 @@ impl ShortcutRouter {
                 if pass == 0 && taps.contains(&held.scan) { continue; }
                 if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
                 held.forward = true;
-                if mark_used { held.used = true; }
+                if mark_used || had_taps { held.used = true; }
             }
             if pass == 0 {
                 self.emit_remote_taps(&taps, remote_first, false, input, out);
@@ -1159,7 +1160,16 @@ impl ShortcutRouter {
                         return;
                     }
                 }
-                self.held.push(HeldMod { scan: code, forward: false, used: false, since: Instant::now() });
+                let now = Instant::now();
+                if remote_first || modifier_bit(code) != Some(MOD_SUPER) {
+                    for h in &mut self.held {
+                        if !h.forward && (remote_first || modifier_bit(h.scan) != Some(MOD_SUPER)) {
+                            h.used = false;
+                            h.since = now;
+                        }
+                    }
+                }
+                self.held.push(HeldMod { scan: code, forward: false, used: false, since: now });
             }
             return;
         }
@@ -1291,6 +1301,7 @@ impl ShortcutRouter {
                 if !remote_first && super_active {
                     for h in &mut self.held { if !h.forward { h.used = true; } }
                 }
+                for h in &mut self.held { if h.forward { h.used = true; } }
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
             } else if !held.used {
                 if !remote_first && allow_tap {
@@ -2278,5 +2289,44 @@ mod tests {
         router.handle_key_up(Scancode::LCtrl, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
         assert!(out.is_empty());
         assert!(replayed.is_empty());
+    }
+    #[test] fn fresh_modifier_tap_after_local_chord_forwards_remote_overlap() {
+        use serde_json::json;
+        let local = [parse("Ctrl+F")];
+        for release_shift_first in [true, false] {
+            let mut input = super::super::input::Input::new(false);
+            let mut router = ShortcutRouter::new();
+            let mut out = Vec::new();
+            let mut replayed = Vec::new();
+            // Locally replay blacklisted Ctrl+F, release F while keeping Ctrl held, then tap Shift
+            // and release Ctrl within MOD_WAIT: the fresh Ctrl+Shift gesture must forward remotely.
+            router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            router.handle_key_down(Scancode::F, Mod::LCTRLMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            router.handle_key_up(Scancode::F, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            assert_eq!(replayed, vec![parse("Ctrl+F")]);
+            assert!(out.is_empty());
+            replayed.clear();
+            router.handle_key_down(Scancode::LShift, Mod::LCTRLMOD | Mod::LSHIFTMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+            if release_shift_first {
+                router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                assert_eq!(out, vec![
+                    json!({"action":"kbd_press","key":0xa0}),
+                    json!({"action":"kbd_press","key":0xa2}),
+                    json!({"action":"kbd_release","key":0xa2}),
+                    json!({"action":"kbd_release","key":0xa0}),
+                ]);
+            } else {
+                router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+                assert_eq!(out, vec![
+                    json!({"action":"kbd_press","key":0xa2}),
+                    json!({"action":"kbd_press","key":0xa0}),
+                    json!({"action":"kbd_release","key":0xa0}),
+                    json!({"action":"kbd_release","key":0xa2}),
+                ]);
+            }
+            assert!(replayed.is_empty());
+        }
     }
 }
