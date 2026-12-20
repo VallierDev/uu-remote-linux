@@ -259,7 +259,9 @@ impl Window {
             }
         }
         drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-        if self.routing_active {self.key_router.flush_expired(input,&mut messages,self.chrome.state.grab_keys);}
+        if self.routing_active && self.focused && !self.chrome.menu.open {
+            self.key_router.flush_expired(input,&mut messages,self.chrome.state.grab_keys);
+        }
         let size=self.canvas.window().size();
         if size.0>0 && size.1>0 {
             if size!=self.last_window_size {
