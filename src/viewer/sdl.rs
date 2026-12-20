@@ -664,13 +664,30 @@ fn step_phys_mods(mods:&mut sdl2::keyboard::Mod,event:&Event){
         _=>{}
     }
 }
+fn scancodes_from_phys_mods(mods:sdl2::keyboard::Mod)->Vec<sdl2::keyboard::Scancode>{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    let mut out=Vec::new();
+    for (flag,scan) in [
+        (M::LCTRLMOD,S::LCtrl),(M::RCTRLMOD,S::RCtrl),
+        (M::LALTMOD,S::LAlt),(M::RALTMOD,S::RAlt),
+        (M::LSHIFTMOD,S::LShift),(M::RSHIFTMOD,S::RShift),
+        (M::LGUIMOD,S::LGui),(M::RGUIMOD,S::RGui),
+    ] {
+        if mods.intersects(flag) { out.push(scan); }
+    }
+    out
+}
 fn open_physical_state(mut mods:sdl2::keyboard::Mod,events:&[Event])->(Vec<sdl2::keyboard::Scancode>,sdl2::keyboard::Mod){
-    let mut open=Vec::new();
+    let mut open=scancodes_from_phys_mods(mods);
     for event in events {
         step_phys_mods(&mut mods,event);
         match event {
             Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>open.clear(),
             Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                open.retain(|c|{let f=scancode_mod_flag(*c);f.is_empty()||mods.intersects(f)});
+                for sc in scancodes_from_phys_mods(mods) {
+                    if !open.contains(&sc) {open.push(sc);}
+                }
                 if !open.contains(code) {open.push(*code);}
             }
             Event::KeyUp{scancode:Some(code),..}=>open.retain(|c|c!=code),
@@ -774,6 +791,9 @@ fn filter_replay_events_with_state(op:shortcuts::ReplayOp,initial_retained:&[sdl
     let mut staged_ups:Vec<(sdl2::keyboard::Scancode,Event)>=Vec::new();
     let mut staged_full=false;
     let mut physical_down=initial_retained.to_vec();
+    for sc in scancodes_from_phys_mods(phys_mods) {
+        if !physical_down.contains(&sc) { physical_down.push(sc); }
+    }
     if let shortcuts::ReplayOp::Release{held,..}=op {
         preseeded_hold_up.extend(shortcuts::replay_injected_scancodes(held));
     }
@@ -1992,6 +2012,42 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let kept_both=filter_replay_events_with_retained(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},&[S::F8],both_ups);
         assert_eq!(kept_both.len(),3,"virtual F8-up at t=3 must drop while physical F8-up at t=6 stays: {kept_both:?}");
         assert!(matches!(kept_both[2],Event::KeyUp{scancode:Some(S::F8),timestamp:6,..}));
+        // Releasing a pre-existing physical modifier during Inject of a paired Ctrl+F8 release
+        // (with the compositor consuming the virtual release) must preserve the real Ctrl-up so
+        // subsequent pointer flushes never reconstruct a stale Ctrl hold, while an echoed virtual
+        // Ctrl+F8 release still keeps physical Ctrl held when the user does not release it.
+        let ctrl_f8=Shortcut::parse("Ctrl+F8").unwrap();
+        let ctrl_f8_binds:serde_json::Value=serde_json::from_str(r#"[
+          {"modmask":4,"key":"F8","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":4,"key":"F8","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let mut inp5=Input::new(false);
+        let mut rtr5=ShortcutRouter::new();
+        rtr5.local_binds=shortcuts::parse_hyprland_binds(&ctrl_f8_binds);
+        let mut msgs5=Vec::new();
+        rtr5.handle_key_down_op(S::LCtrl,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.handle_key_down_op(S::F8,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.handle_key_up_op(S::F8,true,true,&mut inp5,&mut msgs5,&mut |_|true);
+        let (ret5,pmods5)=open_physical_state(M::LCTRLMOD,&[]);
+        assert_eq!(ret5,vec![S::LCtrl]);
+        let kept_ctrl_up=filter_replay_events_with_state(
+            shortcuts::ReplayOp::Release{held:ctrl_f8,chord:ctrl_f8},
+            &ret5,pmods5,
+            vec![Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}],
+        );
+        assert_eq!(kept_ctrl_up.len(),1,"real Ctrl-up during Inject must be preserved: {kept_ctrl_up:?}");
+        rtr5.handle_key_up_op(S::LCtrl,true,true,&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.flush_before_pointer(&mut inp5,&mut msgs5,true);
+        assert!(msgs5.is_empty() && !inp5.key_held(S::LCtrl as i32),"{msgs5:?}");
+        let echoed_ctrl_f8=filter_replay_events_with_state(
+            shortcuts::ReplayOp::Release{held:ctrl_f8,chord:ctrl_f8},
+            &ret5,pmods5,
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            ],
+        );
+        assert!(echoed_ctrl_f8.is_empty(),"echoed virtual Ctrl+F8 release must still drop: {echoed_ctrl_f8:?}");
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};
