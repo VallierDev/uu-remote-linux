@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,35 +181,41 @@ void uu_viewer_xkb_keysyms_for_utf32(uint32_t utf32, uint32_t *out_lo, uint32_t 
     }
 }
 
-/* mods is the XKB modifier mask: Shift=1, Ctrl=4, Alt=8, Super=64. key is a Linux evdev keycode.
-   When keysym_lo is non-zero, override key+8 in the virtual keymap so active non-US layouts replay
-   the exact logical symbol (including characters absent from US QWERTY). */
-int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, uint32_t keysym_hi) {
-    if (!key && !mods) return 0;
+static uint32_t modifier_mask_for_evdev(uint32_t key) {
+    if (key == 29u || key == 97u) return 4u;
+    if (key == 56u || key == 100u) return 8u;
+    if (key == 42u || key == 54u) return 1u;
+    if (key == 125u || key == 126u) return 64u;
+    return 0u;
+}
+
+static unsigned collect_mod_keys(uint32_t mods, uint32_t key, unsigned mod_keys[4]) {
+    unsigned mod_count = 0;
+    if (mods & 4u) mod_keys[mod_count++] = (key == 29u) ? 97u : 29u;
+    if (mods & 8u) mod_keys[mod_count++] = (key == 56u) ? 100u : 56u;
+    if (mods & 1u) mod_keys[mod_count++] = (key == 42u) ? 54u : 42u;
+    if (mods & 64u) mod_keys[mod_count++] = (key == 125u) ? 126u : 125u;
+    return mod_count;
+}
+
+static int open_virtual_keyboard(uint32_t key, uint32_t key_mod, uint32_t keysym_lo, uint32_t keysym_hi,
+                                 struct wl_display **out_display, struct wl_proxy **out_vk) {
     if (!load_api()) return 0;
     struct wl_display *display = api.connect_display(NULL);
     if (!display) return 0;
-    int ok = 0;
-    struct wl_registry *registry = NULL;
-    struct wl_proxy *seat = NULL, *manager = NULL, *vk = NULL;
-    registry = api.marshal_flags((struct wl_proxy *)display, 1, registry_iface, 1, 0, NULL);
-    if (!registry) goto out;
+    struct wl_registry *registry = api.marshal_flags((struct wl_proxy *)display, 1, registry_iface, 1, 0, NULL);
+    if (!registry) goto fail;
     static const struct wl_registry_listener listener = {on_global, on_remove};
     struct globals g = {0, 0};
-    if (api.add_listener((struct wl_proxy *)registry, (void (**)(void))&listener, &g) < 0) goto out;
-    if (api.roundtrip(display) < 0 || !g.seat || !g.manager) goto out;
-    seat = api.marshal_flags((struct wl_proxy *)registry, 0, seat_iface, 1, 0,
-                             g.seat, "wl_seat", 1, NULL);
-    manager = api.marshal_flags((struct wl_proxy *)registry, 0, &manager_iface, 1, 0,
-                                g.manager, "zwp_virtual_keyboard_manager_v1", 1, NULL);
-    if (!seat || !manager) goto out;
-    vk = api.marshal_flags(manager, 0, &vk_iface, 1, 0, seat, NULL);
-    if (!vk) goto out;
-    uint32_t key_mod = 0;
-    if (key == 29u || key == 97u) key_mod = 4u;
-    else if (key == 56u || key == 100u) key_mod = 8u;
-    else if (key == 42u || key == 54u) key_mod = 1u;
-    else if (key == 125u || key == 126u) key_mod = 64u;
+    if (api.add_listener((struct wl_proxy *)registry, (void (**)(void))&listener, &g) < 0) goto fail;
+    if (api.roundtrip(display) < 0 || !g.seat || !g.manager) goto fail;
+    struct wl_proxy *seat = api.marshal_flags((struct wl_proxy *)registry, 0, seat_iface, 1, 0,
+                                              g.seat, "wl_seat", 1, NULL);
+    struct wl_proxy *manager = api.marshal_flags((struct wl_proxy *)registry, 0, &manager_iface, 1, 0,
+                                                 g.manager, "zwp_virtual_keyboard_manager_v1", 1, NULL);
+    if (!seat || !manager) goto fail;
+    struct wl_proxy *vk = api.marshal_flags(manager, 0, &vk_iface, 1, 0, seat, NULL);
+    if (!vk) goto fail;
     char keymap[384];
     int n;
     if (keysym_lo && key && !key_mod && key < 248u) {
@@ -231,21 +238,24 @@ int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, u
             "xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; "
             "xkb_symbols { include \"pc+us+inet(evdev)\" }; };\n");
     }
-    if (n <= 0 || (size_t)n >= sizeof(keymap)) goto out;
+    if (n <= 0 || (size_t)n >= sizeof(keymap)) goto fail;
     int fd = memfd_create("uuremote-replay", MFD_CLOEXEC);
-    if (fd < 0) goto out;
+    if (fd < 0) goto fail;
     size_t length = (size_t)n;
     int written = write(fd, keymap, length) == (ssize_t)length;
     if (written) { lseek(fd, 0, SEEK_SET); api.marshal_flags(vk, 0, NULL, 1, 0, 1u, fd, (uint32_t)length); }
     close(fd);
-    if (!written || api.roundtrip(display) < 0) goto out;
-    /* Send modifier key events and the modifier mask, matching the order of a physical chord. */
-    unsigned mod_keys[4];
-    unsigned mod_count = 0;
-    if (mods & 4u) mod_keys[mod_count++] = (key == 29u) ? 97u : 29u;
-    if (mods & 8u) mod_keys[mod_count++] = (key == 56u) ? 100u : 56u;
-    if (mods & 1u) mod_keys[mod_count++] = (key == 42u) ? 54u : 42u;
-    if (mods & 64u) mod_keys[mod_count++] = (key == 125u) ? 126u : 125u;
+    if (!written || api.roundtrip(display) < 0) goto fail;
+    *out_display = display;
+    *out_vk = vk;
+    return 1;
+fail:
+    api.disconnect_display(display);
+    return 0;
+}
+
+static void send_chord_down(struct wl_proxy *vk, uint32_t mods, uint32_t key, uint32_t key_mod,
+                            const unsigned *mod_keys, unsigned mod_count) {
     api.marshal_flags(vk, 2, NULL, 1, 0, mods, 0u, 0u, 0u);
     for (unsigned i = 0; i < mod_count; i++)
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), mod_keys[i], 1u);
@@ -253,8 +263,10 @@ int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, u
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 1u);
         if (key_mod) api.marshal_flags(vk, 2, NULL, 1, 0, mods | key_mod, 0u, 0u, 0u);
     }
-    api.flush(display);
-    usleep(20000);
+}
+
+static void send_chord_up(struct wl_proxy *vk, uint32_t mods, uint32_t key, uint32_t key_mod,
+                          const unsigned *mod_keys, unsigned mod_count) {
     if (key) {
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), key, 0u);
         if (key_mod && mods) api.marshal_flags(vk, 2, NULL, 1, 0, mods, 0u, 0u, 0u);
@@ -262,9 +274,125 @@ int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, u
     for (unsigned i = mod_count; i > 0; i--)
         api.marshal_flags(vk, 1, NULL, 1, 0, now_ms(), mod_keys[i - 1], 0u);
     api.marshal_flags(vk, 2, NULL, 1, 0, 0u, 0u, 0u, 0u);
+}
+
+/* mods is the XKB modifier mask: Shift=1, Ctrl=4, Alt=8, Super=64. key is a Linux evdev keycode.
+   When keysym_lo is non-zero, override key+8 in the virtual keymap so active non-US layouts replay
+   the exact logical symbol (including characters absent from US QWERTY). */
+int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, uint32_t keysym_hi) {
+    if (!key && !mods) return 0;
+    uint32_t key_mod = modifier_mask_for_evdev(key);
+    struct wl_display *display = NULL;
+    struct wl_proxy *vk = NULL;
+    if (!open_virtual_keyboard(key, key_mod, keysym_lo, keysym_hi, &display, &vk)) return 0;
+    unsigned mod_keys[4];
+    unsigned mod_count = collect_mod_keys(mods, key, mod_keys);
+    send_chord_down(vk, mods, key, key_mod, mod_keys, mod_count);
     api.flush(display);
-    ok = api.roundtrip(display) >= 0;
-out:
-    if (display) api.disconnect_display(display);
+    usleep(20000);
+    send_chord_up(vk, mods, key, key_mod, mod_keys, mod_count);
+    api.flush(display);
+    int ok = api.roundtrip(display) >= 0;
+    api.disconnect_display(display);
     return ok;
+}
+
+struct held_vk {
+    struct wl_display *display;
+    struct wl_proxy *vk;
+    uint32_t mods;
+    uint32_t key;
+    uint32_t key_mod;
+    unsigned mod_keys[4];
+    unsigned mod_count;
+};
+#define MAX_HELD_VK 4
+static struct held_vk held_slots[MAX_HELD_VK];
+static pthread_mutex_t held_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int release_held_slot(struct held_vk *s) {
+    if (!s->display) return 0;
+    int ok = 0;
+    if (s->vk) {
+        send_chord_up(s->vk, s->mods, s->key, s->key_mod, s->mod_keys, s->mod_count);
+        api.flush(s->display);
+        ok = api.roundtrip(s->display) >= 0;
+    }
+    api.disconnect_display(s->display);
+    memset(s, 0, sizeof(*s));
+    return ok;
+}
+
+int uu_viewer_keyboard_hold(uint32_t mods, uint32_t key, uint32_t keysym_lo, uint32_t keysym_hi) {
+    if (!key && !mods) return 0;
+    struct held_vk stale = {0};
+    pthread_mutex_lock(&held_lock);
+    for (unsigned i = 0; i < MAX_HELD_VK; i++) {
+        if (held_slots[i].display && held_slots[i].key == key) {
+            stale = held_slots[i];
+            memset(&held_slots[i], 0, sizeof(held_slots[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&held_lock);
+    if (stale.display) (void)release_held_slot(&stale);
+
+    uint32_t key_mod = modifier_mask_for_evdev(key);
+    struct wl_display *display = NULL;
+    struct wl_proxy *vk = NULL;
+    if (!open_virtual_keyboard(key, key_mod, keysym_lo, keysym_hi, &display, &vk)) return 0;
+    unsigned mod_keys[4];
+    unsigned mod_count = collect_mod_keys(mods, key, mod_keys);
+    send_chord_down(vk, mods, key, key_mod, mod_keys, mod_count);
+    api.flush(display);
+    if (api.roundtrip(display) < 0) {
+        api.disconnect_display(display);
+        return 0;
+    }
+    struct held_vk evicted = {0};
+    pthread_mutex_lock(&held_lock);
+    unsigned slot = MAX_HELD_VK;
+    for (unsigned i = 0; i < MAX_HELD_VK; i++) {
+        if (!held_slots[i].display) { slot = i; break; }
+    }
+    if (slot == MAX_HELD_VK) {
+        evicted = held_slots[0];
+        slot = 0;
+    }
+    held_slots[slot].display = display;
+    held_slots[slot].vk = vk;
+    held_slots[slot].mods = mods;
+    held_slots[slot].key = key;
+    held_slots[slot].key_mod = key_mod;
+    memcpy(held_slots[slot].mod_keys, mod_keys, sizeof(mod_keys));
+    held_slots[slot].mod_count = mod_count;
+    pthread_mutex_unlock(&held_lock);
+    if (evicted.display) (void)release_held_slot(&evicted);
+    return 1;
+}
+
+int uu_viewer_keyboard_release(uint32_t key) {
+    if (!key) return 0;
+    struct held_vk target = {0};
+    pthread_mutex_lock(&held_lock);
+    for (unsigned i = 0; i < MAX_HELD_VK; i++) {
+        if (held_slots[i].display && held_slots[i].key == key) {
+            target = held_slots[i];
+            memset(&held_slots[i], 0, sizeof(held_slots[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&held_lock);
+    return release_held_slot(&target);
+}
+
+void uu_viewer_keyboard_release_all(void) {
+    struct held_vk targets[MAX_HELD_VK];
+    pthread_mutex_lock(&held_lock);
+    memcpy(targets, held_slots, sizeof(targets));
+    memset(held_slots, 0, sizeof(held_slots));
+    pthread_mutex_unlock(&held_lock);
+    for (unsigned i = 0; i < MAX_HELD_VK; i++) {
+        if (targets[i].display) (void)release_held_slot(&targets[i]);
+    }
 }

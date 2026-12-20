@@ -5,7 +5,7 @@ pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
-struct ReplayJob { chord:Shortcut, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
+struct ReplayJob { op:shortcuts::ReplayOp, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
 enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
@@ -140,19 +140,21 @@ impl Window {
             let st=&self.chrome.state;
             log::info!("Keyboard shortcut inhibitor active={want} routing={routing} local={} remote={}", st.local_shortcuts.len(), st.remote_shortcuts.len());
         }
-        let ensure={let st=&self.chrome.state;!st.grab_keys&&!st.remote_shortcuts.is_empty()};
-        if ensure {self.key_router.ensure_local_binds();}
+        if self.shortcut_routing_active() {self.key_router.ensure_local_binds();}
         self.sync_routing_state();
     }
-    fn finish_injected_replay(&mut self,chord:Shortcut,prev_submap:String,ok:bool,submap:Option<String>){
+    fn finish_injected_replay(&mut self,op:shortcuts::ReplayOp,prev_submap:String,ok:bool,submap:Option<String>){
         if let Some(submap)=submap {self.key_router.set_active_submap(submap);}
-        else if !ok {self.key_router.set_active_submap(prev_submap);}
+        else if !ok {
+            self.key_router.set_active_submap(prev_submap);
+            if let shortcuts::ReplayOp::Hold(chord)=op {self.key_router.cancel_held_release(chord.key);}
+        }
         let want=self.wants_keyboard_grab();
         self.canvas.window_mut().set_keyboard_grab(want);
         self.grab_applied=want;
         self.events.pump_events();
         let events=poll_events(&mut self.events);
-        if ok {self.deferred_events.extend(filter_replay_events(chord,events));}
+        if ok {self.deferred_events.extend(filter_replay_events(op,events));}
         else {self.deferred_events.extend(events);}
         log::debug!("Local shortcut replay: ok={ok}");
     }
@@ -169,10 +171,10 @@ impl Window {
             }
             ReplayStage::Wait(_)=>{
                 let (tx,rx)=std::sync::mpsc::channel();
-                let (chord,keysyms)=(job.chord,job.keysyms);
+                let (op,keysyms)=(job.op,job.keysyms);
                 let query_submap=self.key_router.tracks_hyprland_submap();
                 std::thread::spawn(move||{
-                    let ok=shortcuts::replay_local_with_keysyms(chord,keysyms);
+                    let ok=shortcuts::execute_replay_op(op,keysyms);
                     let submap=query_submap.then(shortcuts::query_hyprland_submap).flatten();
                     let _=tx.send((ok,submap));
                 });
@@ -182,14 +184,14 @@ impl Window {
             }
             ReplayStage::Inject(rx)=>{
                 match rx.try_recv() {
-                    Ok((ok,submap))=>{self.finish_injected_replay(job.chord,job.prev_submap,ok,submap);false}
+                    Ok((ok,submap))=>{self.finish_injected_replay(job.op,job.prev_submap,ok,submap);false}
                     Err(std::sync::mpsc::TryRecvError::Empty)=>{
                         job.stage=ReplayStage::Inject(rx);
                         self.replay_job=Some(job);
                         true
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
-                        self.finish_injected_replay(job.chord,job.prev_submap,false,None);
+                        self.finish_injected_replay(job.op,job.prev_submap,false,None);
                         false
                     }
                 }
@@ -236,11 +238,11 @@ impl Window {
                     let Window{key_router,canvas,chrome,events,replay_job,..}=&mut *self;
                     let state=&chrome.state;
                     let prev_submap=key_router.active_submap.clone();
-                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord,shortcuts::active_replay_keysyms(chord),prev_submap.clone());
+                    let mut replay=|op:shortcuts::ReplayOp|start_local_replay(canvas,events,replay_job,op,shortcuts::active_replay_keysyms(op.chord()),prev_submap.clone());
                     match &event {
-                        Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
+                        Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down_op(*code,*keymod,*repeat,state.grab_keys,
                             &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
-                        Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up(*code,state.grab_keys,true,input,&mut messages,&mut replay),
+                        Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up_op(*code,state.grab_keys,true,input,&mut messages,&mut replay),
                         _=>{}
                     }
                 }
@@ -560,25 +562,32 @@ fn read_clipboard()->Result<Option<String>,()>{
 /// Start replaying a local compositor chord on a worker thread: the run loop keeps ticking
 /// (sending input heartbeats) while the inhibitor is temporarily dropped.
 fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,
-                      job:&mut Option<ReplayJob>,chord:Shortcut,keysyms:(u32,u32),prev_submap:String)->bool{
+                      job:&mut Option<ReplayJob>,op:shortcuts::ReplayOp,keysyms:(u32,u32),prev_submap:String)->bool{
     canvas.window_mut().set_keyboard_grab(false);
     pump.pump_events();
-    *job=Some(ReplayJob{chord,keysyms,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
+    *job=Some(ReplayJob{op,keysyms,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
     true
 }
-fn filter_replay_events(chord:Shortcut,events:impl IntoIterator<Item=Event>)->Vec<Event>{
+fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    let chord=op.chord();
     let mut consumed_down=Vec::with_capacity(5);
     let mut open_replay_down=Vec::with_capacity(5);
+    if matches!(op,shortcuts::ReplayOp::Release(_)) {
+        open_replay_down.extend(shortcuts::replay_injected_scancodes(chord));
+    }
+    let allow_down=!matches!(op,shortcuts::ReplayOp::Release(_));
+    let allow_up=!matches!(op,shortcuts::ReplayOp::Hold(_));
     let mut kept=Vec::new();
     for event in events {
         match &event {
             Event::KeyDown{scancode:Some(code),keymod,..}
-                if !consumed_down.contains(code) && shortcuts::is_replay_generated_key(chord,*code,*keymod)=>{
+                if allow_down && !consumed_down.contains(code)
+                    && shortcuts::is_replay_generated_key(chord,*code,*keymod)=>{
                     consumed_down.push(*code);
-                    open_replay_down.push(*code);
+                    if allow_up { open_replay_down.push(*code); }
                     continue;
                 }
-            Event::KeyUp{scancode:Some(code),..}=>{
+            Event::KeyUp{scancode:Some(code),..} if allow_up=>{
                 if let Some(pos)=open_replay_down.iter().position(|c|c==code) {
                     open_replay_down.swap_remove(pos);
                     continue;
@@ -1444,7 +1453,7 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
             Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false},
         ];
-        let remaining=filter_replay_events(chord,synthetic);
+        let remaining=filter_replay_events(shortcuts::ReplayOp::Tap(chord),synthetic);
         assert_eq!(remaining.len(),1,"only non-injected RCtrl release should remain: {remaining:?}");
         assert!(router.needs_pointer_flush(&input,true));
         router.flush_before_pointer(&mut input,&mut out,true);
@@ -1455,7 +1464,7 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
             Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
         ];
-        let kept=filter_replay_events(Shortcut::parse("Super+F").unwrap(),physical_f);
+        let kept=filter_replay_events(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap()),physical_f);
         assert_eq!(kept.len(),2,"physical press and release must stay paired: {kept:?}");
     }
     #[cfg_attr(target_os="macos",ignore)]
