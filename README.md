@@ -709,7 +709,7 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   **布局**：字符按 **US QWERTY** 物理键位映射（非美式布局的符号/字母可能对不上）。
   **Windows 数字 PIN**：输满位数后系统常会自动提交，一般不必再发 `{Enter}`；若只想填入、不登录，用 `--omit-last N` 省略最后 N 个字符。
   日志与 `--dry-run` 输出只含长度/事件数，不含明文。复用会话时，发送约 1 秒后会保存一帧 PNG（默认写在 `$XDG_RUNTIME_DIR/uu-viewer-type/`，权限 0600），路径打在日志并打印 `snapshot=…`。
-- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 切换向被控端发送系统快捷键（键盘捕获）。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
+- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 切换向被控端发送系统快捷键（键盘捕获）。Wayland 会话中 viewer 默认让 SDL 使用原生 Wayland 驱动（显式设置 `SDL_VIDEODRIVER` 时除外），这样开启「发送系统快捷键到被控端」后通过 `zwp_keyboard_shortcuts_inhibit_manager_v1` 抑制 Hyprland 等合成器的 Super 快捷键（例如用本机 Super+Tab 向 Mac 发送 Cmd+Tab）；手动选择 X11 驱动时窗口运行在 XWayland，键盘抓取无法阻止合成器的全局快捷键。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
   `UU_VIEWER_VIEW_ONLY=1` 只看不控，`UU_VIEWER_FFMPEG` 指定 ffmpeg 路径。
 - **走中继还是直连**（`UU_VIEWER_FORCE_RELAY`）：默认跟随云端下发的 `force_relay`。设为 `1` 时改为只走云端的
   TURN 中继，不再让直连候选参与竞争——双方都在 NAT 后时，直连路径可能远慢于中继。实测连官方 macOS 主机，

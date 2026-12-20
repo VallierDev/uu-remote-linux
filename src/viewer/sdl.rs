@@ -9,8 +9,17 @@ struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
     menu_cache:Option<(hud::State,hud::Menu,f32,hud::Layer)> }
 use super::hud;
+fn prefer_wayland_video_driver()->bool {
+    std::env::var_os("SDL_VIDEODRIVER").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var("XDG_SESSION_TYPE").map_or(true,|t|t!="x11")
+}
 impl Window {
     pub fn new()->Result<Self,String>{
+        // Prefer native Wayland in Wayland sessions. When DISPLAY is also set SDL may pick X11 /
+        // XWayland, where XGrabKeyboard cannot inhibit compositor Super shortcuts (Super+Tab,
+        // Super alone); the Wayland shortcuts-inhibit protocol is required for keyboard grab.
+        if prefer_wayland_video_driver(){ std::env::set_var("SDL_VIDEODRIVER","wayland"); }
         // SDL's default nearest-neighbour scaling makes remote text uneven whenever the window size
         // differs from the stream; filter instead. Set before the renderer/textures exist.
         sdl2::hint::set_with_priority("SDL_RENDER_SCALE_QUALITY","linear",&sdl2::hint::Hint::Default);
@@ -1180,7 +1189,6 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         }
     }
 }
-
 
 #[cfg(test)] mod follow_local_tests {
     use super::*;
