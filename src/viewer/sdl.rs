@@ -686,9 +686,9 @@ fn replay_prefix_mods_match(mod_seq:&[sdl2::keyboard::Scancode],step:usize,keymo
     let mods=shortcuts::mods_from_sdl(keymod);
     (mods&!allowed_mods)==0 && (mods&acc)==acc
 }
-fn flush_staged_replay_mods(staged:&mut Vec<(sdl2::keyboard::Scancode,bool,Event)>,
+fn flush_staged_replay_mods(staged:&mut Vec<(usize,sdl2::keyboard::Scancode,bool,Event)>,
                             retained_down:&mut Vec<sdl2::keyboard::Scancode>,kept:&mut Vec<Event>){
-    for (code,repeat,ev) in staged.drain(..) {
+    for (_,code,repeat,ev) in staged.drain(..) {
         if !repeat && !retained_down.contains(&code) {
             retained_down.push(code);
         }
@@ -700,54 +700,43 @@ fn filter_replay_events_with_retained(op:shortcuts::ReplayOp,initial_retained:&[
     let chord=op.chord();
     let mod_seq=shortcuts::replay_injected_modifier_scancodes(chord);
     let allowed_mods=chord.mods|shortcuts::modifier_bit(chord.key).unwrap_or(0);
-    let mut consumed_down=Vec::with_capacity(5);
     let mut open_replay_down=Vec::with_capacity(5);
-    let mut staged_mods:Vec<(sdl2::keyboard::Scancode,bool,Event)>=Vec::new();
+    let mut staged_mods:Vec<(usize,sdl2::keyboard::Scancode,bool,Event)>=Vec::new();
     let mut retained_down=initial_retained.to_vec();
     if let shortcuts::ReplayOp::Release{held,..}=op {
         open_replay_down.extend(shortcuts::replay_injected_scancodes(held));
     }
     let allow_down=!matches!(op,shortcuts::ReplayOp::Release{held,chord} if held==chord);
     let allow_up=!matches!(op,shortcuts::ReplayOp::Hold(_));
+    let mut main_seen=false;
     let mut kept=Vec::new();
     for event in events {
-        if !staged_mods.is_empty() {
-            let step=staged_mods.len();
+        if allow_down && !main_seen {
             if let Event::KeyDown{scancode:Some(code),keymod,repeat,..}=&event {
-                if step<mod_seq.len() && *code==mod_seq[step] {
-                    if shortcuts::is_replay_generated_key(chord,*code,*keymod) {
-                        for (sc,_,_) in staged_mods.drain(..) {
-                            consumed_down.push(sc);
-                            if allow_up { open_replay_down.push(sc); }
-                        }
-                        consumed_down.push(*code);
-                        if allow_up { open_replay_down.push(*code); }
-                        continue;
+                if *code==chord.key && shortcuts::is_replay_generated_key(chord,*code,*keymod) {
+                    for (_,sc,_,_) in staged_mods.drain(..) {
+                        if allow_up { open_replay_down.push(sc); }
                     }
+                    if allow_up { open_replay_down.push(*code); }
+                    main_seen=true;
+                    continue;
+                }
+                let min_step=staged_mods.last().map_or(0,|(idx,_,_,_)|idx+1);
+                if let Some(rel)=mod_seq.get(min_step..).and_then(|s|s.iter().position(|c|c==code)) {
+                    let step=min_step+rel;
                     if replay_prefix_mods_match(&mod_seq,step,*keymod,allowed_mods) {
-                        staged_mods.push((*code,*repeat,event));
+                        staged_mods.push((step,*code,*repeat,event));
                         continue;
                     }
                 }
             }
+        }
+        if !staged_mods.is_empty() {
             flush_staged_replay_mods(&mut staged_mods,&mut retained_down,&mut kept);
         }
         match &event {
-            Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>{
-                if allow_down && !consumed_down.contains(code)
-                    && shortcuts::is_replay_generated_key(chord,*code,*keymod)
-                {
-                    consumed_down.push(*code);
-                    if allow_up { open_replay_down.push(*code); }
-                    continue;
-                }
-                if allow_down && mod_seq.len()>1 && consumed_down.is_empty()
-                    && *code==mod_seq[0] && replay_prefix_mods_match(&mod_seq,0,*keymod,allowed_mods)
-                {
-                    staged_mods.push((*code,*repeat,event));
-                    continue;
-                }
-                if !*repeat && !retained_down.contains(code) {
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                if !retained_down.contains(code) {
                     retained_down.push(*code);
                 }
             }
@@ -1749,6 +1738,46 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
         ];
         assert!(filter_replay_events(shortcuts::ReplayOp::Tap(super_shift_f),incremental_echo).is_empty());
+        // Typing physical Ctrl+Shift+W while Ctrl+Shift+F is replaying and consumed by the compositor
+        // (and Ctrl+W while Ctrl+F is replaying) must keep all modifier presses and releases paired.
+        let ctrl_shift_f=Shortcut::parse("Ctrl+Shift+F").unwrap();
+        let physical_ctrl_shift_w=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_csw=filter_replay_events(shortcuts::ReplayOp::Tap(ctrl_shift_f),physical_ctrl_shift_w);
+        assert_eq!(kept_csw.len(),6,"physical Ctrl+Shift+W must keep all six events: {kept_csw:?}");
+        let mut input3=Input::new(false);
+        let mut router3=ShortcutRouter::new();
+        let mut out3=Vec::new();
+        for ev in kept_csw {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>router3.handle_key_down(c,keymod,repeat,true,&[ctrl_shift_f],&[],&mut input3,&mut out3,&mut |_|true),
+                Event::KeyUp{scancode:Some(c),..}=>router3.handle_key_up(c,true,true,&mut input3,&mut out3,&mut |_|true),
+                _=>{}
+            }
+        }
+        assert_eq!(out3,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+            json!({"action":"kbd_release","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
+        assert!(!input3.key_held(S::LCtrl as i32) && !input3.key_held(S::LShift as i32));
+        let physical_ctrl_w=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:2,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_cw=filter_replay_events(shortcuts::ReplayOp::Tap(chord),physical_ctrl_w);
+        assert_eq!(kept_cw.len(),4,"physical Ctrl+W must keep all four events: {kept_cw:?}");
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};
