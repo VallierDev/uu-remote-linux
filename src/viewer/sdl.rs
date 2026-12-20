@@ -96,7 +96,7 @@ impl Window {
                 self.resize_pending_at=if self.chrome.state.follow_remote { None } else { Some(std::time::Instant::now()) };
             } else if self.resize_pending_at.is_some_and(|t| t.elapsed()>=std::time::Duration::from_millis(150)) {
                 self.resize_pending_at=None;
-                self.chrome.commands.push(hud::Command::FollowRemote(false));
+                self.chrome.commands.push(hud::Command::FollowLocalResize);
             }
         }
         // A compositor resize (tiling, maximize) leaves the surface without a buffer of the new size
@@ -181,7 +181,8 @@ impl Window {
                 // Official Mac hosts require 原画 to keep the requested resolution; reflect the
                 // effective quality in the HUD and saved prefs instead of overriding only on wire.
                 if !b && self.mac { st.quality=4; hud::save_prefs(st); }
-            }, hud::Command::Volume(v)=>st.volume=v,
+            }, hud::Command::FollowLocalResize=>{},
+            hud::Command::Volume(v)=>st.volume=v,
             hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
             hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
             hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
@@ -580,7 +581,18 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&[(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))])),
                         hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&[(7,u64::from(c))])),
                         hud::Command::FollowRemote(true)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(10,3)]))},
+                        // An explicit click always resends: the host might have rejected the
+                        // previous RPC (e.g. no active output) or the user changed quality since.
                         hud::Command::FollowRemote(false)=>{
+                            let (ww,hh)=window.window_size();
+                            let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
+                            log::info!("Viewer follow-local request: window={}x{} fields={:?}",ww,hh,fields);
+                            follow_local_to_cache=Some(fields.clone());
+                            Some(super::wire::capture_setting(seq,&fields))
+                        },
+                        // Resize-triggered updates are debounced and deduplicated.
+                        hud::Command::FollowLocalResize=>{
                             let (ww,hh)=window.window_size();
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
