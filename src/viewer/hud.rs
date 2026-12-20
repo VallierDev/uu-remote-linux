@@ -398,7 +398,7 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
         st.local_shortcuts = list; invalid += bad;
     }
     if !v["remote_shortcuts"].is_null() {
-        let (list, bad) = shortcuts::parse_shortcut_list(&v["remote_shortcuts"]);
+        let (list, bad) = shortcuts::parse_remote_shortcut_list(&v["remote_shortcuts"]);
         st.remote_shortcuts = list; invalid += bad;
     }
     if invalid > 0 { log::warn!("Ignored invalid shortcut entries in viewer preferences: invalid={invalid}"); }
@@ -504,8 +504,10 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         let mut loaded=State::default();apply_prefs(&mut loaded,&v);
         assert_eq!(loaded.local_shortcuts,st.local_shortcuts);
         assert_eq!(loaded.remote_shortcuts,st.remote_shortcuts);
-        apply_prefs(&mut loaded,&serde_json::json!({"local_shortcuts":["bogus",7,"Super+F"],"remote_shortcuts":"nope"}));
-        assert_eq!(loaded.local_shortcuts,vec![Shortcut::parse("Super+F").unwrap()]);
+        apply_prefs(&mut loaded,&serde_json::json!({"local_shortcuts":["bogus",7,"Super+F","VolumeUp"],"remote_shortcuts":"nope"}));
+        assert_eq!(loaded.local_shortcuts,vec![Shortcut::parse("Super+F").unwrap(),Shortcut::parse("VolumeUp").unwrap()]);
+        assert!(loaded.remote_shortcuts.is_empty());
+        apply_prefs(&mut loaded,&serde_json::json!({"remote_shortcuts":["VolumeUp","BrightnessUp"]}));
         assert!(loaded.remote_shortcuts.is_empty());
     }
     #[test] fn keyboard_menu_offers_local_and_remote_priority(){

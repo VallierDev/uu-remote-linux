@@ -76,6 +76,9 @@ impl Input {
     pub fn set_follow_natural_scroll(&mut self,follow:bool){self.follow_natural_scroll=follow;}
     pub fn enabled(&self)->bool {!self.view_only}
     pub fn set_view_only(&mut self,view_only:bool){self.view_only=view_only;}
+    pub fn can_encode(&self,scan:i32)->bool {
+        if self.mac{mac_keycode(scan).is_some()}else{windows_vk(scan).is_some()}
+    }
     pub fn key(&mut self,scan:i32,down:bool)->Option<Value> {
         if self.view_only {return None}
         let vk=if self.mac{mac_keycode(scan)}else{windows_vk(scan)}?;

@@ -24,11 +24,11 @@ fn phys_mod_mask()->sdl2::keyboard::Mod{
 }
 fn scancode_mod_flag(code:sdl2::keyboard::Scancode)->sdl2::keyboard::Mod{
     use sdl2::keyboard::{Mod as M,Scancode as S};
-    match code {
-        S::LCtrl=>M::LCTRLMOD, S::RCtrl=>M::RCTRLMOD,
-        S::LAlt=>M::LALTMOD, S::RAlt=>M::RALTMOD,
-        S::LShift=>M::LSHIFTMOD, S::RShift=>M::RSHIFTMOD,
-        S::LGui=>M::LGUIMOD, S::RGui=>M::RGUIMOD,
+    match shortcuts::active_modifier_scancode(code) {
+        Some(S::LCtrl)=>M::LCTRLMOD, Some(S::RCtrl)=>M::RCTRLMOD,
+        Some(S::LAlt)=>M::LALTMOD, Some(S::RAlt)=>M::RALTMOD,
+        Some(S::LShift)=>M::LSHIFTMOD, Some(S::RShift)=>M::RSHIFTMOD,
+        Some(S::LGui)=>M::LGUIMOD, Some(S::RGui)=>M::RGUIMOD,
         _=>M::NOMOD,
     }
 }
@@ -92,6 +92,9 @@ impl Window {
                 hud::save_prefs(&self.chrome.state);
             }
         } else if !mac { self.follow_quality_pending=false; }
+        if self.grab_applied!=self.wants_keyboard_grab() || self.routing_active!=self.shortcut_routing_active() {
+            self.sync_keyboard_grab();
+        }
     }
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
@@ -127,13 +130,15 @@ impl Window {
             }
         }
     }
+    fn has_usable_remote_shortcuts(&self)->bool{
+        self.chrome.state.remote_shortcuts.iter().any(|s|s.can_encode_remote_for(self.mac))
+    }
     fn shortcut_routing_active(&self)->bool{
         let st=&self.chrome.state;
-        if st.grab_keys {!st.local_shortcuts.is_empty()} else {!st.remote_shortcuts.is_empty()}
+        if st.grab_keys {!st.local_shortcuts.is_empty()} else {self.has_usable_remote_shortcuts()}
     }
     fn wants_keyboard_grab(&self)->bool{
-        let st=&self.chrome.state;
-        st.grab_keys||!st.remote_shortcuts.is_empty()
+        self.chrome.state.grab_keys||self.has_usable_remote_shortcuts()
     }
     fn sync_routing_state(&mut self){
         let active=self.shortcut_routing_active();
