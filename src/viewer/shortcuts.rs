@@ -1019,7 +1019,12 @@ impl ShortcutRouter {
             let found = self.held.iter().position(|h| h.scan == scan);
             if want {
                 if found.is_none() {
-                    self.held.push(HeldMod { scan, forward: false, used: true, since: Instant::now() });
+                    self.held.push(HeldMod {
+                        scan,
+                        forward: input.key_held(scan as i32),
+                        used: true,
+                        since: Instant::now(),
+                    });
                 }
             } else if let Some(index) = found {
                 let held = self.held.remove(index);
@@ -1030,6 +1035,11 @@ impl ShortcutRouter {
             self.tap_mods.clear();
             self.released_context_mods.clear();
         }
+    }
+    pub fn sync_physical_modifiers(&mut self, keymod: Mod, input: &mut super::input::Input,
+                                   out: &mut Vec<Value>) {
+        self.reconcile_input(input);
+        self.sync_modifiers(keymod, input, out);
     }
     fn emit_remote_taps(&self, taps: &[Scancode], remote_first: bool, super_active: bool,
                         input: &mut super::input::Input, out: &mut Vec<Value>) {
@@ -2606,5 +2616,31 @@ mod tests {
         router.handle_key_up_op(Scancode::CapsLock, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
         assert_eq!(ops, vec![ReplayOp::Hold(esc)]);
         assert!(out.is_empty());
+    }
+    #[test] fn activating_routing_from_consumed_toggle_seeds_modifiers_for_pointer_flush() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let _ = input.key(Scancode::LCtrl as i32, true);
+        let _ = input.key(Scancode::LAlt as i32, true);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        // Simulate activating routing on consumed Ctrl+Alt+K, releasing Alt, then Ctrl-clicking.
+        router.reset();
+        router.sync_physical_modifiers(Mod::LCTRLMOD | Mod::LALTMOD, &mut input, &mut out);
+        router.on_consumed_key(Scancode::K, true, &mut input, &mut out);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_release","key":0xa2}),
+            json!({"action":"kbd_release","key":0xa4}),
+        ]);
+        out.clear();
+        router.handle_key_up(Scancode::K, true, true, &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |_| true);
+        assert!(out.is_empty());
+        assert!(router.needs_pointer_flush(&input, true));
+        router.flush_before_pointer(&mut input, &mut out, true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2})]);
+        out.clear();
+        router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
     }
 }
