@@ -785,6 +785,9 @@ const MOD_WAIT: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy)]
 struct HeldMod { scan: Scancode, forward: bool, used: bool, since: Instant }
 
+#[derive(Clone, Copy)]
+struct TapMod { scan: Scancode, since: Instant }
+
 #[derive(Clone)]
 struct PendingReleaseKey {
     scan: Scancode,
@@ -807,7 +810,7 @@ impl PendingReleaseKey {
 /// Keyboard chord router used while a shortcuts inhibitor is active.
 pub struct ShortcutRouter {
     held: Vec<HeldMod>,
-    tap_mods: Vec<Scancode>,
+    tap_mods: Vec<TapMod>,
     released_context_mods: Vec<Scancode>,
     remote_held: Vec<Scancode>,
     pending_release: Vec<PendingReleaseKey>,
@@ -1023,8 +1026,8 @@ impl ShortcutRouter {
     }
     fn has_pending_local_modifier_bind(&self) -> bool {
         let mut unused: Vec<Scancode> = self.held.iter().filter(|h| !h.used).map(|h| h.scan).collect();
-        for &s in &self.tap_mods {
-            if !unused.contains(&s) { unused.push(s); }
+        for t in &self.tap_mods {
+            if !unused.contains(&t.scan) { unused.push(t.scan); }
         }
         if unused.is_empty() { return false; }
         let mut scans = unused.clone();
@@ -1102,7 +1105,7 @@ impl ShortcutRouter {
     fn flush_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>,
                        remote_first: bool, only_unused: bool, skip_super: bool, mark_used: bool) {
         self.released_context_mods.clear();
-        let taps = std::mem::take(&mut self.tap_mods);
+        let taps: Vec<Scancode> = self.tap_mods.drain(..).map(|t| t.scan).collect();
         let had_taps = !taps.is_empty();
         if self.suppress_remote {
             if mark_used || had_taps {
@@ -1116,7 +1119,11 @@ impl ShortcutRouter {
         }
         for pass in 0..2 {
             for held in &mut self.held {
-                if held.forward || (only_unused && held.used) { continue; }
+                if held.forward {
+                    if mark_used || had_taps { held.used = true; }
+                    continue;
+                }
+                if only_unused && held.used { continue; }
                 if skip_super && modifier_bit(held.scan) == Some(MOD_SUPER) { continue; }
                 if pass == 0 && taps.contains(&held.scan) { continue; }
                 if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
@@ -1129,7 +1136,7 @@ impl ShortcutRouter {
         }
     }
     fn has_pending_blacklisted_super(&self) -> bool {
-        if self.local_super_mods.is_empty() { return false; }
+        if !self.tap_mods.is_empty() || self.local_super_mods.is_empty() { return false; }
         let held_bits = self.held_mod_bits();
         (held_bits & MOD_SUPER) != 0
             && self.local_super_mods.iter().any(|&m| (m & held_bits) == held_bits)
@@ -1138,17 +1145,20 @@ impl ShortcutRouter {
         if self.suppress_remote { return; }
         self.reconcile_input(input);
         if !remote_first && (self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))
-            || self.tap_mods.iter().any(|s| modifier_bit(*s) == Some(MOD_SUPER))
+            || self.tap_mods.iter().any(|t| modifier_bit(t.scan) == Some(MOD_SUPER))
             || self.has_pending_local_modifier_bind()) {
             return;
         }
         let now = Instant::now();
         let skip_super = !remote_first || self.has_pending_blacklisted_super();
         let mut has_pending = false;
-        let all_expired = self.held.iter()
+        let all_held_expired = self.held.iter()
             .filter(|h| !h.forward && !h.used && !(skip_super && modifier_bit(h.scan) == Some(MOD_SUPER)))
             .all(|h| { has_pending = true; now.duration_since(h.since) >= MOD_WAIT });
-        if has_pending && all_expired {
+        let all_taps_expired = self.tap_mods.iter()
+            .filter(|t| !(skip_super && modifier_bit(t.scan) == Some(MOD_SUPER)))
+            .all(|t| { has_pending = true; now.duration_since(t.since) >= MOD_WAIT });
+        if has_pending && all_held_expired && all_taps_expired {
             self.flush_modifiers(input, out, remote_first, true, skip_super, false);
         }
     }
@@ -1431,7 +1441,7 @@ impl ShortcutRouter {
                 if !remote_first && allow_tap && !held.used {
                     let mut group = vec![code];
                     for h in &self.held { group.push(h.scan); }
-                    for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
+                    for t in &self.tap_mods { if !group.contains(&t.scan) { group.push(t.scan); } }
                     for &s in &self.released_context_mods { if !group.contains(&s) { group.push(s); } }
                     if let Some((replay_chord, target)) = self.find_modifier_release_bind(code, &group) {
                         self.mark_used();
@@ -1451,7 +1461,7 @@ impl ShortcutRouter {
                     if !unused_held.is_empty() {
                         let mut group = vec![code];
                         for h in &self.held { group.push(h.scan); }
-                        for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
+                        for t in &self.tap_mods { if !group.contains(&t.scan) { group.push(t.scan); } }
                         for &s in &self.released_context_mods { if !group.contains(&s) { group.push(s); } }
                         if self.find_modifier_group_bind(&group, &unused_held).is_some() {
                             defer_for_local_bind = true;
@@ -1467,7 +1477,7 @@ impl ShortcutRouter {
                         self.flush_modifiers(input, out, remote_first, true, !remote_first, true);
                     } else {
                         self.released_context_mods.clear();
-                        let taps = std::mem::take(&mut self.tap_mods);
+                        let taps: Vec<Scancode> = self.tap_mods.drain(..).map(|t| t.scan).collect();
                         self.emit_remote_taps(&taps, remote_first, super_active, input, out);
                     }
                 } else if !allow_tap {
@@ -1485,7 +1495,7 @@ impl ShortcutRouter {
                 if !remote_first && allow_tap {
                     let mut group = vec![code];
                     for h in &self.held { group.push(h.scan); }
-                    for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
+                    for t in &self.tap_mods { if !group.contains(&t.scan) { group.push(t.scan); } }
                     for &s in &self.released_context_mods { if !group.contains(&s) { group.push(s); } }
                     if let Some((replay_chord, target)) = self.find_modifier_release_bind(code, &group) {
                         self.mark_used();
@@ -1496,7 +1506,7 @@ impl ShortcutRouter {
                         return;
                     }
                 }
-                self.tap_mods.push(code);
+                self.tap_mods.push(TapMod { scan: code, since: held.since });
             } else {
                 self.tap_mods.clear();
                 self.released_context_mods.clear();
@@ -1505,7 +1515,7 @@ impl ShortcutRouter {
                 }
             }
             if self.held.is_empty() {
-                let taps = std::mem::take(&mut self.tap_mods);
+                let taps: Vec<Scancode> = self.tap_mods.drain(..).map(|t| t.scan).collect();
                 let released_ctx = std::mem::take(&mut self.released_context_mods);
                 if !taps.is_empty() && allow_tap {
                     if !remote_first {
@@ -1805,6 +1815,7 @@ mod tests {
     fn age_held(router: &mut ShortcutRouter) {
         let old = Instant::now() - Duration::from_secs(1);
         for held in &mut router.held { held.since = old; }
+        for tap in &mut router.tap_mods { tap.since = old; }
     }
     #[test] fn buffered_tap_is_flushed_before_releasing_forwarded_modifier() {
         use serde_json::json;
@@ -2883,5 +2894,31 @@ mod tests {
             json!({"action":"kbd_press","key":0x5b}),
             json!({"action":"kbd_release","key":0x5b}),
         ]);
+    }
+    #[test] fn completed_tap_under_already_forwarded_modifier_expires_independently() {
+        use serde_json::json;
+        let local = [parse("Super+F")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa4})]);
+        out.clear();
+        // Tap Shift while keeping already-forwarded Alt held; once Shift's tap expires,
+        // Shift↓ Shift↑ must emit without waiting for Alt to be released.
+        router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |_| true);
+        assert!(out.is_empty());
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        out.clear();
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa4})]);
     }
 }
