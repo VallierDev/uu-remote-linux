@@ -513,8 +513,14 @@ impl ShortcutRouter {
             };
             let held = self.held.remove(index);
             if held.forward {
+                let taps = std::mem::take(&mut self.tap_mods);
+                for scan in &taps {
+                    if let Some(message) = input.key(*scan as i32, true) { out.push(message); }
+                }
+                for scan in taps.iter().rev() {
+                    if let Some(message) = input.key(*scan as i32, false) { out.push(message); }
+                }
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
-                if held.used { self.tap_mods.clear(); }
             } else if !held.used {
                 self.tap_mods.push(code);
             } else {
@@ -753,6 +759,26 @@ mod tests {
         assert!(!is_replay_generated_key(chord, Scancode::F, Mod::NOMOD));
         assert!(!is_replay_generated_key(chord, Scancode::RGui, Mod::RGUIMOD));
         assert!(!is_replay_generated_key(chord, Scancode::A, Mod::LGUIMOD));
+    }
+    #[test] fn buffered_tap_is_flushed_before_releasing_forwarded_modifier() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        router.pending_since = Some(Instant::now() - Duration::from_secs(1));
+        router.flush_expired(&mut input, &mut out, true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa4})]);
+        out.clear();
+        router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |_| true);
+        assert!(out.is_empty());
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa4}),
+        ]);
     }
     #[test] fn remote_first_unused_modifier_tap_forwards_press_and_release() {
         let mut input = super::super::input::Input::new(false);

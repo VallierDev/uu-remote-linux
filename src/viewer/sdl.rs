@@ -243,7 +243,9 @@ impl Window {
                     break;
                 }
             } else {
-                if !was_key&&active&&matches!(event,Event::MouseMotion{..}|Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..}) {
+                let pointer_flush=matches!(event,Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..})
+                    || matches!(event,Event::MouseMotion{..})&&input.pointer_held();
+                if !was_key&&active&&pointer_flush {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
                     self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
                 }
