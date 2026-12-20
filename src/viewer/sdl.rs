@@ -9,6 +9,24 @@ struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
     menu_cache:Option<(hud::State,hud::Menu,f32,hud::Layer)> }
 use super::hud;
+/// Linux desktop shortcuts which the official client keeps local in local-first mode. The same
+/// fixed set decides whether a shortcut is special on Linux: any Meta/Super combo or the Meta key
+/// itself, plus the common window-manager shortcuts (normalized modifiers must match exactly).
+fn is_linux_system_shortcut(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod)->bool{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    let ctrl=keymod.intersects(M::LCTRLMOD|M::RCTRLMOD);
+    let alt=keymod.intersects(M::LALTMOD|M::RALTMOD);
+    let shift=keymod.intersects(M::LSHIFTMOD|M::RSHIFTMOD);
+    let meta=keymod.intersects(M::LGUIMOD|M::RGUIMOD);
+    if meta || matches!(code,S::LGui|S::RGui) {return true}
+    match code {
+        S::Tab=>(alt&&!ctrl&&!shift)||(alt&&shift&&!ctrl),
+        S::Escape=>(alt&&!ctrl&&!shift)||(ctrl&&!alt&&!shift)||(ctrl&&shift&&!alt),
+        S::F4=>alt&&!ctrl&&!shift,
+        S::PrintScreen=>!ctrl&&!alt&&!shift,
+        _=>false,
+    }
+}
 fn prefer_wayland_video_driver()->bool {
     std::env::var_os("SDL_VIDEODRIVER").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -158,6 +176,10 @@ impl Window {
                 return (true,true)
             }}
             if self.chrome.menu.open { if *code==Scancode::Escape {self.chrome.menu.open=false;} return (true,true) }
+            // Local-first keeps Linux system shortcuts on the local desktop. Bound shortcuts are
+            // consumed by the compositor before they reach us; also drop unbound ones so they are
+            // never sent to the remote host. Key-up still passes through to release forwarded keys.
+            if !self.chrome.state.grab_keys && is_linux_system_shortcut(*code,*keymod) {return (true,false)}
         }
         if !self.chrome.menu.open {
             return match *event {
@@ -1157,6 +1179,20 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let (_,out)=translate([focus(WindowEvent::FocusGained),key,Event::Quit{timestamp:0}],&mut input,v,&mut focused);
         assert_eq!(out.len(),2);assert_eq!(out[0]["action"],"kbd_press");assert_eq!(out[1]["action"],"kbd_release");
     }
+    #[test] fn linux_system_shortcuts_match_official_set(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        for (code,mods) in [
+            (S::LGui,M::NOMOD),(S::RGui,M::NOMOD),(S::A,M::LGUIMOD),(S::Tab,M::RGUIMOD|M::LSHIFTMOD),
+            (S::Tab,M::LALTMOD),(S::Tab,M::RALTMOD|M::RSHIFTMOD),(S::Escape,M::LALTMOD),
+            (S::F4,M::LALTMOD),(S::Escape,M::LCTRLMOD),(S::Escape,M::LCTRLMOD|M::LSHIFTMOD),
+            (S::PrintScreen,M::NOMOD),(S::C,M::LCTRLMOD|M::LGUIMOD),
+        ] {assert!(is_linux_system_shortcut(code,mods),"{code:?} {mods:?}");}
+        for (code,mods) in [
+            (S::A,M::NOMOD),(S::A,M::LCTRLMOD),(S::A,M::LALTMOD),(S::Tab,M::LCTRLMOD),
+            (S::Tab,M::LALTMOD|M::LCTRLMOD),(S::Escape,M::LALTMOD|M::LSHIFTMOD),
+            (S::F4,M::LALTMOD|M::LSHIFTMOD),(S::PrintScreen,M::LSHIFTMOD),
+        ] {assert!(!is_linux_system_shortcut(code,mods),"{code:?} {mods:?}");}
+    }
     // macOS: SDL video must start on the main thread, which the test harness does not use; CI runs it on Linux.
     #[cfg_attr(target_os="macos",ignore)]
     #[test] fn grab_keys_shortcut_toggles_state(){
@@ -1183,6 +1219,8 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         use sdl2::keyboard::{Scancode as S,Mod as M};
         let mut window=Window::new().unwrap();
         assert!(!window.state().grab_keys);
+        let super_tab=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::Tab),keymod:M::LALTMOD,repeat:false};
+        assert_eq!(window.chrome_event(&super_tab),(true,false),"local-first consumes system shortcuts");
         let key=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::K),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false};
         let (consumed,changed)=window.chrome_event(&key);
         assert!(consumed && changed);
@@ -1190,6 +1228,7 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let mut reloaded=hud::State::default();
         hud::load_prefs(&mut reloaded);
         assert!(reloaded.grab_keys);
+        assert_eq!(window.chrome_event(&super_tab),(false,false),"remote-first forwards system shortcuts");
         let (consumed,changed)=window.chrome_event(&key);
         assert!(consumed && changed);
         assert!(!window.state().grab_keys);

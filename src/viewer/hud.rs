@@ -1,6 +1,6 @@
 //! In-window viewer chrome drawn over the remote picture, like the official client's: the loading
 //! screen, the network-status panel (Ctrl+Alt+G), the control-center tab and its menu (Ctrl+Alt+M),
-//! and keyboard grab toggle (Ctrl+Alt+K).
+//! and keyboard handling mode toggle (Ctrl+Alt+K).
 //! Shapes and text are rasterized on the CPU into small RGBA layers (anti-aliased); text uses a system
 //! font found with fc-match (CJK capable). Without a font only shapes are drawn.
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
@@ -201,7 +201,9 @@ fn options(cat: usize, st: &State) -> Vec<Opt> {
         3 => vec![Slider],
         4 => vec![Check(s("远程结束后，被控端自动锁屏", "Lock the remote when the session ends"), st.auto_lock, Command::AutoLock(!st.auto_lock), ""),
                   Check(s("被控端静音运行", "Mute the remote while connected"), st.host_mute, Command::HostMute(!st.host_mute), "")],
-        5 => vec![Header(s("键盘", "Keyboard")), Check(s("发送系统快捷键到被控端", "Send system shortcuts (Alt+Tab)"), st.grab_keys, Command::GrabKeys(!st.grab_keys), "Ctrl+Alt+K"),
+        5 => vec![Header(s("键盘处理模式（Ctrl+Alt+K 切换）", "Keyboard handling (Ctrl+Alt+K)")),
+                  Radio(s("本地优先（保留本机系统快捷键）", "Local first (keep local shortcuts)"), !st.grab_keys, Command::GrabKeys(false)),
+                  Radio(s("远端优先（发送系统快捷键）", "Remote first (send system shortcuts)"), st.grab_keys, Command::GrabKeys(true)),
                   Header(s("鼠标与触摸板", "Mouse and touchpad")), Check(s("跟随本机自然滚动", "Follow local natural scrolling"), st.follow_natural_scroll, Command::FollowNaturalScroll(!st.follow_natural_scroll), "")],
         6 => vec![Action(s("文件传输", "File transfer"), Command::Files, "Ctrl+Alt+F"), Check(s("观看模式", "Watch mode"), st.watch, Command::Watch(!st.watch), "")],
         7 => vec![Check(s("显示网络状态", "Show network status"), st.stats, Command::Stats(!st.stats), "Ctrl+Alt+G"),
@@ -475,6 +477,14 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         let mut loaded=State::default();
         apply_prefs(&mut loaded,&v);
         assert!(loaded.grab_keys);
+    }
+    #[test] fn keyboard_menu_offers_local_and_remote_priority(){
+        let mut st=State::default();
+        assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
+        assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
+        st.grab_keys=true;
+        assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
+        assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
     }
     /// `UU_HUD_PREVIEW=dir cargo test render_preview -- --ignored` writes the chrome as PNGs (visual check).
     #[test] #[ignore] fn render_preview(){
