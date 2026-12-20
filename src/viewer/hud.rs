@@ -5,6 +5,7 @@
 //! font found with fc-match (CJK capable). Without a font only shapes are drawn.
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use crate::i18n::s;
+use crate::viewer::shortcuts::{self, Shortcut};
 
 pub type Rgba = [u8; 4];
 const PANEL: Rgba = [32, 34, 40, 255];
@@ -175,10 +176,12 @@ pub enum Command {
 pub struct State {
     pub quality: u64, pub fps: u32, pub chroma: u32, pub follow_remote: bool, pub one_to_one: bool, pub volume: u8,
     pub auto_lock: bool, pub host_mute: bool, pub grab_keys: bool, pub follow_natural_scroll: bool, pub watch: bool, pub stats: bool, pub hide_tab: bool, pub fullscreen: bool,
+    pub local_shortcuts: Vec<Shortcut>, pub remote_shortcuts: Vec<Shortcut>,
 }
 impl Default for State {
     fn default() -> Self { Self { quality: 5, fps: 60, chroma: 1, follow_remote: true, one_to_one: false, volume: 100, auto_lock: false,
-        host_mute: false, grab_keys: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false } }
+        host_mute: false, grab_keys: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
+        local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
 }
 
 enum Opt { Header(&'static str), Radio(&'static str, bool, Command), Check(&'static str, bool, Command, &'static str), Action(&'static str, Command, &'static str), Slider }
@@ -204,6 +207,7 @@ fn options(cat: usize, st: &State) -> Vec<Opt> {
         5 => vec![Header(s("键盘处理模式（Ctrl+Alt+K 切换）", "Keyboard handling (Ctrl+Alt+K)")),
                   Radio(s("本地优先（保留本机系统快捷键）", "Local first (keep local shortcuts)"), !st.grab_keys, Command::GrabKeys(false)),
                   Radio(s("远端优先（发送系统快捷键）", "Remote first (send system shortcuts)"), st.grab_keys, Command::GrabKeys(true)),
+                  Header(s("黑名单/白名单见 viewer.json", "Exception lists in viewer.json")),
                   Header(s("鼠标与触摸板", "Mouse and touchpad")), Check(s("跟随本机自然滚动", "Follow local natural scrolling"), st.follow_natural_scroll, Command::FollowNaturalScroll(!st.follow_natural_scroll), "")],
         6 => vec![Action(s("文件传输", "File transfer"), Command::Files, "Ctrl+Alt+F"), Check(s("观看模式", "Watch mode"), st.watch, Command::Watch(!st.watch), "")],
         7 => vec![Check(s("显示网络状态", "Show network status"), st.stats, Command::Stats(!st.stats), "Ctrl+Alt+G"),
@@ -388,10 +392,21 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
     if let Some(f) = v["fps"].as_u64().filter(|f| [30, 60, 90, 144].contains(f)) { st.fps = f as u32; }
     if let Some(c) = v["chroma"].as_u64().filter(|c| [1, 3].contains(c)) { st.chroma = c as u32; }
     if let Some(b) = v["grab_keys"].as_bool() { st.grab_keys = b; }
+    let mut invalid = 0;
+    if !v["local_shortcuts"].is_null() {
+        let (list, bad) = shortcuts::parse_shortcut_list(&v["local_shortcuts"]);
+        st.local_shortcuts = list; invalid += bad;
+    }
+    if !v["remote_shortcuts"].is_null() {
+        let (list, bad) = shortcuts::parse_shortcut_list(&v["remote_shortcuts"]);
+        st.remote_shortcuts = list; invalid += bad;
+    }
+    if invalid > 0 { log::warn!("Ignored invalid shortcut entries in viewer preferences: invalid={invalid}"); }
 }
 pub fn prefs_json(st: &State) -> serde_json::Value {
     serde_json::json!({"stats": st.stats, "hide_tab_fullscreen": st.hide_tab, "one_to_one": st.one_to_one, "volume": st.volume,
-        "quality": st.quality, "fps": st.fps, "chroma": st.chroma, "grab_keys": st.grab_keys, "follow_natural_scroll": st.follow_natural_scroll})
+        "quality": st.quality, "fps": st.fps, "chroma": st.chroma, "grab_keys": st.grab_keys, "follow_natural_scroll": st.follow_natural_scroll,
+        "local_shortcuts": shortcuts::shortcut_list_json(&st.local_shortcuts), "remote_shortcuts": shortcuts::shortcut_list_json(&st.remote_shortcuts)})
 }
 pub fn save_prefs(st: &State) {
     let path = prefs_path();
@@ -477,6 +492,21 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         let mut loaded=State::default();
         apply_prefs(&mut loaded,&v);
         assert!(loaded.grab_keys);
+    }
+    #[test] fn shortcut_exception_lists_persist_and_reject_invalid_entries(){
+        use crate::viewer::shortcuts::Shortcut;
+        let mut st=State::default();
+        st.local_shortcuts=vec![Shortcut::parse("Super+L").unwrap()];
+        st.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        let v=prefs_json(&st);
+        assert_eq!(v["local_shortcuts"],serde_json::json!(["Super+L"]));
+        assert_eq!(v["remote_shortcuts"],serde_json::json!(["Super+Tab"]));
+        let mut loaded=State::default();apply_prefs(&mut loaded,&v);
+        assert_eq!(loaded.local_shortcuts,st.local_shortcuts);
+        assert_eq!(loaded.remote_shortcuts,st.remote_shortcuts);
+        apply_prefs(&mut loaded,&serde_json::json!({"local_shortcuts":["bogus",7,"Super+F"],"remote_shortcuts":"nope"}));
+        assert_eq!(loaded.local_shortcuts,vec![Shortcut::parse("Super+F").unwrap()]);
+        assert!(loaded.remote_shortcuts.is_empty());
     }
     #[test] fn keyboard_menu_offers_local_and_remote_priority(){
         let mut st=State::default();

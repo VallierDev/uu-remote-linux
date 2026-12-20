@@ -1,31 +1,19 @@
-use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session};
+use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session,shortcuts::{self,Shortcut,ShortcutRouter}};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
 pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
-    pub last_frame:Option<Frame>, chrome:Chrome }
+    pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, deferred_events:Vec<Event> }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
     menu_cache:Option<(hud::State,hud::Menu,f32,hud::Layer)> }
 use super::hud;
-/// Linux desktop shortcuts which the official client keeps local in local-first mode. The same
-/// fixed set decides whether a shortcut is special on Linux: any Meta/Super combo or the Meta key
-/// itself, plus the common window-manager shortcuts (normalized modifiers must match exactly).
+/// Linux desktop shortcuts which the official client keeps local in local-first mode.
 fn is_linux_system_shortcut(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod)->bool{
     use sdl2::keyboard::{Mod as M,Scancode as S};
-    let ctrl=keymod.intersects(M::LCTRLMOD|M::RCTRLMOD);
-    let alt=keymod.intersects(M::LALTMOD|M::RALTMOD);
-    let shift=keymod.intersects(M::LSHIFTMOD|M::RSHIFTMOD);
-    let meta=keymod.intersects(M::LGUIMOD|M::RGUIMOD);
-    if meta || matches!(code,S::LGui|S::RGui) {return true}
-    match code {
-        S::Tab=>(alt&&!ctrl&&!shift)||(alt&&shift&&!ctrl),
-        S::Escape=>(alt&&!ctrl&&!shift)||(ctrl&&!alt&&!shift)||(ctrl&&shift&&!alt),
-        S::F4=>alt&&!ctrl&&!shift,
-        S::PrintScreen=>!ctrl&&!alt&&!shift,
-        _=>false,
-    }
+    if matches!(code,S::LGui|S::RGui) || keymod.intersects(M::LGUIMOD|M::RGUIMOD) {return true}
+    Shortcut::from_event(code,keymod).is_some_and(shortcuts::is_official_system_chord)
 }
 fn prefer_wayland_video_driver()->bool {
     std::env::var_os("SDL_VIDEODRIVER").is_none()
@@ -75,7 +63,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,deferred_events:Vec::new()})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -122,18 +110,76 @@ impl Window {
             }
         }
     }
+    fn shortcut_routing_active(&self)->bool{
+        let st=&self.chrome.state;
+        if st.grab_keys {!st.local_shortcuts.is_empty()} else {!st.remote_shortcuts.is_empty()}
+    }
+    fn wants_keyboard_grab(&self)->bool{
+        let st=&self.chrome.state;
+        st.grab_keys||!st.remote_shortcuts.is_empty()
+    }
+    /// Apply the inhibitor state required by the active keyboard mode and load compositor
+    /// shortcuts lazily when local-first needs to replay bound shortcuts.
+    fn sync_keyboard_grab(&mut self){
+        let want=self.wants_keyboard_grab();
+        if want!=self.grab_applied {
+            self.canvas.window_mut().set_keyboard_grab(want);
+            self.events.pump_events();
+            self.grab_applied=want;
+            let routing=self.shortcut_routing_active();
+            let st=&self.chrome.state;
+            log::info!("Keyboard shortcut inhibitor active={want} routing={routing} local={} remote={}", st.local_shortcuts.len(), st.remote_shortcuts.len());
+        }
+        let st=&self.chrome.state;
+        if !st.grab_keys&&!st.remote_shortcuts.is_empty() {self.key_router.ensure_local_binds();}
+    }
     pub fn poll(&mut self,input:&mut Input)->(bool,Vec<serde_json::Value>){
         let viewport=self.viewport();
         let mut redraw=false;
-        let events=poll_events(&mut self.events);
+        let mut events=std::mem::take(&mut self.deferred_events);
+        events.extend(poll_events(&mut self.events));
+        let mut messages=Vec::new();
         let mut forward=Vec::with_capacity(events.len());
+        let mut quit=false;
+        let active=self.shortcut_routing_active();
         for event in events {
             if matches!(event,Event::ClipboardUpdate{..}|Event::Window{win_event:WindowEvent::FocusGained,..}){self.clipboard_dirty=true;}
+            if matches!(event,Event::Window{win_event:WindowEvent::FocusLost,..}){self.key_router.reset();}
             redraw|=needs_redraw(&event);
+            let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
-            if !consumed {forward.push(event);}
+            if consumed {
+                if was_key&&active {
+                    drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                    match &event {
+                        Event::KeyDown{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
+                        Event::KeyUp{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,false,input,&mut messages),
+                        _=>{}
+                    }
+                }
+                continue;
+            }
+            if was_key&&active {
+                drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                let Window{key_router,canvas,chrome,events,deferred_events,..}=&mut *self;
+                let state=&chrome.state;
+                let mut replay=|chord|replay_local_shortcut(canvas,events,deferred_events,chord);
+                match &event {
+                    Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
+                        &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
+                    Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up(*code,state.grab_keys,true,input,&mut messages,&mut replay),
+                    _=>{}
+                }
+            } else {
+                if !was_key&&active&&matches!(event,Event::MouseMotion{..}|Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..}) {
+                    drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                    self.key_router.flush_before_pointer(input,&mut messages);
+                }
+                forward.push(event);
+            }
         }
-        let result=translate_actions(forward,input,viewport,&mut self.focused,&mut self.files);
+        drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+        if active {self.key_router.flush_expired(input,&mut messages);}
         let size=self.canvas.window().size();
         if size.0>0 && size.1>0 {
             if size!=self.last_window_size {
@@ -154,7 +200,7 @@ impl Window {
             if let Err(e)=self.draw(&frame){log::warn!("Viewer redraw failed: {e}");}
             self.last_frame=Some(frame);
         }else{self.loading_frame(true);}}
-        result
+        (quit,messages)
     }
     /// Menu, hotkeys and the control tab. Returns (consumed, needs redraw).
     fn chrome_event(&mut self,event:&Event)->(bool,bool){
@@ -179,7 +225,7 @@ impl Window {
             // Local-first keeps Linux system shortcuts on the local desktop. Bound shortcuts are
             // consumed by the compositor before they reach us; also drop unbound ones so they are
             // never sent to the remote host. Key-up still passes through to release forwarded keys.
-            if !self.chrome.state.grab_keys && is_linux_system_shortcut(*code,*keymod) {return (true,false)}
+            if !self.shortcut_routing_active() && !self.chrome.state.grab_keys && is_linux_system_shortcut(*code,*keymod) {return (true,false)}
         }
         if !self.chrome.menu.open {
             return match *event {
@@ -223,35 +269,39 @@ impl Window {
     }
     /// Local effects happen here; remote ones are drained by `run` through `take_commands`.
     fn command(&mut self,command:hud::Command){
-        let st=&mut self.chrome.state;
-        match command {
-            hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
-            hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
-            hud::Command::FollowRemote(b)=>{
-                st.follow_remote=b;
-                self.resize_pending_at=None;
-                // Official Mac hosts require 原画 to keep the requested resolution; reflect the
-                // effective quality in the HUD and saved prefs instead of overriding only on wire.
-                // Before platform detection, defer the override so a later explicit quality choice
-                // made while loading is not overwritten; `set_mac` applies it in command order.
-                if b { self.follow_quality_pending=false; }
-                else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
-                else { self.follow_quality_pending=true; }
-            }, hud::Command::FollowLocalResize=>{},
-            hud::Command::Volume(v)=>st.volume=v,
-            hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
-            hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
-            hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
-            hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
-            hud::Command::GrabKeys(b)=>{st.grab_keys=b;self.canvas.window_mut().set_keyboard_grab(b);hud::save_prefs(st)},
-            hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
-            hud::Command::Fullscreen=>{
-                st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
-                let _=self.canvas.window_mut().set_fullscreen(mode);
-            },
-            hud::Command::Files=>self.files=true,
-            hud::Command::Disconnect=>{},
+        let mut resync_grab=false;
+        {
+            let st=&mut self.chrome.state;
+            match command {
+                hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
+                hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
+                hud::Command::FollowRemote(b)=>{
+                    st.follow_remote=b;
+                    self.resize_pending_at=None;
+                    // Official Mac hosts require 原画 to keep the requested resolution; reflect the
+                    // effective quality in the HUD and saved prefs instead of overriding only on wire.
+                    // Before platform detection, defer the override so a later explicit quality choice
+                    // made while loading is not overwritten; `set_mac` applies it in command order.
+                    if b { self.follow_quality_pending=false; }
+                    else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
+                    else { self.follow_quality_pending=true; }
+                }, hud::Command::FollowLocalResize=>{},
+                hud::Command::Volume(v)=>st.volume=v,
+                hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
+                hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
+                hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
+                hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
+                hud::Command::GrabKeys(b)=>{st.grab_keys=b;hud::save_prefs(st);resync_grab=true},
+                hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
+                hud::Command::Fullscreen=>{
+                    st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
+                    let _=self.canvas.window_mut().set_fullscreen(mode);
+                },
+                hud::Command::Files=>self.files=true,
+                hud::Command::Disconnect=>{},
+            }
         }
+        if resync_grab {self.sync_keyboard_grab();}
         self.chrome.commands.push(command);
     }
     pub fn take_commands(&mut self)->Vec<hud::Command>{std::mem::take(&mut self.chrome.commands)}
@@ -424,6 +474,34 @@ fn read_clipboard()->Result<Option<String>,()>{
         sdl2::sys::SDL_free(data.cast());Ok(text)
     }
 }
+/// Replay a local compositor chord while temporarily dropping the shortcuts inhibitor.
+fn replay_local_shortcut(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,deferred:&mut Vec<Event>,chord:Shortcut)->bool{
+    canvas.window_mut().set_keyboard_grab(false);
+    pump.pump_events();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let ok=shortcuts::replay_local(chord);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    canvas.window_mut().set_keyboard_grab(true);
+    pump.pump_events();
+    // While the inhibitor was off the replayed chord may come back through the focused window.
+    // Drop those synthetic key events and defer unrelated input for the next poll.
+    let mut synthetic=vec![chord.key];
+    for bit in [shortcuts::MOD_CTRL,shortcuts::MOD_ALT,shortcuts::MOD_SHIFT,shortcuts::MOD_SUPER] {
+        if chord.mods&bit!=0 {if let Some(scan)=shortcuts::modifier_scancode(bit){synthetic.push(scan);}}
+    }
+    for event in poll_events(pump) {
+        if let Event::KeyDown{scancode:Some(code),..}|Event::KeyUp{scancode:Some(code),..}=&event {
+            if synthetic.contains(code) {continue}
+        }
+        deferred.push(event);
+    }
+    ok
+}
+fn drain_forward(forward:&mut Vec<Event>,input:&mut Input,viewport:Viewport,focused:&mut bool,files:&mut bool,quit:&mut bool,messages:&mut Vec<serde_json::Value>){
+    if forward.is_empty(){return}
+    let(q,m)=translate_actions(std::mem::take(forward),input,viewport,focused,files);
+    *quit|=q;messages.extend(m);
+}
 fn translate(events:impl IntoIterator<Item=Event>,input:&mut Input,viewport:Viewport,focused:&mut bool)->(bool,Vec<serde_json::Value>){
     translate_actions(events,input,viewport,focused,&mut false)
 }
@@ -564,7 +642,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let deadline=tokio::time::sleep(std::time::Duration::from_secs(30));tokio::pin!(deadline);
     window.set_stage(crate::i18n::s("正在传输画面…","Waiting for the remote picture…"));
     if let Some(playback)=audio.as_mut(){playback.volume=window.state().volume;}
-    if window.state().grab_keys {window.canvas.window_mut().set_keyboard_grab(true);}
+    window.sync_keyboard_grab();
     let started=std::time::Instant::now();let mut seq=3_000_000u64;
     let mut last=(0u64,0u64,0u64,0u64,std::time::Instant::now());
     let mut codec_name="--";

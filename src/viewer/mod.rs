@@ -17,6 +17,7 @@ pub mod desktop;
 #[cfg(uu_gtk)] pub mod tools_ui;
 #[cfg(feature="viewer-sdl")] pub mod sdl;
 #[cfg(feature="viewer-sdl")] pub mod hud;
+#[cfg(feature="viewer-sdl")] pub mod shortcuts;
 pub mod thumbs;
 #[cfg(uu_gtk)] pub mod host;
 

@@ -111,6 +111,18 @@ impl Input {
         for button in std::mem::take(&mut self.buttons) {out.push(json!({"action":"mouse_release","button":button}));}
         out
     }
+    /// Release only physical modifier keys currently held on the remote side, leaving a
+    /// concurrently held regular key alone. Used when the local compositor handles a chord.
+    pub fn release_modifiers(&mut self)->Vec<Value> {
+        let scans: Vec<i32> = self.keys.keys().copied().filter(|s| (224..=231).contains(s)).collect();
+        let mut out=Vec::new();
+        for scan in scans {
+            if let Some(vk)=self.keys.remove(&scan) {
+                if !self.keys.values().any(|v|*v==vk) {out.push(json!({"action":"kbd_release","key":vk}));}
+            }
+        }
+        out
+    }
     pub fn heartbeat()->Value {json!({"heartbeat":"kbd_heartbeat"})}
 }
 #[cfg(test)] mod tests {
@@ -190,6 +202,13 @@ impl Input {
         assert_eq!(input.scroll(0.,1.,true).unwrap()["delta_y"],-120);
         assert_eq!(input.release_all(),vec![json!({"action":"kbd_release","key":65}),json!({"action":"mouse_release","button":1})]);
         input.set_view_only(true);input.set_follow_natural_scroll(true);assert!(input.scroll(1.,1.,true).is_none());
+    }
+    #[test] fn release_modifiers_leaves_regular_keys_held() {
+        let mut i=Input::default();
+        i.key(227,true); i.key(4,true); // Super + A
+        assert_eq!(i.release_modifiers(),vec![json!({"action":"kbd_release","key":0x5b})]);
+        assert!(i.release_modifiers().is_empty());
+        assert_eq!(i.release_all(),vec![json!({"action":"kbd_release","key":65})]);
     }
     #[test] fn mappings_encoding_and_focus() {
         for (scan,vk) in [(4,65),(29,90),(39,48),(58,112),(80,37),(224,162),(230,165),(52,222)] {assert_eq!(windows_vk(scan),Some(vk));}

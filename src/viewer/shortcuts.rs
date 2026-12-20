@@ -1,0 +1,646 @@
+//! Configurable shortcut routing for the Wayland viewer: local-first with a remote whitelist,
+//! and remote-first with a local blacklist. Chords are physical keys plus Ctrl/Alt/Shift/Super;
+//! never log chord names or key events.
+use sdl2::keyboard::{Mod, Scancode};
+use serde_json::Value;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_SHIFT: u8 = 4;
+pub const MOD_SUPER: u8 = 8;
+
+const KEYS: &[(&str, Scancode)] = &[
+    ("A", Scancode::A), ("B", Scancode::B), ("C", Scancode::C), ("D", Scancode::D),
+    ("E", Scancode::E), ("F", Scancode::F), ("G", Scancode::G), ("H", Scancode::H),
+    ("I", Scancode::I), ("J", Scancode::J), ("K", Scancode::K), ("L", Scancode::L),
+    ("M", Scancode::M), ("N", Scancode::N), ("O", Scancode::O), ("P", Scancode::P),
+    ("Q", Scancode::Q), ("R", Scancode::R), ("S", Scancode::S), ("T", Scancode::T),
+    ("U", Scancode::U), ("V", Scancode::V), ("W", Scancode::W), ("X", Scancode::X),
+    ("Y", Scancode::Y), ("Z", Scancode::Z),
+    ("0", Scancode::Num0), ("1", Scancode::Num1), ("2", Scancode::Num2),
+    ("3", Scancode::Num3), ("4", Scancode::Num4), ("5", Scancode::Num5),
+    ("6", Scancode::Num6), ("7", Scancode::Num7), ("8", Scancode::Num8),
+    ("9", Scancode::Num9),
+    ("F1", Scancode::F1), ("F2", Scancode::F2), ("F3", Scancode::F3), ("F4", Scancode::F4),
+    ("F5", Scancode::F5), ("F6", Scancode::F6), ("F7", Scancode::F7), ("F8", Scancode::F8),
+    ("F9", Scancode::F9), ("F10", Scancode::F10), ("F11", Scancode::F11), ("F12", Scancode::F12),
+    ("F13", Scancode::F13), ("F14", Scancode::F14), ("F15", Scancode::F15), ("F16", Scancode::F16),
+    ("F17", Scancode::F17), ("F18", Scancode::F18), ("F19", Scancode::F19), ("F20", Scancode::F20),
+    ("F21", Scancode::F21), ("F22", Scancode::F22), ("F23", Scancode::F23), ("F24", Scancode::F24),
+    ("Return", Scancode::Return), ("Escape", Scancode::Escape), ("Backspace", Scancode::Backspace),
+    ("Tab", Scancode::Tab), ("Space", Scancode::Space), ("Minus", Scancode::Minus),
+    ("Equals", Scancode::Equals), ("LeftBracket", Scancode::LeftBracket),
+    ("RightBracket", Scancode::RightBracket), ("Backslash", Scancode::Backslash),
+    ("Semicolon", Scancode::Semicolon), ("Apostrophe", Scancode::Apostrophe),
+    ("Grave", Scancode::Grave), ("Comma", Scancode::Comma), ("Period", Scancode::Period),
+    ("Slash", Scancode::Slash), ("CapsLock", Scancode::CapsLock),
+    ("PrintScreen", Scancode::PrintScreen), ("ScrollLock", Scancode::ScrollLock),
+    ("Pause", Scancode::Pause), ("Insert", Scancode::Insert), ("Home", Scancode::Home),
+    ("PageUp", Scancode::PageUp), ("Delete", Scancode::Delete), ("End", Scancode::End),
+    ("PageDown", Scancode::PageDown), ("Up", Scancode::Up), ("Down", Scancode::Down),
+    ("Left", Scancode::Left), ("Right", Scancode::Right),
+    ("NumLockClear", Scancode::NumLockClear), ("KpDivide", Scancode::KpDivide),
+    ("KpMultiply", Scancode::KpMultiply), ("KpMinus", Scancode::KpMinus),
+    ("KpPlus", Scancode::KpPlus), ("KpEnter", Scancode::KpEnter),
+    ("Kp0", Scancode::Kp0), ("Kp1", Scancode::Kp1), ("Kp2", Scancode::Kp2),
+    ("Kp3", Scancode::Kp3), ("Kp4", Scancode::Kp4), ("Kp5", Scancode::Kp5),
+    ("Kp6", Scancode::Kp6), ("Kp7", Scancode::Kp7), ("Kp8", Scancode::Kp8),
+    ("Kp9", Scancode::Kp9), ("KpPeriod", Scancode::KpPeriod),
+    ("Application", Scancode::Application), ("Menu", Scancode::Menu),
+    ("Mute", Scancode::Mute), ("VolumeUp", Scancode::VolumeUp),
+    ("VolumeDown", Scancode::VolumeDown), ("AudioNext", Scancode::AudioNext),
+    ("AudioPrev", Scancode::AudioPrev), ("AudioStop", Scancode::AudioStop),
+    ("AudioPlay", Scancode::AudioPlay), ("AudioMute", Scancode::AudioMute),
+    ("BrightnessDown", Scancode::BrightnessDown), ("BrightnessUp", Scancode::BrightnessUp),
+    ("Power", Scancode::Power), ("Sleep", Scancode::Sleep),
+];
+
+fn key_from_token(token: &str) -> Option<Scancode> {
+    let lower = token.trim().to_ascii_lowercase();
+    let alias = match lower.as_str() {
+        "enter" | "return" => "Return",
+        "esc" | "escape" => "Escape",
+        "bksp" => "Backspace",
+        "spacebar" => "Space",
+        "del" => "Delete",
+        "ins" => "Insert",
+        "pgup" | "prior" => "PageUp",
+        "pgdn" | "next" => "PageDown",
+        "print" | "prtsc" | "prtscr" | "sysreq" => "PrintScreen",
+        "caps" => "CapsLock",
+        "numlock" => "NumLockClear",
+        "scrolllock" => "ScrollLock",
+        "-" => "Minus",
+        "=" => "Equals",
+        "[" => "LeftBracket",
+        "]" => "RightBracket",
+        "\\" => "Backslash",
+        ";" => "Semicolon",
+        "'" => "Apostrophe",
+        "`" => "Grave",
+        "," => "Comma",
+        "." => "Period",
+        "/" => "Slash",
+        "kpadd" => "KpPlus",
+        "kpsubtract" => "KpMinus",
+        "kpmultiply" => "KpMultiply",
+        "kpdivide" => "KpDivide",
+        "kpdecimal" => "KpPeriod",
+        "compose" | "contextmenu" => "Application",
+        "xf86audiolowervolume" | "volumedown" => "VolumeDown",
+        "xf86audioraisevolume" | "volumeup" => "VolumeUp",
+        "xf86audiomute" => "Mute",
+        "xf86audionext" => "AudioNext",
+        "xf86audioprev" => "AudioPrev",
+        "xf86audioplay" | "xf86audiopause" => "AudioPlay",
+        "xf86audiostop" | "xf86audiostream" => "AudioStop",
+        "xf86monbrightnessup" => "BrightnessUp",
+        "xf86monbrightnessdown" => "BrightnessDown",
+        "xf86poweroff" => "Power",
+        "xf86sleep" => "Sleep",
+        "xf86audiomedia" => "AudioPlay",
+        _ => token.trim(),
+    };
+    KEYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(alias)).map(|(_, code)| *code)
+}
+
+fn key_label(code: Scancode) -> Option<&'static str> {
+    KEYS.iter().find(|(_, c)| *c == code).map(|(name, _)| *name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Shortcut {
+    pub mods: u8,
+    pub key: Scancode,
+}
+
+impl Shortcut {
+    pub fn parse(text: &str) -> Option<Self> {
+        let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) { return None; }
+        let mut mods = 0u8;
+        let mut key = None;
+        for part in parts {
+            let lowered = part.to_ascii_lowercase();
+            let bit = match lowered.as_str() {
+                "ctrl" | "control" | "ctl" => Some(MOD_CTRL),
+                "alt" | "option" | "opt" | "mod1" => Some(MOD_ALT),
+                "shift" => Some(MOD_SHIFT),
+                "super" | "meta" | "win" | "cmd" | "command" | "gui" | "mod4" => Some(MOD_SUPER),
+                _ => None,
+            };
+            if let Some(bit) = bit {
+                if mods & bit != 0 { return None; }
+                mods |= bit;
+            } else if key.is_some() {
+                return None;
+            } else {
+                key = Some(key_from_token(part)?);
+            }
+        }
+        let key = key?;
+        if is_modifier_scancode(key) { return None; }
+        Some(Self { mods, key })
+    }
+    pub fn from_event(code: Scancode, keymod: Mod) -> Option<Self> {
+        if is_modifier_scancode(code) { return None; }
+        Some(Self { mods: mods_from_sdl(keymod), key: code })
+    }
+    pub fn xkb_modmask(self) -> u32 {
+        let mut mask = 0;
+        if self.mods & MOD_SHIFT != 0 { mask |= 1; }
+        if self.mods & MOD_CTRL != 0 { mask |= 4; }
+        if self.mods & MOD_ALT != 0 { mask |= 8; }
+        if self.mods & MOD_SUPER != 0 { mask |= 64; }
+        mask
+    }
+    pub fn evdev_key(self) -> Option<u32> { scancode_to_evdev(self.key).map(u32::from) }
+    fn write_config(&self, out: &mut String) {
+        if self.mods & MOD_CTRL != 0 { out.push_str("Ctrl+"); }
+        if self.mods & MOD_ALT != 0 { out.push_str("Alt+"); }
+        if self.mods & MOD_SHIFT != 0 { out.push_str("Shift+"); }
+        if self.mods & MOD_SUPER != 0 { out.push_str("Super+"); }
+        out.push_str(key_label(self.key).unwrap_or("Key"));
+    }
+}
+impl fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = String::new(); self.write_config(&mut text); f.write_str(&text)
+    }
+}
+
+pub fn mods_from_sdl(keymod: Mod) -> u8 {
+    let mut mods = 0;
+    if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) { mods |= MOD_CTRL; }
+    if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) { mods |= MOD_ALT; }
+    if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) { mods |= MOD_SHIFT; }
+    if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) { mods |= MOD_SUPER; }
+    mods
+}
+pub fn is_modifier_scancode(code: Scancode) -> bool {
+    matches!(code, Scancode::LCtrl | Scancode::RCtrl | Scancode::LShift | Scancode::RShift |
+        Scancode::LAlt | Scancode::RAlt | Scancode::LGui | Scancode::RGui)
+}
+pub fn modifier_bit(code: Scancode) -> Option<u8> {
+    match code {
+        Scancode::LCtrl | Scancode::RCtrl => Some(MOD_CTRL),
+        Scancode::LAlt | Scancode::RAlt => Some(MOD_ALT),
+        Scancode::LShift | Scancode::RShift => Some(MOD_SHIFT),
+        Scancode::LGui | Scancode::RGui => Some(MOD_SUPER),
+        _ => None,
+    }
+}
+pub fn modifier_scancode(bit: u8) -> Option<Scancode> {
+    match bit {
+        MOD_CTRL => Some(Scancode::LCtrl),
+        MOD_ALT => Some(Scancode::LAlt),
+        MOD_SHIFT => Some(Scancode::LShift),
+        MOD_SUPER => Some(Scancode::LGui),
+        _ => None,
+    }
+}
+
+/// The official Linux client treats these fixed shortcuts specially in local-first mode.
+pub fn is_official_system_chord(chord: Shortcut) -> bool {
+    if chord.mods & MOD_SUPER != 0 { return true; }
+    match chord.key {
+        Scancode::Tab => chord.mods == MOD_ALT || chord.mods == (MOD_ALT | MOD_SHIFT),
+        Scancode::Escape => chord.mods == MOD_ALT || chord.mods == MOD_CTRL || chord.mods == (MOD_CTRL | MOD_SHIFT),
+        Scancode::F4 => chord.mods == MOD_ALT,
+        Scancode::PrintScreen => chord.mods == 0,
+        _ => false,
+    }
+}
+
+pub fn scancode_to_evdev(code: Scancode) -> Option<u16> {
+    Some(match code {
+        Scancode::A => 30, Scancode::B => 48, Scancode::C => 46, Scancode::D => 32,
+        Scancode::E => 18, Scancode::F => 33, Scancode::G => 34, Scancode::H => 35,
+        Scancode::I => 23, Scancode::J => 36, Scancode::K => 37, Scancode::L => 38,
+        Scancode::M => 50, Scancode::N => 49, Scancode::O => 24, Scancode::P => 25,
+        Scancode::Q => 16, Scancode::R => 19, Scancode::S => 31, Scancode::T => 20,
+        Scancode::U => 22, Scancode::V => 47, Scancode::W => 17, Scancode::X => 45,
+        Scancode::Y => 21, Scancode::Z => 44,
+        Scancode::Num1 => 2, Scancode::Num2 => 3, Scancode::Num3 => 4,
+        Scancode::Num4 => 5, Scancode::Num5 => 6, Scancode::Num6 => 7,
+        Scancode::Num7 => 8, Scancode::Num8 => 9, Scancode::Num9 => 10,
+        Scancode::Num0 => 11,
+        Scancode::Return => 28, Scancode::Escape => 1, Scancode::Backspace => 14,
+        Scancode::Tab => 15, Scancode::Space => 57, Scancode::Minus => 12,
+        Scancode::Equals => 13, Scancode::LeftBracket => 26, Scancode::RightBracket => 27,
+        Scancode::Backslash => 43, Scancode::Semicolon => 39, Scancode::Apostrophe => 40,
+        Scancode::Grave => 41, Scancode::Comma => 51, Scancode::Period => 52,
+        Scancode::Slash => 53, Scancode::CapsLock => 58, Scancode::PrintScreen => 99,
+        Scancode::ScrollLock => 70, Scancode::Pause => 119, Scancode::Insert => 110,
+        Scancode::Home => 102, Scancode::PageUp => 104, Scancode::Delete => 111,
+        Scancode::End => 107, Scancode::PageDown => 109, Scancode::Up => 103,
+        Scancode::Down => 108, Scancode::Left => 105, Scancode::Right => 106,
+        Scancode::NumLockClear => 69, Scancode::KpDivide => 98, Scancode::KpMultiply => 55,
+        Scancode::KpMinus => 74, Scancode::KpPlus => 78, Scancode::KpEnter => 96,
+        Scancode::Kp0 => 82, Scancode::Kp1 => 79, Scancode::Kp2 => 80,
+        Scancode::Kp3 => 81, Scancode::Kp4 => 75, Scancode::Kp5 => 76,
+        Scancode::Kp6 => 77, Scancode::Kp7 => 71, Scancode::Kp8 => 72,
+        Scancode::Kp9 => 73, Scancode::KpPeriod => 83,
+        Scancode::F1 => 59, Scancode::F2 => 60, Scancode::F3 => 61, Scancode::F4 => 62,
+        Scancode::F5 => 63, Scancode::F6 => 64, Scancode::F7 => 65, Scancode::F8 => 66,
+        Scancode::F9 => 67, Scancode::F10 => 68, Scancode::F11 => 87, Scancode::F12 => 88,
+        Scancode::F13 => 183, Scancode::F14 => 184, Scancode::F15 => 185, Scancode::F16 => 186,
+        Scancode::F17 => 187, Scancode::F18 => 188, Scancode::F19 => 189, Scancode::F20 => 190,
+        Scancode::F21 => 191, Scancode::F22 => 192, Scancode::F23 => 193, Scancode::F24 => 194,
+        Scancode::LCtrl => 29, Scancode::LShift => 42, Scancode::LAlt => 56, Scancode::LGui => 125,
+        Scancode::RCtrl => 97, Scancode::RShift => 54, Scancode::RAlt => 100, Scancode::RGui => 126,
+        Scancode::Application => 127, Scancode::Menu => 139,
+        Scancode::Mute | Scancode::AudioMute => 113, Scancode::VolumeDown => 114,
+        Scancode::VolumeUp => 115, Scancode::AudioNext => 163, Scancode::AudioPlay => 164,
+        Scancode::AudioPrev => 165, Scancode::AudioStop => 166, Scancode::BrightnessDown => 224,
+        Scancode::BrightnessUp => 225, Scancode::Power => 116, Scancode::Sleep => 142,
+        _ => return None,
+    })
+}
+
+pub fn parse_shortcut_list(value: &Value) -> (Vec<Shortcut>, usize) {
+    let Some(items) = value.as_array() else { return (Vec::new(), usize::from(!value.is_null())); };
+    let mut out = Vec::new();
+    let mut invalid = 0;
+    for item in items {
+        match item.as_str().and_then(Shortcut::parse) {
+            Some(shortcut) if !out.contains(&shortcut) => out.push(shortcut),
+            Some(_) => {},
+            None => invalid += 1,
+        }
+    }
+    (out, invalid)
+}
+pub fn shortcut_list_json(list: &[Shortcut]) -> Vec<String> {
+    list.iter().map(ToString::to_string).collect()
+}
+
+fn truthy(value: &Value) -> bool {
+    value.as_bool().unwrap_or_else(|| value.as_str() == Some("true"))
+}
+/// Parse `hyprctl binds -j` without logging keys. Only default/universal keyboard binds count.
+pub fn hyprland_binds_from_json(value: &Value) -> Vec<Shortcut> {
+    let Some(items) = value.as_array() else { return Vec::new(); };
+    let mut out = Vec::new();
+    for item in items {
+        if item["mouse"].as_bool().unwrap_or(false) { continue; }
+        let submap = item["submap"].as_str().unwrap_or("");
+        if !submap.is_empty() && !truthy(&item["submap_universal"]) { continue; }
+        let mask = item["modmask"].as_u64().unwrap_or(0);
+        if mask & !((1 << 0) | (1 << 2) | (1 << 3) | (1 << 6)) != 0 { continue; }
+        let mut mods = 0u8;
+        if mask & (1 << 0) != 0 { mods |= MOD_SHIFT; }
+        if mask & (1 << 2) != 0 { mods |= MOD_CTRL; }
+        if mask & (1 << 3) != 0 { mods |= MOD_ALT; }
+        if mask & (1 << 6) != 0 { mods |= MOD_SUPER; }
+        let key = item["key"].as_str().filter(|k| !k.is_empty()).and_then(key_from_token)
+            .or_else(|| {
+                let keycode = item["keycode"].as_u64()?;
+                let evdev = keycode.checked_sub(8)?;
+                KEYS.iter().find_map(|(_, code)| {
+                    (scancode_to_evdev(*code) == Some(evdev as u16)).then_some(*code)
+                })
+            });
+        let Some(key) = key else { continue; };
+        if is_modifier_scancode(key) { continue; }
+        let shortcut = Shortcut { mods, key };
+        if !out.contains(&shortcut) { out.push(shortcut); }
+    }
+    out
+}
+pub fn load_hyprland_binds() -> Vec<Shortcut> {
+    let Ok(output) = std::process::Command::new("hyprctl").args(["binds", "-j"]).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() { return Vec::new(); }
+    let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else { return Vec::new(); };
+    let binds = hyprland_binds_from_json(&value);
+    log::info!("Local compositor shortcut bindings loaded: count={}", binds.len());
+    binds
+}
+
+extern "C" {
+    fn uu_viewer_keyboard_replay(mods: u32, key: u32) -> i32;
+}
+pub fn replay_local(shortcut: Shortcut) -> bool {
+    let Some(key) = shortcut.evdev_key() else { return false; };
+    // SAFETY: the C helper only reads the plain values and dynamically loads Wayland.
+    unsafe { uu_viewer_keyboard_replay(shortcut.xkb_modmask(), key) != 0 }
+}
+
+const MOD_WAIT: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+struct HeldMod { scan: Scancode, forward: bool, used: bool }
+
+/// Keyboard chord router used while a shortcuts inhibitor is active.
+pub struct ShortcutRouter {
+    held: Vec<HeldMod>,
+    pending_since: Option<Instant>,
+    pub local_binds: Vec<Shortcut>,
+    pub binds_loaded: bool,
+}
+
+impl ShortcutRouter {
+    pub fn new() -> Self {
+        Self { held: Vec::new(), pending_since: None, local_binds: Vec::new(), binds_loaded: false }
+    }
+    pub fn reset(&mut self) {
+        self.held.clear(); self.pending_since = None;
+    }
+    pub fn ensure_local_binds(&mut self) {
+        if !self.binds_loaded {
+            self.local_binds = load_hyprland_binds();
+            self.binds_loaded = true;
+        }
+    }
+    fn mark_used(&mut self) {
+        for held in &mut self.held { held.used = true; }
+    }
+    /// Reconcile physical modifier state from the event snapshot; handles modifiers held before
+    /// focus or across chords whose keydown was consumed by the viewer UI.
+    fn sync_modifiers(&mut self, mods: u8, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        for bit in [MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_SUPER] {
+            let want = mods & bit != 0;
+            let mut found = false;
+            let mut i = 0;
+            while i < self.held.len() {
+                if modifier_bit(self.held[i].scan) == Some(bit) {
+                    if want { found = true; i += 1; }
+                    else {
+                        let held = self.held.remove(i);
+                        if held.forward { if let Some(m) = input.key(held.scan as i32, false) { out.push(m); } }
+                    }
+                } else { i += 1; }
+            }
+            if want && !found {
+                if let Some(scan) = modifier_scancode(bit) {
+                    self.held.push(HeldMod { scan, forward: false, used: true });
+                }
+            }
+        }
+    }
+    fn flush_held(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        for held in &mut self.held {
+            if !held.forward {
+                if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
+                held.forward = true;
+                held.used = true;
+            }
+        }
+        self.pending_since = None;
+    }
+    fn flush_unused(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        let mut flushed = false;
+        for held in &mut self.held {
+            if !held.forward && !held.used {
+                if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
+                held.forward = true;
+                held.used = true;
+                flushed = true;
+            }
+        }
+        if flushed || self.held.iter().all(|h| h.forward || h.used) { self.pending_since = None; }
+    }
+    pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        if self.pending_since.is_some_and(|t| Instant::now().duration_since(t) >= MOD_WAIT) {
+            self.flush_unused(input, out);
+        }
+    }
+    pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        self.flush_unused(input, out);
+    }
+    pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        out.extend(input.release_modifiers());
+        for held in &mut self.held { held.forward = false; held.used = true; }
+        self.pending_since = None;
+    }
+    pub fn should_replay_local(&self, chord: Shortcut, remote_first: bool,
+                              local_list: &[Shortcut], remote_list: &[Shortcut]) -> bool {
+        if remote_first {
+            local_list.contains(&chord)
+        } else {
+            !remote_list.contains(&chord) &&
+                (is_official_system_chord(chord) || self.local_binds.contains(&chord))
+        }
+    }
+    pub fn handle_key_down(&mut self, code: Scancode, keymod: Mod, repeat: bool, remote_first: bool,
+                           local_list: &[Shortcut], remote_list: &[Shortcut],
+                           input: &mut super::input::Input, out: &mut Vec<Value>,
+                           replay: &mut dyn FnMut(Shortcut) -> bool) {
+        if is_modifier_scancode(code) {
+            if repeat { return; }
+            if !self.held.iter().any(|h| h.scan == code) {
+                self.held.push(HeldMod { scan: code, forward: false, used: false });
+                if self.pending_since.is_none() { self.pending_since = Some(Instant::now()); }
+            }
+            return;
+        }
+        if repeat { return; }
+        let Some(chord) = Shortcut::from_event(code, keymod) else { return; };
+        self.sync_modifiers(chord.mods, input, out);
+        if self.should_replay_local(chord, remote_first, local_list, remote_list) {
+            self.mark_used();
+            self.cancel_modifiers(input, out);
+            let ok = replay(chord);
+            log::debug!("Local shortcut replay: ok={}", ok);
+        } else {
+            self.mark_used();
+            self.flush_held(input, out);
+            if let Some(message) = input.key(code as i32, true) { out.push(message); }
+        }
+    }
+    pub fn handle_key_up(&mut self, code: Scancode, remote_first: bool, allow_tap: bool,
+                         input: &mut super::input::Input, out: &mut Vec<Value>,
+                         replay: &mut dyn FnMut(Shortcut) -> bool) {
+        if is_modifier_scancode(code) {
+            let Some(index) = self.held.iter().position(|h| h.scan == code) else { return; };
+            let held = self.held.remove(index);
+            if held.forward {
+                if let Some(message) = input.key(code as i32, false) { out.push(message); }
+            } else if !held.used && allow_tap && self.held.is_empty() && !remote_first &&
+                matches!(code, Scancode::LGui | Scancode::RGui) {
+                let ok = replay(Shortcut { mods: 0, key: code });
+                log::debug!("Local modifier replay: ok={}", ok);
+            }
+            if self.held.iter().all(|h| h.forward || h.used) { self.pending_since = None; }
+            return;
+        }
+        if let Some(message) = input.key(code as i32, false) { out.push(message); }
+    }
+    pub fn on_consumed_key(&mut self, code: Scancode, down: bool, input: &mut super::input::Input,
+                           out: &mut Vec<Value>) {
+        if down {
+            self.cancel_modifiers(input, out);
+        } else {
+            let mut replay = |_| false;
+            self.handle_key_up(code, true, false, input, out, &mut replay);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(s: &str) -> Shortcut { Shortcut::parse(s).unwrap() }
+    #[test] fn parses_aliases_and_formats_canonically() {
+        assert_eq!(parse("super+tab"), Shortcut { mods: MOD_SUPER, key: Scancode::Tab });
+        assert_eq!(parse("Ctrl + alt + t"), Shortcut { mods: MOD_CTRL | MOD_ALT, key: Scancode::T });
+        assert_eq!(parse("Cmd+F4"), Shortcut { mods: MOD_SUPER, key: Scancode::F4 });
+        assert_eq!(parse("PrintScreen"), Shortcut { mods: 0, key: Scancode::PrintScreen });
+        assert_eq!(parse("super+tab").to_string(), "Super+Tab");
+        assert_eq!(parse("Shift+Ctrl+minus").to_string(), "Ctrl+Shift+Minus");
+        assert!(Shortcut::parse("Super").is_none());
+        assert!(Shortcut::parse("Super+").is_none());
+        assert!(Shortcut::parse("Super+Foo").is_none());
+        assert!(Shortcut::parse("Ctrl+A+B").is_none());
+    }
+    #[test] fn official_system_shortcuts_match_the_linux_list() {
+        for text in ["Super+A", "Super+Tab", "Alt+Tab", "Alt+Shift+Tab", "Alt+Esc", "Alt+F4",
+                     "Ctrl+Esc", "Ctrl+Shift+Esc", "PrintScreen"] {
+            assert!(is_official_system_chord(parse(text)), "{text}");
+        }
+        for text in ["Ctrl+A", "Alt+A", "Ctrl+Shift+Tab", "Ctrl+Alt+Delete", "Shift+PrintScreen",
+                     "Alt+Ctrl+F4", "Ctrl+Alt+T"] {
+            assert!(!is_official_system_chord(parse(text)), "{text}");
+        }
+    }
+    #[test] fn maps_supported_keys_to_evdev() {
+        assert_eq!(scancode_to_evdev(Scancode::A), Some(30));
+        assert_eq!(scancode_to_evdev(Scancode::Tab), Some(15));
+        assert_eq!(scancode_to_evdev(Scancode::F4), Some(62));
+        assert_eq!(scancode_to_evdev(Scancode::LGui), Some(125));
+        assert_eq!(scancode_to_evdev(Scancode::VolumeUp), Some(115));
+    }
+    #[test] fn parses_hyprland_binds_and_skips_mouse_submaps_and_unknown() {
+        let value: Value = serde_json::from_str(r#"[
+          {"modmask":64,"key":"TAB","keycode":0,"mouse":false,"submap":"","submap_universal":"false"},
+          {"modmask":68,"key":"F","keycode":0,"mouse":false,"submap":"","submap_universal":"false"},
+          {"modmask":64,"key":"Tab","keycode":0,"mouse":true,"submap":"","submap_universal":"false"},
+          {"modmask":64,"key":"Tab","keycode":0,"mouse":false,"submap":"resize","submap_universal":"false"},
+          {"modmask":64,"key":"","keycode":10,"mouse":false,"submap":"","submap_universal":"false"},
+          {"modmask":2,"key":"Tab","keycode":0,"mouse":false,"submap":"","submap_universal":"false"},
+          {"modmask":64,"key":"XF86AudioRaiseVolume","keycode":0,"mouse":false,"submap":"","submap_universal":"false"}
+        ]"#).unwrap();
+        let binds = hyprland_binds_from_json(&value);
+        assert_eq!(binds.len(), 4);
+        assert!(binds.contains(&Shortcut { mods: MOD_SUPER, key: Scancode::Tab }));
+        assert!(binds.contains(&Shortcut { mods: MOD_SUPER | MOD_CTRL, key: Scancode::F }));
+        assert!(binds.contains(&Shortcut { mods: MOD_SUPER, key: Scancode::Num1 }));
+        assert!(binds.contains(&Shortcut { mods: MOD_SUPER, key: Scancode::VolumeUp }));
+    }
+    #[test] fn parses_lists_and_reports_invalid_counts() {
+        let value = serde_json::json!(["Super+Tab", "bad", "super+tab", "Ctrl+Alt+T"]);
+        let (list, invalid) = parse_shortcut_list(&value);
+        assert_eq!(list, vec![parse("Super+Tab"), parse("Ctrl+Alt+T")]);
+        assert_eq!(invalid, 1);
+        assert_eq!(shortcut_list_json(&list), vec!["Super+Tab", "Ctrl+Alt+T"]);
+    }
+    fn key_event(code: Scancode, mods: Mod) -> (Scancode, Mod) { (code, mods) }
+    #[test] fn remote_first_blacklist_replays_local_and_sends_the_rest() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let local = vec![parse("Super+F")];
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            let (code, mods) = key_event(Scancode::LGui, Mod::LGUIMOD);
+            router.handle_key_down(code, mods, false, true, &local, &[], &mut input, &mut out, &mut replay);
+            assert!(out.is_empty(), "modifier stays buffered before chord decision: {out:?}");
+            let (code, mods) = key_event(Scancode::F, Mod::LGUIMOD);
+            router.handle_key_down(code, mods, false, true, &local, &[], &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty(), "blacklisted chord is local: {out:?}");
+        assert_eq!(replayed, vec![parse("Super+F")]);
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            let (code, mods) = key_event(Scancode::Space, Mod::LGUIMOD);
+            router.handle_key_down(code, mods, false, true, &local, &[], &mut input, &mut out, &mut replay);
+        }
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0x5b}), json!({"action":"kbd_press","key":0x20})]);
+        assert_eq!(replayed.len(), 1);
+    }
+    #[test] fn local_first_whitelist_forwards_remote_and_replays_other_system_shortcuts() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let remote = vec![parse("Super+Tab")];
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Tab, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+        }
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0x5b}), json!({"action":"kbd_press","key":0x09})]);
+        out.clear(); input.release_all();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::F, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![parse("Super+F")]);
+    }
+    #[test] fn remote_chord_buffers_then_forwards_modifiers_and_releases() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &[], &[], &mut input, &mut out, &mut replay);
+            assert!(out.is_empty());
+            router.handle_key_down(Scancode::Tab, Mod::LGUIMOD, false, true, &[], &[], &mut input, &mut out, &mut replay);
+            assert_eq!(out, vec![json!({"action":"kbd_press","key":0x5b}), json!({"action":"kbd_press","key":0x09})]);
+            out.clear();
+            router.handle_key_up(Scancode::Tab, true, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut replay);
+        }
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0x09}), json!({"action":"kbd_release","key":0x5b})]);
+        assert!(replayed.is_empty());
+    }
+    #[test] fn consumed_key_drops_buffered_modifiers_and_keeps_tracking() {
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::LAlt, Mod::LCTRLMOD | Mod::LALTMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        assert!(out.is_empty());
+        router.on_consumed_key(Scancode::K, true, &mut input, &mut out);
+        assert!(out.is_empty());
+        router.handle_key_down(Scancode::C, Mod::LCTRLMOD | Mod::LALTMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![
+            serde_json::json!({"action":"kbd_press","key":0xa2}),
+            serde_json::json!({"action":"kbd_press","key":0xa4}),
+            serde_json::json!({"action":"kbd_press","key":0x43}),
+        ]);
+    }
+    #[test] fn local_first_meta_tap_replays_modifier_when_not_forwarded() {
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &[], &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
+    }
+    #[test] fn local_first_official_chord_is_local_even_if_unbound() {
+        let router = ShortcutRouter::new();
+        let remote = vec![parse("Super+Tab")];
+        assert!(router.should_replay_local(parse("Super+F"), false, &[], &remote));
+        assert!(!router.should_replay_local(parse("Super+Tab"), false, &[], &remote));
+        assert!(!router.should_replay_local(parse("Ctrl+C"), false, &[], &remote));
+        assert!(router.should_replay_local(parse("Ctrl+Alt+T"), true, &[parse("Ctrl+Alt+T")], &[]));
+    }
+}
