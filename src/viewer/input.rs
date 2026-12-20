@@ -66,7 +66,7 @@ impl Viewport {
     }
 }
 #[derive(Default)]
-pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<i32,i32>, buttons:BTreeSet<i32> }
+pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<i32,i32>, buttons:BTreeSet<i32>, generation:u64 }
 pub fn view_only(argument:Option<&str>,environment:Option<&str>)->Result<bool,String> {
     match argument {None=>Ok(environment==Some("1")),Some("--view-only")=>Ok(true),_=>Err("Expected --view-only".into())}
 }
@@ -105,7 +105,9 @@ impl Input {
         if dx==0&&dy==0 {return None}
         Some(json!({"action":"mouse_scroll","delta_x":dx,"delta_y":dy}))
     }
+    pub fn generation(&self)->u64 {self.generation}
     pub fn release_all(&mut self)->Vec<Value> {
+        self.generation=self.generation.wrapping_add(1);
         let mut out=Vec::new();
         for key in std::mem::take(&mut self.keys).into_values().collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
         for button in std::mem::take(&mut self.buttons) {out.push(json!({"action":"mouse_release","button":button}));}

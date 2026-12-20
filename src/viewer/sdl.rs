@@ -3,7 +3,9 @@ use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum
 #[derive(Debug)] enum Command { Files, Type }
 pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
-    pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, deferred_events:Vec<Event> }
+    pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
+    deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
+struct ReplayJob { chord:Shortcut, result:std::sync::mpsc::Receiver<bool> }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
@@ -63,7 +65,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,deferred_events:Vec::new()})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,deferred_events:Vec::new(),replay_job:None})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -118,6 +120,13 @@ impl Window {
         let st=&self.chrome.state;
         st.grab_keys||!st.remote_shortcuts.is_empty()
     }
+    fn sync_routing_state(&mut self){
+        let active=self.shortcut_routing_active();
+        if active!=self.routing_active {
+            self.routing_active=active;
+            self.key_router.reset();
+        }
+    }
     /// Apply the inhibitor state required by the active keyboard mode and load compositor
     /// shortcuts lazily when local-first needs to replay bound shortcuts.
     fn sync_keyboard_grab(&mut self){
@@ -130,10 +139,39 @@ impl Window {
             let st=&self.chrome.state;
             log::info!("Keyboard shortcut inhibitor active={want} routing={routing} local={} remote={}", st.local_shortcuts.len(), st.remote_shortcuts.len());
         }
-        let st=&self.chrome.state;
-        if !st.grab_keys&&!st.remote_shortcuts.is_empty() {self.key_router.ensure_local_binds();}
+        let ensure={let st=&self.chrome.state;!st.grab_keys&&!st.remote_shortcuts.is_empty()};
+        if ensure {self.key_router.ensure_local_binds();}
+        self.sync_routing_state();
+    }
+    fn finish_replay(&mut self){
+        let Some(job)=self.replay_job.take() else {return};
+        match job.result.try_recv() {
+            Ok(ok)=>{
+                self.canvas.window_mut().set_keyboard_grab(true);
+                self.events.pump_events();
+                let mut synthetic=vec![job.chord.key];
+                for bit in [shortcuts::MOD_CTRL,shortcuts::MOD_ALT,shortcuts::MOD_SHIFT,shortcuts::MOD_SUPER] {
+                    if job.chord.mods&bit!=0 {if let Some(scan)=shortcuts::modifier_scancode(bit){synthetic.push(scan);}}
+                }
+                for event in poll_events(&mut self.events) {
+                    if let Event::KeyDown{scancode:Some(code),..}=&event {
+                        if synthetic.contains(code) {continue}
+                    }
+                    self.deferred_events.push(event);
+                }
+                log::debug!("Local shortcut replay: ok={ok}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty)=>self.replay_job=Some(job),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
+                self.canvas.window_mut().set_keyboard_grab(true);
+                self.events.pump_events();
+                log::debug!("Local shortcut replay: ok=false");
+            }
+        }
     }
     pub fn poll(&mut self,input:&mut Input)->(bool,Vec<serde_json::Value>){
+        self.finish_replay();
+        if self.replay_job.is_some() {return (false,Vec::new())}
         let viewport=self.viewport();
         let mut redraw=false;
         let mut events=std::mem::take(&mut self.deferred_events);
@@ -141,13 +179,14 @@ impl Window {
         let mut messages=Vec::new();
         let mut forward=Vec::with_capacity(events.len());
         let mut quit=false;
-        let active=self.shortcut_routing_active();
-        for event in events {
+        let mut remaining=events.into_iter();
+        while let Some(event)=remaining.next() {
             if matches!(event,Event::ClipboardUpdate{..}|Event::Window{win_event:WindowEvent::FocusGained,..}){self.clipboard_dirty=true;}
             if matches!(event,Event::Window{win_event:WindowEvent::FocusLost,..}){self.key_router.reset();}
             redraw|=needs_redraw(&event);
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
+            let active=self.routing_active;
             if consumed {
                 let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
                     if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD|sdl2::keyboard::Mod::RCTRLMOD)
@@ -165,25 +204,31 @@ impl Window {
             }
             if was_key&&active {
                 drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-                let Window{key_router,canvas,chrome,events,deferred_events,..}=&mut *self;
-                let state=&chrome.state;
-                let mut replay=|chord|replay_local_shortcut(canvas,events,deferred_events,chord);
-                match &event {
-                    Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
-                        &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
-                    Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up(*code,state.grab_keys,true,input,&mut messages,&mut replay),
-                    _=>{}
+                {
+                    let Window{key_router,canvas,chrome,events,replay_job,..}=&mut *self;
+                    let state=&chrome.state;
+                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord);
+                    match &event {
+                        Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
+                            &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
+                        Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up(*code,state.grab_keys,true,input,&mut messages,&mut replay),
+                        _=>{}
+                    }
+                }
+                if self.replay_job.is_some() {
+                    self.deferred_events.extend(remaining.by_ref());
+                    break;
                 }
             } else {
                 if !was_key&&active&&matches!(event,Event::MouseMotion{..}|Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..}) {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-                    self.key_router.flush_before_pointer(input,&mut messages);
+                    self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
                 }
                 forward.push(event);
             }
         }
         drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-        if active {self.key_router.flush_expired(input,&mut messages);}
+        if self.routing_active {self.key_router.flush_expired(input,&mut messages,self.chrome.state.grab_keys);}
         let size=self.canvas.window().size();
         if size.0>0 && size.1>0 {
             if size!=self.last_window_size {
@@ -479,28 +524,20 @@ fn read_clipboard()->Result<Option<String>,()>{
         sdl2::sys::SDL_free(data.cast());Ok(text)
     }
 }
-/// Replay a local compositor chord while temporarily dropping the shortcuts inhibitor.
-fn replay_local_shortcut(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,deferred:&mut Vec<Event>,chord:Shortcut)->bool{
+/// Start replaying a local compositor chord on a worker thread: the run loop keeps ticking
+/// (sending input heartbeats) while the inhibitor is temporarily dropped.
+fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,
+                      job:&mut Option<ReplayJob>,chord:Shortcut)->bool{
     canvas.window_mut().set_keyboard_grab(false);
     pump.pump_events();
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    let ok=shortcuts::replay_local(chord);
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    canvas.window_mut().set_keyboard_grab(true);
-    pump.pump_events();
-    // While the inhibitor was off the replayed chord may come back through the focused window.
-    // Drop those synthetic key events and defer unrelated input for the next poll.
-    let mut synthetic=vec![chord.key];
-    for bit in [shortcuts::MOD_CTRL,shortcuts::MOD_ALT,shortcuts::MOD_SHIFT,shortcuts::MOD_SUPER] {
-        if chord.mods&bit!=0 {if let Some(scan)=shortcuts::modifier_scancode(bit){synthetic.push(scan);}}
-    }
-    for event in poll_events(pump) {
-        if let Event::KeyDown{scancode:Some(code),..}=&event {
-            if synthetic.contains(code) {continue}
-        }
-        deferred.push(event);
-    }
-    ok
+    let (tx,rx)=std::sync::mpsc::channel();
+    std::thread::spawn(move||{
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let ok=shortcuts::replay_local(chord);
+        let _=tx.send(ok);
+    });
+    *job=Some(ReplayJob{chord,result:rx});
+    true
 }
 fn drain_forward(forward:&mut Vec<Event>,input:&mut Input,viewport:Viewport,focused:&mut bool,files:&mut bool,quit:&mut bool,messages:&mut Vec<serde_json::Value>){
     if forward.is_empty(){return}

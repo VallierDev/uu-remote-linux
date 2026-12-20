@@ -349,16 +349,25 @@ pub struct ShortcutRouter {
     held: Vec<HeldMod>,
     pending_since: Option<Instant>,
     tap_mods: Vec<Scancode>,
+    input_generation: u64,
     pub local_binds: Vec<Shortcut>,
     pub binds_loaded: bool,
 }
 
 impl ShortcutRouter {
     pub fn new() -> Self {
-        Self { held: Vec::new(), pending_since: None, tap_mods: Vec::new(), local_binds: Vec::new(), binds_loaded: false }
+        Self { held: Vec::new(), pending_since: None, tap_mods: Vec::new(), input_generation: 0,
+            local_binds: Vec::new(), binds_loaded: false }
     }
     pub fn reset(&mut self) {
         self.held.clear(); self.pending_since = None; self.tap_mods.clear();
+    }
+    fn reconcile_input(&mut self, input: &super::input::Input) {
+        let generation = input.generation();
+        if generation != self.input_generation {
+            self.input_generation = generation;
+            for held in &mut self.held { held.forward = false; }
+        }
     }
     pub fn ensure_local_binds(&mut self) {
         if !self.binds_loaded {
@@ -404,10 +413,10 @@ impl ShortcutRouter {
         }
         self.pending_since = None;
     }
-    fn flush_unused(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+    fn flush_unused(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, skip_super: bool) {
         let mut flushed = false;
         for held in &mut self.held {
-            if !held.forward && !held.used {
+            if !held.forward && !held.used && !(skip_super && modifier_bit(held.scan) == Some(MOD_SUPER)) {
                 if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
                 held.forward = true;
                 held.used = true;
@@ -416,15 +425,19 @@ impl ShortcutRouter {
         }
         if flushed || self.held.iter().all(|h| h.forward || h.used) { self.pending_since = None; }
     }
-    pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+    pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
+        self.reconcile_input(input);
+        if !remote_first { return; }
         if self.pending_since.is_some_and(|t| Instant::now().duration_since(t) >= MOD_WAIT) {
-            self.flush_unused(input, out);
+            self.flush_unused(input, out, false);
         }
     }
-    pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
-        self.flush_unused(input, out);
+    pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
+        self.reconcile_input(input);
+        self.flush_unused(input, out, !remote_first);
     }
     pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
+        self.reconcile_input(input);
         out.extend(input.release_modifiers());
         for held in &mut self.held { held.forward = false; held.used = true; }
         self.pending_since = None;
@@ -443,6 +456,7 @@ impl ShortcutRouter {
                            local_list: &[Shortcut], remote_list: &[Shortcut],
                            input: &mut super::input::Input, out: &mut Vec<Value>,
                            replay: &mut dyn FnMut(Shortcut) -> bool) {
+        self.reconcile_input(input);
         if is_modifier_scancode(code) {
             if repeat { return; }
             if !self.held.iter().any(|h| h.scan == code) {
@@ -468,6 +482,7 @@ impl ShortcutRouter {
     pub fn handle_key_up(&mut self, code: Scancode, remote_first: bool, allow_tap: bool,
                          input: &mut super::input::Input, out: &mut Vec<Value>,
                          replay: &mut dyn FnMut(Shortcut) -> bool) {
+        self.reconcile_input(input);
         if is_modifier_scancode(code) {
             let Some(index) = self.held.iter().position(|h| h.scan == code) else {
                 // A modifier may have been forwarded before exception routing became active.
@@ -490,9 +505,11 @@ impl ShortcutRouter {
                         let ok = replay(Shortcut { mods: 0, key: taps[0] });
                         log::debug!("Local modifier replay: ok={}", ok);
                     } else {
-                        for scan in taps {
-                            if let Some(message) = input.key(scan as i32, true) { out.push(message); }
-                            if let Some(message) = input.key(scan as i32, false) { out.push(message); }
+                        for scan in &taps {
+                            if let Some(message) = input.key(*scan as i32, true) { out.push(message); }
+                        }
+                        for scan in taps.iter().rev() {
+                            if let Some(message) = input.key(*scan as i32, false) { out.push(message); }
                         }
                     }
                 }
@@ -690,6 +707,51 @@ mod tests {
         let mut out = Vec::new();
         router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
         assert_eq!(out, vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+    }
+    #[test] fn released_input_state_is_reconciled_before_next_chord() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::C, Mod::LCTRLMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2}), json!({"action":"kbd_press","key":0x43})]);
+        out.clear();
+        let _ = input.release_all();
+        router.handle_key_down(Scancode::C, Mod::LCTRLMOD, false, true, &[], &[], &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2}), json!({"action":"kbd_press","key":0x43})]);
+    }
+    #[test] fn modifier_only_chord_preserves_overlap_in_remote_first() {
+        use serde_json::json;
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_down(Scancode::LShift, Mod::LALTMOD | Mod::LSHIFTMOD, false, true, &[parse("Super+F")], &[], &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa4}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa4}),
+        ]);
+    }
+    #[test] fn local_first_timeout_keeps_super_pending() {
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &[], &mut input, &mut out, &mut |_| true);
+        router.pending_since = Some(Instant::now() - Duration::from_secs(1));
+        router.flush_expired(&mut input, &mut out, false);
+        assert!(out.is_empty());
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
     }
     #[test] fn local_first_official_chord_is_local_even_if_unbound() {
         let router = ShortcutRouter::new();
