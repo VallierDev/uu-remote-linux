@@ -513,6 +513,7 @@ pub struct LocalBind {
     pub mods: u8,
     pub trigger: BindTrigger,
     pub release: bool,
+    pub repeat: bool,
     pub submap: String,
     pub universal: bool,
     pub target_submap: Option<String>,
@@ -536,6 +537,7 @@ pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
         let submap = normalize_hyprland_submap(item["submap"].as_str().unwrap_or(""));
         let universal = truthy(&item["submap_universal"]);
         let release = truthy(&item["release"]);
+        let repeat = truthy(&item["repeat"]);
         let catch_all = truthy(&item["catch_all"]);
         let target_submap = item["dispatcher"].as_str()
             .filter(|d| d.trim().eq_ignore_ascii_case("submap"))
@@ -569,9 +571,10 @@ pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
         if let Some(existing) = out.iter_mut().find(|b| {
             b.mods == mods && b.trigger == trigger && b.release == release && b.submap == submap && b.universal == universal
         }) {
+            existing.repeat |= repeat;
             if target_submap.is_some() { existing.target_submap = target_submap; }
         } else {
-            out.push(LocalBind { mods, trigger, release, submap, universal, target_submap });
+            out.push(LocalBind { mods, trigger, release, repeat, submap, universal, target_submap });
         }
     }
     out
@@ -675,10 +678,19 @@ const MOD_WAIT: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy)]
 struct HeldMod { scan: Scancode, forward: bool, used: bool, since: Instant }
 
+#[derive(Clone)]
+struct PendingReleaseKey {
+    scan: Scancode,
+    mods: u8,
+    replay_chord: Shortcut,
+    target_submap: Option<String>,
+}
+
 /// Keyboard chord router used while a shortcuts inhibitor is active.
 pub struct ShortcutRouter {
     held: Vec<HeldMod>,
     tap_mods: Vec<Scancode>,
+    pending_release: Vec<PendingReleaseKey>,
     input_generation: u64,
     pub local_binds: Vec<LocalBind>,
     pub active_submap: String,
@@ -689,7 +701,7 @@ pub struct ShortcutRouter {
 
 impl ShortcutRouter {
     pub fn new() -> Self {
-        Self { held: Vec::new(), tap_mods: Vec::new(), input_generation: 0,
+        Self { held: Vec::new(), tap_mods: Vec::new(), pending_release: Vec::new(), input_generation: 0,
             local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false,
             hyprland_live: false, keymap: active_keycode_for_scancode }
     }
@@ -697,7 +709,7 @@ impl ShortcutRouter {
         self.keymap = keymap;
     }
     pub fn reset(&mut self) {
-        self.held.clear(); self.tap_mods.clear();
+        self.held.clear(); self.tap_mods.clear(); self.pending_release.clear();
     }
     fn reconcile_input(&mut self, input: &super::input::Input) {
         let generation = input.generation();
@@ -754,21 +766,40 @@ impl ShortcutRouter {
             _ => None,
         }
     }
-    fn resolve_local_bind(&self, chord: Shortcut) -> Option<(Shortcut, Option<String>)> {
-        for want_release in [false, true] {
-            if let Some(found) = self.local_binds.iter().find_map(|b| {
-                (!matches!(b.trigger, BindTrigger::CatchAll) && b.release == want_release)
-                    .then(|| self.bind_matches_chord(b, chord).map(|c| (c, b.target_submap.clone())))
-                    .flatten()
-            }) {
-                return Some(found);
+    fn resolve_exact_local_bind(&self, chord: Shortcut, release: bool)
+        -> Option<(Shortcut, Option<String>, bool)>
+    {
+        let mut matched: Option<(Shortcut, Option<String>, bool)> = None;
+        for b in &self.local_binds {
+            if b.release != release || matches!(b.trigger, BindTrigger::CatchAll) { continue; }
+            if let Some(replay_chord) = self.bind_matches_chord(b, chord) {
+                if let Some(prev) = &mut matched {
+                    prev.2 |= b.repeat;
+                    if prev.1.is_none() && b.target_submap.is_some() {
+                        prev.1 = b.target_submap.clone();
+                    }
+                } else {
+                    matched = Some((replay_chord, b.target_submap.clone(), b.repeat));
+                }
             }
         }
+        matched
+    }
+    fn resolve_catchall_local_bind(&self, chord: Shortcut, release: bool)
+        -> Option<(Shortcut, Option<String>, bool)>
+    {
         self.local_binds.iter().find_map(|b| {
-            (matches!(b.trigger, BindTrigger::CatchAll) && !b.release)
-                .then(|| self.bind_matches_chord(b, chord).map(|c| (c, b.target_submap.clone())))
+            (b.release == release && matches!(b.trigger, BindTrigger::CatchAll))
+                .then(|| self.bind_matches_chord(b, chord).map(|c| (c, b.target_submap.clone(), b.repeat)))
                 .flatten()
         })
+    }
+    fn resolve_local_bind(&self, chord: Shortcut) -> Option<(Shortcut, Option<String>)> {
+        self.resolve_exact_local_bind(chord, false)
+            .or_else(|| self.resolve_exact_local_bind(chord, true))
+            .or_else(|| self.resolve_catchall_local_bind(chord, false))
+            .or_else(|| self.resolve_catchall_local_bind(chord, true))
+            .map(|(c, target, _)| (c, target))
     }
     pub fn matches_local_bind(&self, chord: Shortcut) -> bool {
         self.resolve_local_bind(chord).is_some()
@@ -821,13 +852,10 @@ impl ShortcutRouter {
         })
     }
     fn has_pending_local_modifier_bind(&self) -> bool {
-        let mut scans: Vec<Scancode> = self.held.iter().filter(|h| !h.used).map(|h| h.scan).collect();
-        if scans.is_empty() { return false; }
+        if self.held.is_empty() || self.held.iter().any(|h| h.used) { return false; }
+        let mut scans: Vec<Scancode> = self.held.iter().map(|h| h.scan).collect();
         for &s in &self.tap_mods {
             if !scans.contains(&s) { scans.push(s); }
-        }
-        for h in &self.held {
-            if h.used && !scans.contains(&h.scan) { scans.push(h.scan); }
         }
         self.find_modifier_group_bind(&scans).is_some()
     }
@@ -881,7 +909,7 @@ impl ShortcutRouter {
         }
     }
     fn flush_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>,
-                       remote_first: bool, only_unused: bool, skip_super: bool) {
+                       remote_first: bool, only_unused: bool, skip_super: bool, mark_used: bool) {
         let taps = std::mem::take(&mut self.tap_mods);
         for pass in 0..2 {
             for held in &mut self.held {
@@ -890,7 +918,7 @@ impl ShortcutRouter {
                 if pass == 0 && taps.contains(&held.scan) { continue; }
                 if let Some(message) = input.key(held.scan as i32, true) { out.push(message); }
                 held.forward = true;
-                held.used = true;
+                if mark_used { held.used = true; }
             }
             if pass == 0 {
                 self.emit_remote_taps(&taps, remote_first, false, input, out);
@@ -911,7 +939,7 @@ impl ShortcutRouter {
             .filter(|h| !h.forward && !h.used && !(skip_super && modifier_bit(h.scan) == Some(MOD_SUPER)))
             .all(|h| { has_pending = true; now.duration_since(h.since) >= MOD_WAIT });
         if has_pending && all_expired {
-            self.flush_modifiers(input, out, remote_first, true, skip_super);
+            self.flush_modifiers(input, out, remote_first, true, skip_super, false);
         }
     }
     pub fn needs_pointer_flush(&self, input: &super::input::Input, remote_first: bool) -> bool {
@@ -924,7 +952,7 @@ impl ShortcutRouter {
     }
     pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         self.reconcile_input(input);
-        self.flush_modifiers(input, out, remote_first, false, !remote_first);
+        self.flush_modifiers(input, out, remote_first, false, !remote_first, true);
     }
     pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
         self.reconcile_input(input);
@@ -950,9 +978,9 @@ impl ShortcutRouter {
             if repeat { return; }
             if !self.held.iter().any(|h| h.scan == code) {
                 if !self.tap_mods.is_empty() {
-                    self.flush_modifiers(input, out, remote_first, false, !remote_first);
+                    self.flush_modifiers(input, out, remote_first, false, !remote_first, true);
                 }
-                if !remote_first {
+                if !remote_first && !self.held.iter().any(|h| h.used) {
                     self.refresh_active_submap_fast();
                     let pair_flag = match code {
                         Scancode::LCtrl => Mod::RCTRLMOD, Scancode::RCtrl => Mod::LCTRLMOD,
@@ -981,36 +1009,91 @@ impl ShortcutRouter {
         let Some(chord) = Shortcut::from_event(code, keymod) else { return; };
         if !remote_first { self.refresh_active_submap_fast(); }
         if repeat {
-            if self.should_replay_local(chord, remote_first, local_list, remote_list) {
-                let (replay_chord, target) = if remote_first {
-                    (chord, None)
+            if self.pending_release.iter().any(|p| p.scan == code) {
+                return;
+            }
+            if remote_first {
+                if local_list.contains(&chord) {
+                    if self.binds_loaded { self.refresh_active_submap_fast(); }
+                    let repeatable = self.resolve_exact_local_bind(chord, false)
+                        .map_or(true, |(_, _, rep)| rep);
+                    if repeatable {
+                        self.cancel_modifiers(input, out);
+                        let ok = replay(chord);
+                        log::debug!("Local shortcut repeat replay: ok={}", ok);
+                    }
+                }
+            } else if !remote_list.contains(&chord) {
+                let resolved = if let Some(exact_press) = self.resolve_exact_local_bind(chord, false) {
+                    Some(exact_press)
+                } else if self.resolve_exact_local_bind(chord, true).is_some() {
+                    None
                 } else {
-                    self.resolve_local_bind(chord).unwrap_or((chord, None))
+                    self.resolve_catchall_local_bind(chord, false)
                 };
-                self.cancel_modifiers(input, out);
-                let ok = replay(replay_chord);
-                if ok { if let Some(target) = target { self.active_submap = target; } }
-                log::debug!("Local shortcut repeat replay: ok={}", ok);
+                if let Some((replay_chord, target, true)) = resolved {
+                    self.cancel_modifiers(input, out);
+                    let ok = replay(replay_chord);
+                    if ok { if let Some(target) = target { self.active_submap = target; } }
+                    log::debug!("Local shortcut repeat replay: ok={}", ok);
+                }
             }
             return;
         }
+        self.pending_release.retain(|p| p.scan != code);
         self.sync_modifiers(keymod, input, out);
-        if self.should_replay_local(chord, remote_first, local_list, remote_list) {
-            let (replay_chord, target) = if remote_first {
-                (chord, None)
+        if remote_first {
+            if local_list.contains(&chord) {
+                self.mark_used();
+                self.cancel_modifiers(input, out);
+                let ok = replay(chord);
+                log::debug!("Local shortcut replay: ok={}", ok);
+                return;
+            }
+        } else if !remote_list.contains(&chord) {
+            let press_bind = self.resolve_exact_local_bind(chord, false);
+            let release_bind = if press_bind.is_none() {
+                self.resolve_exact_local_bind(chord, true)
             } else {
-                self.resolve_local_bind(chord).unwrap_or((chord, None))
+                None
             };
-            self.mark_used();
-            self.cancel_modifiers(input, out);
-            let ok = replay(replay_chord);
-            if ok { if let Some(target) = target { self.active_submap = target; } }
-            log::debug!("Local shortcut replay: ok={}", ok);
-        } else {
-            self.flush_modifiers(input, out, remote_first, false, false);
-            self.mark_used();
-            if let Some(message) = input.key(code as i32, true) { out.push(message); }
+            let catchall_press = if press_bind.is_none() && release_bind.is_none() {
+                self.resolve_catchall_local_bind(chord, false)
+            } else {
+                None
+            };
+            let catchall_release = if press_bind.is_none() && release_bind.is_none() && catchall_press.is_none() {
+                self.resolve_catchall_local_bind(chord, true)
+            } else {
+                None
+            };
+            if let Some((replay_chord, target, _)) = press_bind.or(catchall_press) {
+                self.mark_used();
+                self.cancel_modifiers(input, out);
+                let ok = replay(replay_chord);
+                if ok { if let Some(target) = target { self.active_submap = target; } }
+                log::debug!("Local shortcut replay: ok={}", ok);
+                return;
+            }
+            if let Some((replay_chord, target, _)) = release_bind.or(catchall_release) {
+                self.mark_used();
+                self.cancel_modifiers(input, out);
+                self.pending_release.push(PendingReleaseKey {
+                    scan: code, mods: chord.mods, replay_chord, target_submap: target,
+                });
+                return;
+            }
+            if is_official_system_chord(chord) {
+                self.mark_used();
+                self.cancel_modifiers(input, out);
+                let ok = replay(chord);
+                log::debug!("Local shortcut replay: ok={}", ok);
+                return;
+            }
         }
+        self.flush_modifiers(input, out, remote_first, false, false, true);
+        self.mark_used();
+        if let Some(message) = input.key(code as i32, true) { out.push(message); }
     }
     pub fn handle_key_up(&mut self, code: Scancode, remote_first: bool, allow_tap: bool,
                          input: &mut super::input::Input, out: &mut Vec<Value>,
@@ -1024,7 +1107,7 @@ impl ShortcutRouter {
             };
             let held = self.held.remove(index);
             if held.forward {
-                if !remote_first && allow_tap {
+                if !remote_first && allow_tap && !held.used && !self.held.iter().any(|h| h.used) {
                     let mut group = vec![code];
                     for h in &self.held { group.push(h.scan); }
                     for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
@@ -1040,7 +1123,7 @@ impl ShortcutRouter {
                 let super_active = modifier_bit(code) == Some(MOD_SUPER);
                 if allow_tap {
                     if remote_first || (!super_active && !self.held.iter().any(|h| modifier_bit(h.scan) == Some(MOD_SUPER))) {
-                        self.flush_modifiers(input, out, remote_first, true, !remote_first);
+                        self.flush_modifiers(input, out, remote_first, true, !remote_first, true);
                     } else {
                         let taps = std::mem::take(&mut self.tap_mods);
                         self.emit_remote_taps(&taps, remote_first, super_active, input, out);
@@ -1053,7 +1136,7 @@ impl ShortcutRouter {
                 }
                 if let Some(message) = input.key(code as i32, false) { out.push(message); }
             } else if !held.used {
-                if !remote_first && allow_tap {
+                if !remote_first && allow_tap && !self.held.iter().any(|h| h.used) {
                     let mut group = vec![code];
                     for h in &self.held { group.push(h.scan); }
                     for &s in &self.tap_mods { if !group.contains(&s) { group.push(s); } }
@@ -1096,13 +1179,27 @@ impl ShortcutRouter {
             }
             return;
         }
+        if let Some(index) = self.pending_release.iter().position(|p| p.scan == code) {
+            let pending = self.pending_release.remove(index);
+            if allow_tap && !remote_first && self.held_mod_bits() == pending.mods {
+                self.refresh_active_submap_fast();
+                self.mark_used();
+                self.cancel_modifiers(input, out);
+                let ok = replay(pending.replay_chord);
+                if ok { if let Some(target) = pending.target_submap { self.active_submap = target; } }
+                log::debug!("Local release shortcut replay: ok={}", ok);
+            }
+            return;
+        }
         if let Some(message) = input.key(code as i32, false) { out.push(message); }
     }
     pub fn on_consumed_key(&mut self, code: Scancode, down: bool, input: &mut super::input::Input,
                            out: &mut Vec<Value>) {
         if down {
+            self.pending_release.clear();
             self.cancel_modifiers(input, out);
         } else {
+            self.pending_release.retain(|p| p.scan != code);
             let mut replay = |_| false;
             self.handle_key_up(code, true, false, input, out, &mut replay);
         }
@@ -1583,7 +1680,7 @@ mod tests {
         use serde_json::json;
         let binds_json: Value = serde_json::from_str(r#"[
           {"modmask":64,"key":"R","keycode":0,"mouse":false,"submap":"","submap_universal":false,"dispatcher":"submap","arg":"resize"},
-          {"modmask":0,"key":"right","keycode":0,"mouse":false,"submap":"resize","submap_universal":false,"dispatcher":"resizeactive","arg":"10 0"},
+          {"modmask":0,"key":"right","keycode":0,"repeat":true,"mouse":false,"submap":"resize","submap_universal":false,"dispatcher":"resizeactive","arg":"10 0"},
           {"modmask":0,"key":"escape","keycode":0,"mouse":false,"submap":"resize","submap_universal":false,"dispatcher":"submap","arg":"reset"},
           {"modmask":0,"key":"XF86AudioRaiseVolume","keycode":0,"mouse":false,"submap":"","submap_universal":true,"dispatcher":"exec","arg":"vol"}
         ]"#).unwrap();
@@ -1801,5 +1898,100 @@ mod tests {
             json!({"action":"kbd_press","key":0xa0}),
             json!({"action":"kbd_press","key":0x43}),
         ]);
+    }
+    #[test] fn whitelisted_remote_chord_suppresses_local_modifier_release_bind() {
+        use serde_json::json;
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":64,"key":"Super_L","keycode":0,"release":true,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&binds_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Tab, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Tab, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(replayed.is_empty(), "whitelisted Super+Tab must not trigger Super_L release bind: {replayed:?}");
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x5b}),
+            json!({"action":"kbd_press","key":0x09}),
+            json!({"action":"kbd_release","key":0x09}),
+            json!({"action":"kbd_release","key":0x5b}),
+        ]);
+        // A standalone Super_L tap afterwards still triggers the local Super_L release bind.
+        out.clear();
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
+    }
+    #[test] fn release_only_and_non_repeating_local_binds_follow_compositor_flags() {
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":64,"key":"F","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":0,"key":"XF86AudioRaiseVolume","keycode":0,"release":false,"repeat":true,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":64,"key":"P","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":8,"key":"Z","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&binds_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        // Non-repeating `bind = SUPER, F` replays once on initial press and ignores repeats.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::F, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::F, Mod::LGUIMOD, true, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::F, Mod::LGUIMOD, true, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::F, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![parse("Super+F")]);
+        replayed.clear();
+        // Repeatable `binde = , XF86AudioRaiseVolume` replays on initial press and repeats.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::VolumeUp, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::VolumeUp, Mod::NOMOD, true, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::VolumeUp, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![parse("VolumeUp"), parse("VolumeUp")]);
+        replayed.clear();
+        // Release-only `bindr = SUPER, P` and `bindr = ALT, Z` stay pending while held (even across repeats
+        // and MOD_WAIT) and replay only upon physical key-up.
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::P, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::P, Mod::LGUIMOD, true, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty(), "release-only Super+P must not replay on keydown");
+        router.handle_key_up(Scancode::P, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert_eq!(replayed, vec![parse("Super+P")]);
+        router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![parse("Super+P")]);
+        replayed.clear();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::Z, Mod::LALTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, false);
+        assert!(out.is_empty());
+        assert!(replayed.is_empty());
+        router.handle_key_up(Scancode::Z, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert_eq!(replayed, vec![parse("Alt+Z")]);
+        router.handle_key_up(Scancode::LAlt, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![parse("Alt+Z")]);
     }
 }
