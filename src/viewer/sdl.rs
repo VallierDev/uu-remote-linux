@@ -239,12 +239,28 @@ impl Window {
         let mut quit=false;
         let mut remaining=events.into_iter();
         while let Some(event)=remaining.next() {
-            self.update_phys_mods(&event);
             if matches!(event,Event::ClipboardUpdate{..}|Event::Window{win_event:WindowEvent::FocusGained,..}){self.clipboard_dirty=true;}
-            if matches!(event,Event::Window{win_event:WindowEvent::FocusGained,..}){self.key_router.refresh_active_submap_fast();}
-            if matches!(event,Event::Window{win_event:WindowEvent::FocusLost,..}){self.key_router.reset();}
             redraw|=needs_redraw(&event);
+            match &event {
+                Event::Window{win_event:WindowEvent::FocusLost,..}=>{
+                    drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                    self.focused=false;
+                    self.phys_mods=sdl2::keyboard::Mod::NOMOD;
+                    self.key_router.reset();
+                    messages.extend(input.release_all());
+                    continue;
+                }
+                Event::Window{win_event:WindowEvent::FocusGained,..}=>{
+                    drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                    self.focused=true;
+                    self.key_router.refresh_active_submap_fast();
+                    continue;
+                }
+                _=>{}
+            }
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
+            if !self.focused && was_key {continue;}
+            self.update_phys_mods(&event);
             let was_active=self.routing_active;
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
             self.key_router.set_suppress_remote(self.chrome.menu.open);
@@ -256,6 +272,7 @@ impl Window {
                 let activated=!was_active&&self.routing_active;
                 if (was_key&&active)||activated||files_chord {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                    if quit || !self.focused {continue;}
                     if self.routing_active && (activated || matches!(event,Event::KeyDown{..})) {
                         self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
                     }
@@ -271,6 +288,7 @@ impl Window {
             }
             if was_key&&active {
                 drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
+                if quit || !self.focused {continue;}
                 {
                     let Window{key_router,canvas,chrome,events,replay_job,..}=&mut *self;
                     let state=&chrome.state;
@@ -290,9 +308,11 @@ impl Window {
             } else {
                 let pointer_flush=matches!(event,Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..})
                     || matches!(event,Event::MouseMotion{..})&&input.pointer_held();
-                if !was_key&&active&&pointer_flush&&self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
+                if self.focused&&!was_key&&active&&pointer_flush&&self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
-                    self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
+                    if self.focused && !quit {
+                        self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
+                    }
                 }
                 forward.push(event);
             }
@@ -1752,6 +1772,57 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         assert!(window.replay_job.is_none());
         assert!(msgs.is_empty(),"{msgs:?}");
         assert!(!window.chrome.menu.open);
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn focus_lost_suppresses_routed_keys_and_local_replays_until_focus_returns(){
+        if std::env::var_os("UU_VIEWER_FOCUS_GATE_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::focus_lost_suppresses_routed_keys_and_local_replays_until_focus_returns","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_FOCUS_GATE_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::W),keymod:M::NOMOD,repeat:false},
+            Event::Window{timestamp:2,window_id:id,win_event:WindowEvent::FocusLost},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:4,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:5,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:7,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(!window.focused);
+        assert!(window.replay_job.is_none());
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+        ]);
+        for e in [
+            Event::Window{timestamp:8,window_id:id,win_event:WindowEvent::FocusGained},
+            Event::KeyDown{timestamp:9,window_id:id,keycode:None,scancode:Some(S::B),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:10,window_id:id,keycode:None,scancode:Some(S::B),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.focused);
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x42}),
+            json!({"action":"kbd_release","key":0x42}),
+        ]);
     }
 }
 

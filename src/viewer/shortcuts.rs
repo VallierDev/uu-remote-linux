@@ -1513,6 +1513,9 @@ impl ShortcutRouter {
             }
             return;
         }
+        if remote_first && allow_tap && input.key_held(code as i32) {
+            self.flush_modifiers(input, out, true, true, false, false);
+        }
         if let Some(message) = input.key(code as i32, false) { out.push(message); }
     }
     pub fn on_consumed_key(&mut self, code: Scancode, down: bool, input: &mut super::input::Input,
@@ -2702,5 +2705,38 @@ mod tests {
         router.handle_key_up_op(Scancode::LCtrl, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
         assert!(ops.is_empty());
         assert!(out.is_empty());
+    }
+    #[test] fn releasing_remote_key_flushes_buffered_modifier_to_preserve_overlap() {
+        use serde_json::json;
+        let local = [parse("Super+F")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        // Remote-first: W↓, Shift↓, W↑, Shift↑ within MOD_WAIT preserves W+Shift overlap.
+        router.handle_key_down(Scancode::W, Mod::NOMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::LShift, Mod::LSHIFTMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::W, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LShift, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0x57}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        // Already-used local shortcut modifier under a held remote key must not leak when W releases.
+        out.clear();
+        router.handle_key_down(Scancode::W, Mod::NOMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::F, Mod::LGUIMOD, false, true, &local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::F, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::W, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LGui, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert_eq!(replayed, vec![parse("Super+F")]);
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+        ]);
     }
 }
