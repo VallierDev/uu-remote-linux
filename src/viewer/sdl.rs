@@ -463,8 +463,15 @@ fn follow_local_fields(mac:bool, quality:u64, screens:Option<&super::rtc::Screen
     } else {
         // Other hosts keep accepting the window size directly. In particular the project's X11
         // host advertises only the resized desktop after a mode change, so selecting from that
-        // shrinking inventory would prevent the window from ever growing back.
-        vec![(5,w),(6,h),(10,2),(16,w),(17,h)]
+        // shrinking inventory would prevent the window from ever growing back. Still name the
+        // advertised current screen: without field 4 a live Wayland host interprets screen 0
+        // and a plain resize would switch back to a replugged connector 0.
+        let mut f=vec![(5,w),(6,h),(10,2),(16,w),(17,h)];
+        if let Some(id)=screens.and_then(|src|u32::try_from(src.current_id).ok()
+            .filter(|id|src.screens.iter().any(|s|s.id==*id))) {
+            f.push((4,u64::from(id)));
+        }
+        f
     };
     if mac {
         // 原画 keeps the requested resolution; 自动/HD caps the Mac stream back to 1080p/1440p.
@@ -1200,6 +1207,8 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
     fn non_mac_hosts_keep_direct_window_size_requests() {
         let src=screen_sources();
         let f=follow_local_fields(false,5,Some(&src),1696,1200);
-        assert_eq!(f,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200)]);
+        assert_eq!(f,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(4,7)]);
+        let none=follow_local_fields(false,5,None,1696,1200);
+        assert_eq!(none,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200)]);
     }
 }
