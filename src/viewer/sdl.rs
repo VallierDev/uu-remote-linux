@@ -19,7 +19,8 @@ impl Window {
         // Prefer native Wayland in Wayland sessions. When DISPLAY is also set SDL may pick X11 /
         // XWayland, where XGrabKeyboard cannot inhibit compositor Super shortcuts (Super+Tab,
         // Super alone); the Wayland shortcuts-inhibit protocol is required for keyboard grab.
-        if prefer_wayland_video_driver(){ std::env::set_var("SDL_VIDEODRIVER","wayland"); }
+        let prefer_wayland=prefer_wayland_video_driver();
+        if prefer_wayland { std::env::set_var("SDL_VIDEODRIVER","wayland"); }
         // SDL's default nearest-neighbour scaling makes remote text uneven whenever the window size
         // differs from the stream; filter instead. Set before the renderer/textures exist.
         sdl2::hint::set_with_priority("SDL_RENDER_SCALE_QUALITY","linear",&sdl2::hint::Hint::Default);
@@ -28,7 +29,18 @@ impl Window {
         // animations, opaque black where shadows were. Default priority keeps the env override.
         sdl2::hint::set_with_priority("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR","0",&sdl2::hint::Hint::Default);
         #[cfg(uu_gtk)] cairo_decorations();
-        let sdl=sdl2::init()?;let video=sdl.video()?;
+        let sdl=sdl2::init()?;
+        let video=match sdl.video() {
+            Ok(video)=>video,
+            Err(first) if prefer_wayland=>{
+                // WAYLAND_DISPLAY may be stale or SDL may lack the Wayland driver; keep the old
+                // automatic/X11 fallback instead of failing the whole connection.
+                log::warn!("Wayland SDL video init failed, falling back to automatic driver: {first}");
+                std::env::remove_var("SDL_VIDEODRIVER");
+                sdl.video().map_err(|e|{ log::warn!("SDL video fallback failed: {e}"); e })?
+            },
+            Err(e)=>return Err(e),
+        };
         let name=super::device_label(std::env::var("UU_VIEWER_DEVICE_NAME").ok().as_deref()).to_owned();
         let window=video.window(&format!("{name} · {}",crate::i18n::s("UU 远程 Linux 控制端","UU Remote Linux viewer")),1280,720).position_centered().resizable().build().map_err(|_|"Window creation failed")?;
         let mut canvas=window.into_canvas().build().map_err(|_|"Renderer creation failed")?;
