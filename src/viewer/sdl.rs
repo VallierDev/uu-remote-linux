@@ -5,8 +5,8 @@ pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
-struct ReplayJob { chord:Shortcut, stage:ReplayStage }
-enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<bool>) }
+struct ReplayJob { chord:Shortcut, prev_submap:String, stage:ReplayStage }
+enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
@@ -144,17 +144,16 @@ impl Window {
         if ensure {self.key_router.ensure_local_binds();}
         self.sync_routing_state();
     }
-    fn finish_injected_replay(&mut self,chord:Shortcut,ok:bool){
+    fn finish_injected_replay(&mut self,chord:Shortcut,prev_submap:String,ok:bool,submap:Option<String>){
+        if let Some(submap)=submap {self.key_router.set_active_submap(submap);}
+        else if !ok {self.key_router.set_active_submap(prev_submap);}
         let want=self.wants_keyboard_grab();
         self.canvas.window_mut().set_keyboard_grab(want);
         self.grab_applied=want;
         self.events.pump_events();
-        for event in poll_events(&mut self.events) {
-            if let Event::KeyDown{scancode:Some(code),keymod,..}=&event {
-                if shortcuts::is_replay_generated_key(chord,*code,*keymod) {continue}
-            }
-            self.deferred_events.push(event);
-        }
+        let events=poll_events(&mut self.events);
+        if ok {self.deferred_events.extend(filter_replay_events(chord,events));}
+        else {self.deferred_events.extend(events);}
         log::debug!("Local shortcut replay: ok={ok}");
     }
     /// Advance a replay worker. During the pre-injection wait the inhibitor is already off, so
@@ -171,9 +170,11 @@ impl Window {
             ReplayStage::Wait(_)=>{
                 let (tx,rx)=std::sync::mpsc::channel();
                 let chord=job.chord;
+                let query_submap=self.key_router.tracks_hyprland_submap();
                 std::thread::spawn(move||{
                     let ok=shortcuts::replay_local(chord);
-                    let _=tx.send(ok);
+                    let submap=query_submap.then(shortcuts::query_hyprland_submap).flatten();
+                    let _=tx.send((ok,submap));
                 });
                 job.stage=ReplayStage::Inject(rx);
                 self.replay_job=Some(job);
@@ -181,14 +182,14 @@ impl Window {
             }
             ReplayStage::Inject(rx)=>{
                 match rx.try_recv() {
-                    Ok(ok)=>{self.finish_injected_replay(job.chord,ok);false}
+                    Ok((ok,submap))=>{self.finish_injected_replay(job.chord,job.prev_submap,ok,submap);false}
                     Err(std::sync::mpsc::TryRecvError::Empty)=>{
                         job.stage=ReplayStage::Inject(rx);
                         self.replay_job=Some(job);
                         true
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
-                        self.finish_injected_replay(job.chord,false);
+                        self.finish_injected_replay(job.chord,job.prev_submap,false,None);
                         false
                     }
                 }
@@ -207,6 +208,7 @@ impl Window {
         let mut remaining=events.into_iter();
         while let Some(event)=remaining.next() {
             if matches!(event,Event::ClipboardUpdate{..}|Event::Window{win_event:WindowEvent::FocusGained,..}){self.clipboard_dirty=true;}
+            if matches!(event,Event::Window{win_event:WindowEvent::FocusGained,..}){self.key_router.refresh_active_submap_fast();}
             if matches!(event,Event::Window{win_event:WindowEvent::FocusLost,..}){self.key_router.reset();}
             redraw|=needs_redraw(&event);
             let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
@@ -233,7 +235,8 @@ impl Window {
                 {
                     let Window{key_router,canvas,chrome,events,replay_job,..}=&mut *self;
                     let state=&chrome.state;
-                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord);
+                    let prev_submap=key_router.active_submap.clone();
+                    let mut replay=|chord|start_local_replay(canvas,events,replay_job,chord,prev_submap.clone());
                     match &event {
                         Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down(*code,*keymod,*repeat,state.grab_keys,
                             &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
@@ -248,7 +251,7 @@ impl Window {
             } else {
                 let pointer_flush=matches!(event,Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..})
                     || matches!(event,Event::MouseMotion{..})&&input.pointer_held();
-                if !was_key&&active&&pointer_flush {
+                if !was_key&&active&&pointer_flush&&self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
                     drain_forward(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages);
                     self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
                 }
@@ -555,16 +558,46 @@ fn read_clipboard()->Result<Option<String>,()>{
 /// Start replaying a local compositor chord on a worker thread: the run loop keeps ticking
 /// (sending input heartbeats) while the inhibitor is temporarily dropped.
 fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,
-                      job:&mut Option<ReplayJob>,chord:Shortcut)->bool{
+                      job:&mut Option<ReplayJob>,chord:Shortcut,prev_submap:String)->bool{
     canvas.window_mut().set_keyboard_grab(false);
     pump.pump_events();
-    *job=Some(ReplayJob{chord,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
+    *job=Some(ReplayJob{chord,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
     true
+}
+fn filter_replay_events(chord:Shortcut,events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    let mut consumed_down=Vec::with_capacity(5);
+    let mut consumed_up=Vec::with_capacity(5);
+    let mut kept=Vec::new();
+    for event in events {
+        match &event {
+            Event::KeyDown{scancode:Some(code),keymod,..}
+                if !consumed_down.contains(code) && shortcuts::is_replay_generated_key(chord,*code,*keymod)=>{
+                    consumed_down.push(*code);
+                    continue;
+                }
+            Event::KeyUp{scancode:Some(code),..}
+                if !consumed_up.contains(code) && shortcuts::is_replay_generated_keyup(chord,*code)=>{
+                    consumed_up.push(*code);
+                    continue;
+                }
+            _=>{}
+        }
+        kept.push(event);
+    }
+    kept
+}
+fn is_motion_message(m:&serde_json::Value)->bool{
+    m.get("action").and_then(serde_json::Value::as_str)==Some("mouse_move_absolute")
+}
+fn push_coalesced_message(messages:&mut Vec<serde_json::Value>,m:serde_json::Value){
+    if is_motion_message(&m) && messages.last().is_some_and(is_motion_message) {messages.pop();}
+    messages.push(m);
 }
 fn drain_forward(forward:&mut Vec<Event>,input:&mut Input,viewport:Viewport,focused:&mut bool,files:&mut bool,quit:&mut bool,messages:&mut Vec<serde_json::Value>){
     if forward.is_empty(){return}
     let(q,m)=translate_actions(std::mem::take(forward),input,viewport,focused,files);
-    *quit|=q;messages.extend(m);
+    *quit|=q;
+    for msg in m {push_coalesced_message(messages,msg);}
 }
 fn translate(events:impl IntoIterator<Item=Event>,input:&mut Input,viewport:Viewport,focused:&mut bool)->(bool,Vec<serde_json::Value>){
     translate_actions(events,input,viewport,focused,&mut false)
@@ -601,9 +634,7 @@ fn translate_actions(events:impl IntoIterator<Item=Event>,input:&mut Input,viewp
             };if let Some(m)=message{
                 // Several motions in one poll: only the newest position matters. Sending each one
                 // queues a drag behind itself on a slow (relayed) path; clicks keep their order.
-                let motion=|m:&serde_json::Value|m.get("action").and_then(serde_json::Value::as_str)==Some("mouse_move_absolute");
-                if motion(&m) && messages.last().is_some_and(motion) {messages.pop();}
-                messages.push(m);
+                push_coalesced_message(&mut messages,m);
             }
         } (quit,messages)
 }
@@ -1388,6 +1419,66 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             let _=std::fs::remove_dir_all(&dir);
             std::env::remove_var("UU_CONFIG");
         }
+    }
+    #[test] fn filter_replay_events_drops_synthetic_keyups_and_keeps_physical_ctrl_for_click(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let chord=Shortcut::parse("Ctrl+F").unwrap();
+        let mut input=Input::new(false);
+        let mut router=ShortcutRouter::new();
+        let local=[chord];
+        let mut out=Vec::new();
+        router.handle_key_down(S::LCtrl,M::LCTRLMOD,false,true,&local,&[],&mut input,&mut out,&mut |_|true);
+        router.handle_key_down(S::F,M::LCTRLMOD,false,true,&local,&[],&mut input,&mut out,&mut |_|true);
+        assert!(out.is_empty());
+        // The virtual keyboard emits LCtrl down, F down/up, LCtrl up while physical LCtrl stays held;
+        // also ensure a physical RCtrl release in the same batch is preserved.
+        let synthetic=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:true},
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let remaining=filter_replay_events(chord,synthetic);
+        assert_eq!(remaining.len(),1,"only non-injected RCtrl release should remain: {remaining:?}");
+        assert!(router.needs_pointer_flush(&input,true));
+        router.flush_before_pointer(&mut input,&mut out,true);
+        assert_eq!(out,vec![json!({"action":"kbd_press","key":0xa2})]);
+        assert!(!router.needs_pointer_flush(&input,true));
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn active_drag_coalesces_motions_with_exception_routing_enabled(){
+        if std::env::var_os("UU_VIEWER_DRAG_COALESCE_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::active_drag_coalesces_motions_with_exception_routing_enabled","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_DRAG_COALESCE_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=true;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        assert!(input.button(1,true).is_some());
+        assert!(input.pointer_held());
+        for (x,y) in [(100,100),(200,200),(300,300)] {
+            window._sdl.event().unwrap().push_event(Event::MouseMotion{
+                timestamp:0,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x,y,xrel:10,yrel:10
+            }).unwrap();
+        }
+        let (_,messages)=window.poll(&mut input);
+        assert_eq!(messages.len(),1,"three drag motions should coalesce into one: {messages:?}");
+        assert_eq!(messages[0]["action"],"mouse_move_absolute");
+        let v=window.viewport();
+        let expected_x=((300.-v.x)/v.width).clamp(0.,1.);
+        assert!((messages[0]["abs_x"].as_f64().unwrap()-expected_x).abs()<0.01,"{messages:?}");
     }
 }
 

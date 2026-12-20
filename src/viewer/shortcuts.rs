@@ -66,16 +66,16 @@ fn key_from_token(token: &str) -> Option<Scancode> {
         "spacebar" => "Space",
         "del" => "Delete",
         "ins" => "Insert",
-        "pgup" | "prior" => "PageUp",
-        "pgdn" | "next" => "PageDown",
-        "print" | "prtsc" | "prtscr" | "sysreq" => "PrintScreen",
-        "caps" => "CapsLock",
-        "numlock" => "NumLockClear",
-        "scrolllock" => "ScrollLock",
+        "caps" | "caps_lock" => "CapsLock",
+        "numlock" | "num_lock" => "NumLockClear",
+        "scrolllock" | "scroll_lock" => "ScrollLock",
+        "pgup" | "prior" | "page_up" => "PageUp",
+        "pgdn" | "next" | "page_down" => "PageDown",
+        "print" | "prtsc" | "prtscr" | "sysreq" | "sys_req" => "PrintScreen",
         "-" => "Minus",
-        "=" => "Equals",
-        "[" => "LeftBracket",
-        "]" => "RightBracket",
+        "=" | "equal" => "Equals",
+        "[" | "bracketleft" => "LeftBracket",
+        "]" | "bracketright" => "RightBracket",
         "\\" => "Backslash",
         ";" => "Semicolon",
         "'" => "Apostrophe",
@@ -83,11 +83,22 @@ fn key_from_token(token: &str) -> Option<Scancode> {
         "," => "Comma",
         "." => "Period",
         "/" => "Slash",
-        "kpadd" => "KpPlus",
-        "kpsubtract" => "KpMinus",
-        "kpmultiply" => "KpMultiply",
-        "kpdivide" => "KpDivide",
-        "kpdecimal" => "KpPeriod",
+        "kp_enter" => "KpEnter",
+        "kpadd" | "kp_add" | "kp_plus" => "KpPlus",
+        "kpsubtract" | "kp_subtract" | "kp_minus" => "KpMinus",
+        "kpmultiply" | "kp_multiply" => "KpMultiply",
+        "kpdivide" | "kp_divide" => "KpDivide",
+        "kpdecimal" | "kp_decimal" | "kp_period" => "KpPeriod",
+        "kp_0" | "kp_insert" => "Kp0",
+        "kp_1" | "kp_end" => "Kp1",
+        "kp_2" | "kp_down" => "Kp2",
+        "kp_3" | "kp_next" | "kp_page_down" => "Kp3",
+        "kp_4" | "kp_left" => "Kp4",
+        "kp_5" | "kp_begin" => "Kp5",
+        "kp_6" | "kp_right" => "Kp6",
+        "kp_7" | "kp_home" => "Kp7",
+        "kp_8" | "kp_up" => "Kp8",
+        "kp_9" | "kp_prior" | "kp_page_up" => "Kp9",
         "compose" | "contextmenu" => "Application",
         "xf86audiolowervolume" | "volumedown" => "VolumeDown",
         "xf86audioraisevolume" | "volumeup" => "VolumeUp",
@@ -275,6 +286,16 @@ pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> 
     false
 }
 
+/// Whether a queued keyup matches one of the keys released by our virtual-keyboard replay.
+pub fn is_replay_generated_keyup(chord: Shortcut, code: Scancode) -> bool {
+    if code == chord.key { return true; }
+    if let Some(bit) = modifier_bit(code) {
+        return chord.mods & bit != 0 &&
+            matches!(code, Scancode::LCtrl | Scancode::LAlt | Scancode::LShift | Scancode::LGui);
+    }
+    false
+}
+
 /// Build a local replay chord from a modifier-only tap group (e.g. standalone Super or Super+Shift).
 fn modifier_tap_shortcut(taps: &[Scancode]) -> Option<Shortcut> {
     let key = taps.iter().copied()
@@ -309,43 +330,130 @@ pub fn shortcut_list_json(list: &[Shortcut]) -> Vec<String> {
 fn truthy(value: &Value) -> bool {
     value.as_bool().unwrap_or_else(|| value.as_str() == Some("true"))
 }
-/// Parse `hyprctl binds -j` without logging keys. Only default/universal keyboard binds count.
-pub fn hyprland_binds_from_json(value: &Value) -> Vec<Shortcut> {
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LocalBind {
+    pub shortcut: Option<Shortcut>,
+    pub catch_all: bool,
+    pub submap: String,
+    pub universal: bool,
+    pub target_submap: Option<String>,
+}
+
+pub fn normalize_hyprland_submap(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "default" || trimmed == "reset" {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Parse `hyprctl binds -j` without logging keys, preserving per-submap bindings and transitions.
+pub fn parse_hyprland_binds(value: &Value) -> Vec<LocalBind> {
     let Some(items) = value.as_array() else { return Vec::new(); };
-    let mut out = Vec::new();
+    let mut out: Vec<LocalBind> = Vec::new();
     for item in items {
-        if item["mouse"].as_bool().unwrap_or(false) { continue; }
-        let submap = item["submap"].as_str().unwrap_or("");
-        if !submap.is_empty() && !truthy(&item["submap_universal"]) { continue; }
-        let mask = item["modmask"].as_u64().unwrap_or(0);
-        if mask & !((1 << 0) | (1 << 2) | (1 << 3) | (1 << 6)) != 0 { continue; }
-        let mut mods = 0u8;
-        if mask & (1 << 0) != 0 { mods |= MOD_SHIFT; }
-        if mask & (1 << 2) != 0 { mods |= MOD_CTRL; }
-        if mask & (1 << 3) != 0 { mods |= MOD_ALT; }
-        if mask & (1 << 6) != 0 { mods |= MOD_SUPER; }
-        let key = item["key"].as_str().filter(|k| !k.is_empty()).and_then(key_from_token)
-            .or_else(|| {
-                let keycode = item["keycode"].as_u64()?;
-                let evdev = keycode.checked_sub(8)?;
-                KEYS.iter().find_map(|(_, code)| {
-                    (scancode_to_evdev(*code) == Some(evdev as u16)).then_some(*code)
-                })
-            });
-        let Some(key) = key else { continue; };
-        if is_modifier_scancode(key) { continue; }
-        let shortcut = Shortcut { mods, key };
-        if !out.contains(&shortcut) { out.push(shortcut); }
+        if truthy(&item["mouse"]) { continue; }
+        let submap = normalize_hyprland_submap(item["submap"].as_str().unwrap_or(""));
+        let universal = truthy(&item["submap_universal"]);
+        let catch_all = truthy(&item["catch_all"]);
+        let target_submap = item["dispatcher"].as_str()
+            .filter(|d| d.trim().eq_ignore_ascii_case("submap"))
+            .map(|_| normalize_hyprland_submap(item["arg"].as_str().unwrap_or("")));
+        let shortcut = if catch_all {
+            None
+        } else {
+            let mask = item["modmask"].as_u64().unwrap_or(0);
+            if mask & !((1 << 0) | (1 << 2) | (1 << 3) | (1 << 6)) != 0 { continue; }
+            let mut mods = 0u8;
+            if mask & (1 << 0) != 0 { mods |= MOD_SHIFT; }
+            if mask & (1 << 2) != 0 { mods |= MOD_CTRL; }
+            if mask & (1 << 3) != 0 { mods |= MOD_ALT; }
+            if mask & (1 << 6) != 0 { mods |= MOD_SUPER; }
+            let key = item["key"].as_str().filter(|k| !k.is_empty()).and_then(key_from_token)
+                .or_else(|| {
+                    let keycode = item["keycode"].as_u64()?;
+                    let evdev = keycode.checked_sub(8)?;
+                    KEYS.iter().find_map(|(_, code)| {
+                        (scancode_to_evdev(*code) == Some(evdev as u16)).then_some(*code)
+                    })
+                });
+            let Some(key) = key else { continue; };
+            if is_modifier_scancode(key) { continue; }
+            Some(Shortcut { mods, key })
+        };
+        if let Some(existing) = out.iter_mut().find(|b| {
+            b.shortcut == shortcut && b.catch_all == catch_all && b.submap == submap && b.universal == universal
+        }) {
+            if target_submap.is_some() { existing.target_submap = target_submap; }
+        } else {
+            out.push(LocalBind { shortcut, catch_all, submap, universal, target_submap });
+        }
     }
     out
 }
-pub fn load_hyprland_binds() -> Vec<Shortcut> {
+
+/// Default/universal shortcuts from `hyprctl binds -j`.
+pub fn hyprland_binds_from_json(value: &Value) -> Vec<Shortcut> {
+    let mut out = Vec::new();
+    for bind in parse_hyprland_binds(value) {
+        if bind.submap.is_empty() || bind.universal {
+            if let Some(shortcut) = bind.shortcut {
+                if !out.contains(&shortcut) { out.push(shortcut); }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+pub fn query_hyprland_submap_socket(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let timeout = Some(Duration::from_millis(20));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(b"submap").ok()?;
+    let mut reply = String::new();
+    stream.take(256).read_to_string(&mut reply).ok()?;
+    Some(normalize_hyprland_submap(&reply))
+}
+
+#[cfg(unix)]
+fn hyprland_socket_path() -> Option<std::path::PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty())?;
+    Some(std::path::PathBuf::from(runtime).join("hypr").join(instance).join(".socket.sock"))
+}
+
+pub fn query_hyprland_submap_fast() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let path = hyprland_socket_path()?;
+        query_hyprland_submap_socket(&path)
+    }
+    #[cfg(not(unix))]
+    { None }
+}
+
+pub fn query_hyprland_submap() -> Option<String> {
+    if let Some(submap) = query_hyprland_submap_fast() {
+        return Some(submap);
+    }
+    let output = std::process::Command::new("hyprctl").arg("submap").output().ok()?;
+    if !output.status.success() { return None; }
+    let reply = std::str::from_utf8(&output.stdout).ok()?;
+    Some(normalize_hyprland_submap(reply))
+}
+
+pub fn load_hyprland_binds() -> Vec<LocalBind> {
     let Ok(output) = std::process::Command::new("hyprctl").args(["binds", "-j"]).output() else {
         return Vec::new();
     };
     if !output.status.success() { return Vec::new(); }
     let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else { return Vec::new(); };
-    let binds = hyprland_binds_from_json(&value);
+    let binds = parse_hyprland_binds(&value);
     log::info!("Local compositor shortcut bindings loaded: count={}", binds.len());
     binds
 }
@@ -379,14 +487,16 @@ pub struct ShortcutRouter {
     pending_since: Option<Instant>,
     tap_mods: Vec<Scancode>,
     input_generation: u64,
-    pub local_binds: Vec<Shortcut>,
+    pub local_binds: Vec<LocalBind>,
+    pub active_submap: String,
     pub binds_loaded: bool,
+    hyprland_live: bool,
 }
 
 impl ShortcutRouter {
     pub fn new() -> Self {
         Self { held: Vec::new(), pending_since: None, tap_mods: Vec::new(), input_generation: 0,
-            local_binds: Vec::new(), binds_loaded: false }
+            local_binds: Vec::new(), active_submap: String::new(), binds_loaded: false, hyprland_live: false }
     }
     pub fn reset(&mut self) {
         self.held.clear(); self.pending_since = None; self.tap_mods.clear();
@@ -402,7 +512,40 @@ impl ShortcutRouter {
     pub fn ensure_local_binds(&mut self) {
         if !self.binds_loaded {
             self.local_binds = load_hyprland_binds();
+            self.hyprland_live = !self.local_binds.is_empty();
+            if self.hyprland_live {
+                if let Some(submap) = query_hyprland_submap() { self.active_submap = submap; }
+            }
             self.binds_loaded = true;
+        } else {
+            self.refresh_active_submap_fast();
+        }
+    }
+    pub fn tracks_hyprland_submap(&self) -> bool {
+        self.hyprland_live
+    }
+    pub fn set_active_submap(&mut self, submap: String) {
+        self.active_submap = normalize_hyprland_submap(&submap);
+    }
+    pub fn refresh_active_submap_fast(&mut self) {
+        if self.hyprland_live {
+            if let Some(submap) = query_hyprland_submap_fast() { self.active_submap = submap; }
+        }
+    }
+    fn bind_is_active(&self, bind: &LocalBind) -> bool {
+        bind.universal || bind.submap == self.active_submap
+    }
+    pub fn matches_local_bind(&self, chord: Shortcut) -> bool {
+        self.local_binds.iter().any(|b| self.bind_is_active(b) && (b.catch_all || b.shortcut == Some(chord)))
+    }
+    fn apply_local_bind_submap(&mut self, chord: Shortcut) {
+        let exact = self.local_binds.iter()
+            .find(|b| self.bind_is_active(b) && !b.catch_all && b.shortcut == Some(chord));
+        let matched = exact.or_else(|| {
+            self.local_binds.iter().find(|b| self.bind_is_active(b) && b.catch_all)
+        });
+        if let Some(target) = matched.and_then(|b| b.target_submap.clone()) {
+            self.active_submap = target;
         }
     }
     fn mark_used(&mut self) {
@@ -481,6 +624,14 @@ impl ShortcutRouter {
             self.flush_modifiers(input, out, true, true, false);
         }
     }
+    pub fn needs_pointer_flush(&self, input: &super::input::Input, remote_first: bool) -> bool {
+        if input.generation() != self.input_generation && (!self.held.is_empty() || !self.tap_mods.is_empty()) {
+            return true;
+        }
+        let skip_super = !remote_first;
+        self.held.iter().any(|h| !h.forward && !(skip_super && modifier_bit(h.scan) == Some(MOD_SUPER)))
+            || !self.tap_mods.is_empty()
+    }
     pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         self.reconcile_input(input);
         self.flush_modifiers(input, out, remote_first, false, !remote_first);
@@ -498,7 +649,7 @@ impl ShortcutRouter {
             local_list.contains(&chord)
         } else {
             !remote_list.contains(&chord) &&
-                (is_official_system_chord(chord) || self.local_binds.contains(&chord))
+                (is_official_system_chord(chord) || self.matches_local_bind(chord))
         }
     }
     pub fn handle_key_down(&mut self, code: Scancode, keymod: Mod, repeat: bool, remote_first: bool,
@@ -518,10 +669,12 @@ impl ShortcutRouter {
             return;
         }
         let Some(chord) = Shortcut::from_event(code, keymod) else { return; };
+        if !remote_first { self.refresh_active_submap_fast(); }
         if repeat {
             if self.should_replay_local(chord, remote_first, local_list, remote_list) {
                 self.cancel_modifiers(input, out);
                 let ok = replay(chord);
+                if ok && !remote_first { self.apply_local_bind_submap(chord); }
                 log::debug!("Local shortcut repeat replay: ok={}", ok);
             }
             return;
@@ -531,6 +684,7 @@ impl ShortcutRouter {
             self.mark_used();
             self.cancel_modifiers(input, out);
             let ok = replay(chord);
+            if ok && !remote_first { self.apply_local_bind_submap(chord); }
             log::debug!("Local shortcut replay: ok={}", ok);
         } else {
             self.flush_modifiers(input, out, remote_first, false, false);
@@ -989,5 +1143,79 @@ mod tests {
             serde_json::json!({"action":"kbd_press","key":0xa2}),
             serde_json::json!({"action":"kbd_press","key":0x43}),
         ]);
+    }
+    #[test] fn active_hyprland_submap_keeps_submap_chords_and_exits_cleanly() {
+        use serde_json::json;
+        let binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":64,"key":"R","keycode":0,"mouse":false,"submap":"","submap_universal":false,"dispatcher":"submap","arg":"resize"},
+          {"modmask":0,"key":"right","keycode":0,"mouse":false,"submap":"resize","submap_universal":false,"dispatcher":"resizeactive","arg":"10 0"},
+          {"modmask":0,"key":"escape","keycode":0,"mouse":false,"submap":"resize","submap_universal":false,"dispatcher":"submap","arg":"reset"},
+          {"modmask":0,"key":"XF86AudioRaiseVolume","keycode":0,"mouse":false,"submap":"","submap_universal":true,"dispatcher":"exec","arg":"vol"}
+        ]"#).unwrap();
+        let remote = [parse("Super+Tab")];
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.local_binds = parse_hyprland_binds(&binds_json);
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        // Before entering the submap, Right and Escape go to the remote host.
+        router.handle_key_down(Scancode::Right, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        router.handle_key_up(Scancode::Right, false, true, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0x27}), json!({"action":"kbd_release","key":0x27})]);
+        out.clear();
+        // Enter the resize submap via Super+R.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::R, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::R, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::LGui, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(router.active_submap, "resize");
+        assert_eq!(replayed, vec![parse("Super+R")]);
+        replayed.clear();
+        // Inside resize, unmodified Right (initial + repeat), universal VolumeUp, and Escape stay local.
+        {
+            let mut replay = |chord| { replayed.push(chord); true };
+            router.handle_key_down(Scancode::Right, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Right, Mod::NOMOD, true, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Right, false, true, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::VolumeUp, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_down(Scancode::Escape, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut replay);
+            router.handle_key_up(Scancode::Escape, false, true, &mut input, &mut out, &mut replay);
+        }
+        assert!(out.is_empty());
+        assert_eq!(replayed, vec![
+            Shortcut { mods: 0, key: Scancode::Right },
+            Shortcut { mods: 0, key: Scancode::Right },
+            Shortcut { mods: 0, key: Scancode::VolumeUp },
+            Shortcut { mods: 0, key: Scancode::Escape },
+        ]);
+        assert!(router.active_submap.is_empty());
+        // After exiting resize, Right and Escape forward remotely again.
+        router.handle_key_down(Scancode::Escape, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |_| true);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0x1b})]);
+    }
+    #[cfg(unix)]
+    #[test] fn queries_hyprland_submap_socket_and_normalizes_default() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("uu-hypr-submap-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join(".socket.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let handle = std::thread::spawn(move || {
+            for reply in ["resize\n", "default\n"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 16];
+                let n = stream.read(&mut req).unwrap();
+                assert_eq!(&req[..n], b"submap");
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(query_hyprland_submap_socket(&sock).as_deref(), Some("resize"));
+        assert_eq!(query_hyprland_submap_socket(&sock).as_deref(), Some(""));
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
