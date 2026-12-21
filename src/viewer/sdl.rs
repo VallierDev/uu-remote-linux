@@ -904,26 +904,50 @@ fn replay_prefix_mods_match(mod_seq:&[sdl2::keyboard::Scancode],step:usize,keymo
     let mods=shortcuts::mods_from_sdl(keymod);
     (mods&!allowed_mods)==0 && (mods&acc)==acc
 }
+enum StagedReplayEvent {
+    Down{step:usize,code:sdl2::keyboard::Scancode,repeat:bool,ev:Event},
+    Up{code:sdl2::keyboard::Scancode,ev:Event},
+    Other(Event),
+}
 fn flush_staged_replay(
-    staged_downs:&mut Vec<(usize,sdl2::keyboard::Scancode,bool,Event)>,
-    staged_ups:&mut Vec<(sdl2::keyboard::Scancode,Event)>,
+    staged:&mut Vec<StagedReplayEvent>,
     physical_down:&mut Vec<sdl2::keyboard::Scancode>,
     phys_mods:&mut sdl2::keyboard::Mod,
     kept:&mut Vec<Event>,
 ){
-    for (_,code,repeat,ev) in staged_downs.drain(..) {
-        step_phys_mods(phys_mods,&ev);
-        if !repeat && !physical_down.contains(&code) {
-            physical_down.push(code);
+    for item in staged.drain(..) {
+        match item {
+            StagedReplayEvent::Down{code,repeat,ev,..}=>{
+                step_phys_mods(phys_mods,&ev);
+                if !repeat && !physical_down.contains(&code) {
+                    physical_down.push(code);
+                }
+                kept.push(ev);
+            }
+            StagedReplayEvent::Up{code,ev}=>{
+                step_phys_mods(phys_mods,&ev);
+                if let Some(pos)=physical_down.iter().position(|c|*c==code) {
+                    physical_down.swap_remove(pos);
+                }
+                kept.push(ev);
+            }
+            StagedReplayEvent::Other(ev)=>{
+                step_phys_mods(phys_mods,&ev);
+                kept.push(ev);
+            }
         }
-        kept.push(ev);
     }
-    for (code,ev) in staged_ups.drain(..) {
-        step_phys_mods(phys_mods,&ev);
-        if let Some(pos)=physical_down.iter().position(|c|*c==code) {
-            physical_down.swap_remove(pos);
+}
+fn keep_staged_other_events(
+    staged:&mut Vec<StagedReplayEvent>,
+    phys_mods:&mut sdl2::keyboard::Mod,
+    kept:&mut Vec<Event>,
+){
+    for item in staged.drain(..) {
+        if let StagedReplayEvent::Other(ev)=item {
+            step_phys_mods(phys_mods,&ev);
+            kept.push(ev);
         }
-        kept.push(ev);
     }
 }
 fn is_virtual_echo_release(
@@ -957,10 +981,8 @@ fn is_virtual_hold_release(
     phys_mods:sdl2::keyboard::Mod,
     physical_down:&[sdl2::keyboard::Scancode],
     preseeded_hold_up:&[sdl2::keyboard::Scancode],
-    hold_echo_seen:bool,
     tail:&[Event],
 )->bool{
-    if hold_echo_seen {return true;}
     for next in tail {
         match next {
             Event::KeyDown{scancode:Some(c),repeat:false,..} if *c==code=>break,
@@ -1012,8 +1034,7 @@ fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoi
     let allowed_mods=chord.mods|shortcuts::modifier_bit(chord.key).unwrap_or(0);
     let mut echoed_replay_up=Vec::with_capacity(5);
     let mut preseeded_hold_up=Vec::with_capacity(5);
-    let mut staged_downs:Vec<(usize,sdl2::keyboard::Scancode,bool,Event)>=Vec::new();
-    let mut staged_ups:Vec<(sdl2::keyboard::Scancode,Event)>=Vec::new();
+    let mut staged:Vec<StagedReplayEvent>=Vec::new();
     let mut staged_full=false;
     let mut physical_down=initial_retained.to_vec();
     for sc in scancodes_from_phys_mods(phys_mods) {
@@ -1028,52 +1049,72 @@ fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoi
     let allow_down=!matches!(op,shortcuts::ReplayOp::Release{held,chord} if held==chord);
     let allow_up=!matches!(op,shortcuts::ReplayOp::Hold(_));
     let mut replay_done=false;
-    let mut hold_echo_seen=false;
     let mut kept=Vec::with_capacity(events.len());
     for idx in 0..events.len() {
         let event=events[idx].clone();
         if allow_down && !replay_done {
+            let has_staged_ups=staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{..}));
             match &event {
-                Event::KeyDown{scancode:Some(code),keymod,repeat,..} if staged_ups.is_empty()=>{
+                Event::KeyDown{scancode:Some(code),keymod,repeat,..} if !has_staged_ups=>{
                     if *code==chord.key && shortcuts::is_replay_generated_key_avoiding(chord,tap_avoid,*code,*keymod) {
-                        for (_,sc,_,_) in staged_downs.drain(..) {
-                            if allow_up { echoed_replay_up.push(sc); }
+                        for item in staged.drain(..) {
+                            match item {
+                                StagedReplayEvent::Down{code:sc,..}=>if allow_up { echoed_replay_up.push(sc); },
+                                StagedReplayEvent::Up{..}=>{}
+                                StagedReplayEvent::Other(ev)=>{
+                                    step_phys_mods(&mut phys_mods,&ev);
+                                    kept.push(ev);
+                                }
+                            }
                         }
                         if allow_up { echoed_replay_up.push(*code); }
                         staged_full=false;
                         replay_done=true;
                         continue;
                     }
-                    let min_step=staged_downs.last().map_or(0,|(step,_,_,_)|step+1);
+                    let min_step=staged.iter().rev().find_map(|i|match i{
+                        StagedReplayEvent::Down{step,..}=>Some(step+1),
+                        _=>None,
+                    }).unwrap_or(0);
                     if let Some(rel)=mod_seq.get(min_step..).and_then(|s|s.iter().position(|c|c==code)) {
                         let step=min_step+rel;
                         if replay_prefix_mods_match(&mod_seq,step,*keymod,allowed_mods) {
                             staged_full|=shortcuts::is_replay_generated_key_avoiding(chord,tap_avoid,*code,*keymod);
-                            staged_downs.push((step,*code,*repeat,event));
+                            staged.push(StagedReplayEvent::Down{step,code:*code,repeat:*repeat,ev:event});
                             continue;
                         }
                     }
                 }
                 Event::KeyUp{scancode:Some(code),..}
-                    if !staged_downs.is_empty() && allow_up && staged_full
-                        && staged_downs.len()==mod_seq.len()
-                        && staged_downs.iter().any(|(_,sc,_,_)|sc==code)
-                        && !staged_ups.iter().any(|(sc,_)|sc==code)=>
+                    if !staged.is_empty() && allow_up && staged_full
+                        && staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count()==mod_seq.len()
+                        && staged.iter().any(|i|matches!(i,StagedReplayEvent::Down{code:sc,..} if sc==code))
+                        && !staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{code:sc,..} if sc==code))=>
                 {
-                    staged_ups.push((*code,event));
-                    if staged_ups.len()==staged_downs.len() {
-                        staged_downs.clear();
-                        staged_ups.clear();
+                    staged.push(StagedReplayEvent::Up{code:*code,ev:event});
+                    let down_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count();
+                    let up_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Up{..})).count();
+                    if up_cnt==down_cnt {
+                        keep_staged_other_events(&mut staged,&mut phys_mods,&mut kept);
                         staged_full=false;
                         replay_done=true;
                     }
                     continue;
                 }
+                _ if !staged.is_empty()
+                    && !matches!(event,
+                        Event::KeyDown{..}|Event::KeyUp{..}
+                        |Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}
+                    )=>
+                {
+                    staged.push(StagedReplayEvent::Other(event));
+                    continue;
+                }
                 _=>{}
             }
         }
-        if !staged_downs.is_empty() {
-            flush_staged_replay(&mut staged_downs,&mut staged_ups,&mut physical_down,&mut phys_mods,&mut kept);
+        if !staged.is_empty() {
+            flush_staged_replay(&mut staged,&mut physical_down,&mut phys_mods,&mut kept);
             staged_full=false;
         }
         match &event {
@@ -1089,6 +1130,9 @@ fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoi
                         if let Some(p)=in_phys {
                             if is_virtual_echo_release(chord,*code,*keymod,phys_mods,&events[idx+1..]) {
                                 echoed_replay_up.swap_remove(pos);
+                                if *code!=chord.key {
+                                    echoed_replay_up.retain(|c|*c!=chord.key);
+                                }
                                 continue;
                             }
                             physical_down.swap_remove(p);
@@ -1098,21 +1142,28 @@ fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoi
                             }
                         } else {
                             echoed_replay_up.swap_remove(pos);
+                            if *code!=chord.key {
+                                echoed_replay_up.retain(|c|*c!=chord.key);
+                            }
                             continue;
                         }
                     } else if let Some(h)=preseeded_hold_up.iter().position(|c|c==code) {
+                        let held=match op {shortcuts::ReplayOp::Release{held,..}=>held,_=>chord};
                         if let Some(p)=in_phys {
-                            let held=match op {shortcuts::ReplayOp::Release{held,..}=>held,_=>chord};
-                            if is_virtual_hold_release(held,*code,*keymod,phys_mods,&physical_down,&preseeded_hold_up,hold_echo_seen,&events[idx+1..]) {
+                            if is_virtual_hold_release(held,*code,*keymod,phys_mods,&physical_down,&preseeded_hold_up,&events[idx+1..]) {
                                 preseeded_hold_up.swap_remove(h);
-                                hold_echo_seen=true;
+                                if *code!=held.key {
+                                    preseeded_hold_up.retain(|c|*c!=held.key);
+                                }
                                 continue;
                             }
                             physical_down.swap_remove(p);
                             preseeded_hold_up.swap_remove(h);
                         } else {
                             preseeded_hold_up.swap_remove(h);
-                            hold_echo_seen=true;
+                            if *code!=held.key {
+                                preseeded_hold_up.retain(|c|*c!=held.key);
+                            }
                             continue;
                         }
                     } else if let Some(p)=in_phys {
@@ -1127,10 +1178,12 @@ fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoi
         step_phys_mods(&mut phys_mods,&event);
         kept.push(event);
     }
-    if !allow_up && staged_full && staged_downs.len()==mod_seq.len() && staged_ups.is_empty() {
-        staged_downs.clear();
+    let down_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count();
+    let has_up=staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{..}));
+    if !allow_up && staged_full && down_cnt==mod_seq.len() && !has_up {
+        keep_staged_other_events(&mut staged,&mut phys_mods,&mut kept);
     } else {
-        flush_staged_replay(&mut staged_downs,&mut staged_ups,&mut physical_down,&mut phys_mods,&mut kept);
+        flush_staged_replay(&mut staged,&mut physical_down,&mut phys_mods,&mut kept);
     }
     kept
 }
@@ -2421,6 +2474,67 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             assert_eq!(kept7.len(),1,"physical unmodified F8-up must be preserved: {kept7:?}");
             assert!(matches!(kept7[0],Event::KeyUp{scancode:Some(S::F8),..}));
         }
+        // Paired Super+F8 release (`held_avoid = MOD_SUPER` -> virtual RGui+F8) where unmodified
+        // physical F8-down occurred during Wait and physical F8-up follows an echoed virtual RGui-up
+        // during Inject (virtual F8-up consumed): physical F8-up must be preserved.
+        let mut inp8=Input::new(false);
+        let mut rtr8=ShortcutRouter::new();
+        rtr8.local_binds=shortcuts::parse_hyprland_binds(&binds_json);
+        let mut msgs8=Vec::new();
+        rtr8.handle_key_down_op(S::LGui,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true);
+        rtr8.handle_key_down_op(S::F8,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true);
+        rtr8.handle_key_up_op(S::F8,false,true,&mut inp8,&mut msgs8,&mut |_|true);
+        let wait_tap8=vec![
+            Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let (ret8,pmods8)=open_physical_state(M::LGUIMOD,&wait_tap8);
+        let kept8=filter_replay_events_with_avoid(
+            shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},
+            shortcuts::MOD_SUPER,0,&ret8,pmods8,
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::RGui),keymod:M::NOMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            ],
+        );
+        assert_eq!(kept8.len(),1,"physical F8-up after echoed virtual RGui-up must stay: {kept8:?}");
+        for ev in wait_tap8.into_iter().chain(kept8) {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>rtr8.handle_key_down_op(c,keymod,repeat,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true),
+                Event::KeyUp{scancode:Some(c),keymod,..}=>rtr8.handle_key_up_with_mod_op(c,keymod,false,true,&mut inp8,&mut msgs8,&mut |_|true),
+                _=>{}
+            }
+        }
+        assert_eq!(msgs8,vec![
+            json!({"action":"kbd_press","key":0x77}),
+            json!({"action":"kbd_release","key":0x77}),
+        ]);
+        assert!(!inp8.key_held(S::F8 as i32));
+        // Intervening MouseMotion during a compositor-consumed Super+F tap echo must preserve the
+        // pointer event without reclassifying the staged synthetic Super-down/up as physical input.
+        let motion_ev=Event::MouseMotion{timestamp:4,window_id:1,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(0),x:120,y:80,xrel:5,yrel:3};
+        let kept9=filter_replay_events_with_retained(
+            shortcuts::ReplayOp::Tap(super_f),
+            &retained4,
+            vec![
+                Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+                motion_ev,
+                Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            ],
+        );
+        assert_eq!(kept9.len(),1,"only MouseMotion should remain: {kept9:?}");
+        assert!(matches!(kept9[0],Event::MouseMotion{x:120,y:80,..}));
+        // Conversely, an unmatched physical modifier down followed by MouseButtonDown keeps its press before the click.
+        let kept10=filter_replay_events(
+            shortcuts::ReplayOp::Tap(chord),
+            vec![
+                Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+                Event::MouseButtonDown{timestamp:2,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:100,y:100},
+            ],
+        );
+        assert_eq!(kept10.len(),2);
+        assert!(matches!(kept10[0],Event::KeyDown{scancode:Some(S::LCtrl),..}));
+        assert!(matches!(kept10[1],Event::MouseButtonDown{..}));
     }
     #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
         use sdl2::keyboard::{Mod as M,Scancode as S};
