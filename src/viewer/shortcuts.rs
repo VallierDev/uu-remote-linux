@@ -1725,6 +1725,9 @@ impl ShortcutRouter {
             if !remote_first && allow_tap { self.refresh_active_submap_fast(); }
             if let Some(pending) = pending_mod {
                 if pending.held_vk {
+                    if held.forward && !self.held.iter().any(|h| h.forward && h.mod_ref() == held_ref) {
+                        if let Some(message) = Self::release_mod(held_ref, &self.remote_held, input) { out.push(message); }
+                    }
                     if allow_tap {
                         self.refresh_active_submap_fast();
                         let submap_ok = pending.universal || self.active_submap == pending.origin_submap;
@@ -1759,6 +1762,9 @@ impl ShortcutRouter {
                     for t in &self.tap_mods { let r = t.mod_ref(); if !group.contains(&r) { group.push(r); } }
                     for &r in &self.released_context_mods { if !group.contains(&r) { group.push(r); } }
                     if let Some((replay_chord, target)) = self.find_modifier_release_bind(held_ref, &group) {
+                        if !self.held.iter().any(|h| h.forward && h.mod_ref() == held_ref) {
+                            if let Some(message) = Self::release_mod(held_ref, &self.remote_held, input) { out.push(message); }
+                        }
                         self.mark_used();
                         self.cancel_modifiers(input, out);
                         let ok = replay(ReplayOp::Tap(replay_chord));
@@ -3561,5 +3567,30 @@ mod tests {
         assert_eq!(ops, vec![ReplayOp::Tap(parse("F9"))], "releasing F8 inside resize must not fire resize press bind");
         assert_eq!(router.active_submap, "resize");
         assert!(out.is_empty());
+        // Paired Control_L press/release binds with CapsLock mapped to Control_L: flushing
+        // CapsLock for a remote Ctrl-click before releasing CapsLock must still emit Ctrl↑.
+        use serde_json::json;
+        fn nocaps_keymap(code: Scancode) -> i32 {
+            if code == Scancode::CapsLock { us_keycode_for_scancode(Scancode::LCtrl) } else { us_keycode_for_scancode(code) }
+        }
+        let mod_binds_json: Value = serde_json::from_str(r#"[
+          {"modmask":0,"key":"Control_L","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":0,"key":"Control_L","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.set_keymap(nocaps_keymap);
+        router.local_binds = parse_hyprland_binds(&mod_binds_json);
+        let mut out = Vec::new();
+        let mut ops = Vec::new();
+        router.handle_key_down_op(Scancode::CapsLock, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.flush_before_pointer(&mut input, &mut out, false);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2})]);
+        assert!(input.key_held(Scancode::LCtrl as i32));
+        out.clear();
+        router.handle_key_up_op(Scancode::CapsLock, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(Scancode::LCtrl as i32) && !input.key_held(Scancode::CapsLock as i32));
+        assert!(!router.needs_pointer_flush(&input, false));
     }
 }
