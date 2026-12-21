@@ -962,15 +962,20 @@ impl ShortcutRouter {
             None => input.press_synthetic_modifier(m.eff as i32),
         }
     }
-    fn release_mod(m: ModRef, remote_held: &[Scancode], input: &mut super::input::Input) -> Option<Value> {
+    fn release_mod(m: ModRef, held: &[HeldMod], remote_held: &[Scancode],
+                   input: &mut super::input::Input) -> Option<Value> {
         match m.phys {
-            Some(phys) => input.key_mapped(phys as i32, m.eff as i32, false),
+            Some(phys) => input.release_modifier_physical(phys as i32),
             None => {
-                if remote_held.contains(&m.eff) {
-                    input.release_synthetic_modifier(m.eff as i32)
+                let (removed, msg) = input.release_synthetic_modifier(m.eff as i32);
+                if removed {
+                    msg
+                } else if !remote_held.contains(&m.eff)
+                    && !held.iter().any(|h| h.forward && h.phys == Some(m.eff))
+                {
+                    input.release_modifier_physical(m.eff as i32)
                 } else {
-                    input.release_synthetic_modifier(m.eff as i32)
-                        .or_else(|| input.key(m.eff as i32, false))
+                    None
                 }
             }
         }
@@ -1239,7 +1244,7 @@ impl ShortcutRouter {
                     self.held.push(HeldMod {
                         phys: None,
                         eff: mod_scan,
-                        forward: !self.remote_held.contains(&mod_scan) && input.key_held(mod_scan as i32),
+                        forward: input.modifier_held(mod_scan as i32),
                         used: true,
                         since: Instant::now(),
                         seq,
@@ -1251,7 +1256,7 @@ impl ShortcutRouter {
                     if self.held[i].eff == mod_scan {
                         let held = self.held.remove(i);
                         if held.forward && !self.held.iter().any(|h| h.forward && h.mod_ref() == held.mod_ref()) {
-                            if let Some(m) = Self::release_mod(held.mod_ref(), &self.remote_held, input) { out.push(m); }
+                            if let Some(m) = Self::release_mod(held.mod_ref(), &self.held, &self.remote_held, input) { out.push(m); }
                         }
                     } else {
                         i += 1;
@@ -1269,6 +1274,29 @@ impl ShortcutRouter {
         self.reconcile_input(input);
         self.sync_modifiers(keymod, input, out);
     }
+    pub fn activate_from_physical_state(&mut self, phys_keys: &[Scancode], keymod: Mod,
+                                        input: &mut super::input::Input, out: &mut Vec<Value>) {
+        self.reconcile_input(input);
+        for &phys in phys_keys {
+            if let Some(eff) = self.effective_modifier_scancode(phys) {
+                if !self.held.iter().any(|h| h.phys == Some(phys)) {
+                    let seq = self.alloc_seq();
+                    self.held.push(HeldMod {
+                        phys: Some(phys),
+                        eff,
+                        forward: input.physical_held(phys as i32),
+                        used: true,
+                        since: Instant::now(),
+                        seq,
+                    });
+                }
+            } else if input.physical_held(phys as i32) && !self.remote_held.contains(&phys) {
+                self.remote_held.push(phys);
+            }
+        }
+        input.normalize_modifiers_for_router(|p| phys_keys.iter().any(|&k| k as i32 == p));
+        self.sync_modifiers(keymod, input, out);
+    }
     fn emit_remote_taps(&self, taps: &[ModRef], remote_first: bool, super_active: bool,
                         input: &mut super::input::Input, out: &mut Vec<Value>) {
         if self.suppress_remote || taps.is_empty() { return; }
@@ -1281,14 +1309,14 @@ impl ShortcutRouter {
             if self.held.iter().any(|h| h.eff == m.eff && h.forward) { continue; }
             if batch.iter().any(|b| b.eff == m.eff || (b.phys.is_some() && b.phys == m.phys)) {
                 for prev in batch.drain(..).rev() {
-                    if let Some(message) = Self::release_mod(prev, &self.remote_held, input) { out.push(message); }
+                    if let Some(message) = Self::release_mod(prev, &self.held, &self.remote_held, input) { out.push(message); }
                 }
             }
             if let Some(message) = Self::press_mod(m, input) { out.push(message); }
             batch.push(m);
         }
         for prev in batch.into_iter().rev() {
-            if let Some(message) = Self::release_mod(prev, &self.remote_held, input) { out.push(message); }
+            if let Some(message) = Self::release_mod(prev, &self.held, &self.remote_held, input) { out.push(message); }
         }
     }
     fn flush_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>,
@@ -1345,7 +1373,7 @@ impl ShortcutRouter {
                 }
                 if tap_stack.iter().any(|b| b.eff == m.eff || (b.phys.is_some() && b.phys == m.phys)) {
                     for prev in tap_stack.drain(..).rev() {
-                        if let Some(msg) = Self::release_mod(prev, &self.remote_held, input) { out.push(msg); }
+                        if let Some(msg) = Self::release_mod(prev, &self.held, &self.remote_held, input) { out.push(msg); }
                     }
                 }
                 if let Some(msg) = Self::press_mod(m, input) { out.push(msg); }
@@ -1354,7 +1382,7 @@ impl ShortcutRouter {
                 let m = self.held[held_idx].mod_ref();
                 if tap_stack.iter().any(|b| b.eff == m.eff || (b.phys.is_some() && b.phys == m.phys)) {
                     for prev in tap_stack.drain(..).rev() {
-                        if let Some(msg) = Self::release_mod(prev, &self.remote_held, input) { out.push(msg); }
+                        if let Some(msg) = Self::release_mod(prev, &self.held, &self.remote_held, input) { out.push(msg); }
                     }
                 }
                 if let Some(msg) = Self::press_mod(m, input) { out.push(msg); }
@@ -1364,7 +1392,7 @@ impl ShortcutRouter {
             }
         }
         for prev in tap_stack.into_iter().rev() {
-            if let Some(msg) = Self::release_mod(prev, &self.remote_held, input) { out.push(msg); }
+            if let Some(msg) = Self::release_mod(prev, &self.held, &self.remote_held, input) { out.push(msg); }
         }
     }
     fn has_pending_blacklisted_super(&self) -> bool {
@@ -1410,20 +1438,21 @@ impl ShortcutRouter {
     pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
         self.reconcile_input(input);
         for i in 0..self.held.len() {
-            if self.held[i].forward {
-                let m = self.held[i].mod_ref();
-                if let Some(msg) = Self::release_mod(m, &self.remote_held, input) { out.push(msg); }
-            }
+            let was_forward = self.held[i].forward;
             self.held[i].forward = false;
             self.held[i].used = true;
+            if was_forward {
+                let m = self.held[i].mod_ref();
+                if let Some(msg) = Self::release_mod(m, &self.held, &self.remote_held, input) { out.push(msg); }
+            }
         }
         for scan in [
             Scancode::LCtrl, Scancode::LShift, Scancode::LAlt, Scancode::LGui,
             Scancode::RCtrl, Scancode::RShift, Scancode::RAlt, Scancode::RGui,
         ] {
-            if let Some(msg) = input.release_synthetic_modifier(scan as i32) { out.push(msg); }
-            if !self.remote_held.contains(&scan) {
-                if let Some(msg) = input.key(scan as i32, false) { out.push(msg); }
+            if let (_, Some(msg)) = input.release_synthetic_modifier(scan as i32) { out.push(msg); }
+            if !self.remote_held.contains(&scan) && !self.held.iter().any(|h| h.forward && h.phys == Some(scan)) {
+                if let Some(msg) = input.release_modifier_physical(scan as i32) { out.push(msg); }
             }
         }
         self.tap_mods.clear();
@@ -1434,12 +1463,13 @@ impl ShortcutRouter {
         if mask == 0 { return; }
         for i in 0..self.held.len() {
             if modifier_bit(self.held[i].eff).is_some_and(|b| mask & b != 0) {
-                if self.held[i].forward {
-                    let m = self.held[i].mod_ref();
-                    if let Some(msg) = Self::release_mod(m, &self.remote_held, input) { out.push(msg); }
-                }
+                let was_forward = self.held[i].forward;
                 self.held[i].forward = false;
                 self.held[i].used = true;
+                if was_forward {
+                    let m = self.held[i].mod_ref();
+                    if let Some(msg) = Self::release_mod(m, &self.held, &self.remote_held, input) { out.push(msg); }
+                }
             }
         }
         for scan in [
@@ -1447,9 +1477,9 @@ impl ShortcutRouter {
             Scancode::RCtrl, Scancode::RShift, Scancode::RAlt, Scancode::RGui,
         ] {
             if modifier_bit(scan).is_some_and(|b| mask & b != 0) {
-                if let Some(msg) = input.release_synthetic_modifier(scan as i32) { out.push(msg); }
-                if !self.remote_held.contains(&scan) {
-                    if let Some(msg) = input.key(scan as i32, false) { out.push(msg); }
+                if let (_, Some(msg)) = input.release_synthetic_modifier(scan as i32) { out.push(msg); }
+                if !self.remote_held.contains(&scan) && !self.held.iter().any(|h| h.forward && h.phys == Some(scan)) {
+                    if let Some(msg) = input.release_modifier_physical(scan as i32) { out.push(msg); }
                 }
             }
         }
@@ -1613,7 +1643,7 @@ impl ShortcutRouter {
         if repeat {
             if self.pending_release.iter().any(|p| p.scan == code)
                 || self.remote_held.contains(&code)
-                || input.key_held(code as i32)
+                || input.physical_held(code as i32)
             {
                 return;
             }
@@ -1680,7 +1710,7 @@ impl ShortcutRouter {
         self.flush_modifiers(input, out, remote_first, false, false, true);
         self.mark_used();
         if !self.remote_held.contains(&code) { self.remote_held.push(code); }
-        if let Some(message) = input.key(code as i32, true) { out.push(message); }
+        if let Some(message) = input.key_non_modifier(code as i32, true) { out.push(message); }
     }
     pub fn handle_key_up(&mut self, code: Scancode, remote_first: bool, allow_tap: bool,
                          input: &mut super::input::Input, out: &mut Vec<Value>,
@@ -1707,14 +1737,16 @@ impl ShortcutRouter {
                 }
                 // A modifier may have been forwarded before exception routing became active.
                 if let Some(eff_mod) = self.effective_modifier_scancode(code) {
-                    let m = ModRef { phys: Some(code), eff: eff_mod };
-                    if !self.held.iter().any(|h| h.forward && h.mod_ref() == m) {
-                        if let Some(message) = Self::release_mod(m, &self.remote_held, input) { out.push(message); }
-                    }
-                    if code != eff_mod && !self.remote_held.contains(&code)
-                        && !self.held.iter().any(|h| h.forward && (h.phys == Some(code) || h.eff == code))
-                    {
-                        if let Some(message) = input.key(code as i32, false) { out.push(message); }
+                    let has_phys = self.held.iter().any(|h| h.forward && h.phys == Some(code));
+                    let has_syn = self.held.iter().any(|h| h.forward && h.phys.is_none() && h.eff == eff_mod);
+                    if !has_phys {
+                        let msg = if has_syn {
+                            input.release_modifier_physical(code as i32)
+                        } else {
+                            input.release_modifier_physical(code as i32)
+                                .or_else(|| input.release_synthetic_modifier(eff_mod as i32).1)
+                        };
+                        if let Some(message) = msg { out.push(message); }
                     }
                 }
                 return;
@@ -1726,7 +1758,7 @@ impl ShortcutRouter {
             if let Some(pending) = pending_mod {
                 if pending.held_vk {
                     if held.forward && !self.held.iter().any(|h| h.forward && h.mod_ref() == held_ref) {
-                        if let Some(message) = Self::release_mod(held_ref, &self.remote_held, input) { out.push(message); }
+                        if let Some(message) = Self::release_mod(held_ref, &self.held, &self.remote_held, input) { out.push(message); }
                     }
                     if allow_tap {
                         self.refresh_active_submap_fast();
@@ -1763,7 +1795,7 @@ impl ShortcutRouter {
                     for &r in &self.released_context_mods { if !group.contains(&r) { group.push(r); } }
                     if let Some((replay_chord, target)) = self.find_modifier_release_bind(held_ref, &group) {
                         if !self.held.iter().any(|h| h.forward && h.mod_ref() == held_ref) {
-                            if let Some(message) = Self::release_mod(held_ref, &self.remote_held, input) { out.push(message); }
+                            if let Some(message) = Self::release_mod(held_ref, &self.held, &self.remote_held, input) { out.push(message); }
                         }
                         self.mark_used();
                         self.cancel_modifiers(input, out);
@@ -1814,7 +1846,7 @@ impl ShortcutRouter {
                     for h in &mut self.held { if h.forward { h.used = true; } }
                 }
                 if !self.held.iter().any(|h| h.forward && h.mod_ref() == held_ref) {
-                    if let Some(message) = Self::release_mod(held_ref, &self.remote_held, input) { out.push(message); }
+                    if let Some(message) = Self::release_mod(held_ref, &self.held, &self.remote_held, input) { out.push(message); }
                 }
             } else if !held.used {
                 if !remote_first && allow_tap {
@@ -1918,11 +1950,11 @@ impl ShortcutRouter {
             }
             return;
         }
-        if remote_first && allow_tap && input.key_held(code as i32) {
+        if remote_first && allow_tap && input.physical_held(code as i32) {
             let skip_super = self.has_pending_blacklisted_super();
             self.flush_modifiers(input, out, true, true, skip_super, false);
         }
-        if let Some(message) = input.key(code as i32, false) { out.push(message); }
+        if let Some(message) = input.key_non_modifier(code as i32, false) { out.push(message); }
     }
     pub fn on_consumed_key(&mut self, code: Scancode, down: bool, input: &mut super::input::Input,
                            out: &mut Vec<Value>) {
@@ -3592,5 +3624,92 @@ mod tests {
         assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
         assert!(!input.key_held(Scancode::LCtrl as i32) && !input.key_held(Scancode::CapsLock as i32));
         assert!(!router.needs_pointer_flush(&input, false));
+        // Refocus while holding CapsLock (Control_L -> synthetic owner), tap C, then hold LCtrl,
+        // flush before pointer, and release only CapsLock: physical LCtrl must stay held.
+        let local = [parse("Super+F")];
+        for release_caps_first in [true, false] {
+            let mut input = super::super::input::Input::new(false);
+            let mut router = ShortcutRouter::new();
+            router.set_keymap(nocaps_keymap);
+            let mut out = Vec::new();
+            router.handle_key_down(Scancode::C, Mod::LCTRLMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+            router.handle_key_up(Scancode::C, true, true, &mut input, &mut out, &mut |_| true);
+            assert_eq!(out, vec![
+                json!({"action":"kbd_press","key":0xa2}),
+                json!({"action":"kbd_press","key":0x43}),
+                json!({"action":"kbd_release","key":0x43}),
+            ]);
+            out.clear();
+            router.handle_key_down(Scancode::LCtrl, Mod::LCTRLMOD, false, true, &local, &[], &mut input, &mut out, &mut |_| true);
+            router.flush_before_pointer(&mut input, &mut out, true);
+            assert!(out.is_empty() && input.key_held(Scancode::LCtrl as i32));
+            if release_caps_first {
+                router.handle_key_up(Scancode::CapsLock, true, true, &mut input, &mut out, &mut |_| true);
+                assert!(out.is_empty() && input.key_held(Scancode::LCtrl as i32), "LCtrl still owns Ctrl: {out:?}");
+                router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
+            } else {
+                router.handle_key_up(Scancode::LCtrl, true, true, &mut input, &mut out, &mut |_| true);
+                assert!(out.is_empty() && input.key_held(Scancode::LCtrl as i32), "CapsLock still owns Ctrl: {out:?}");
+                router.handle_key_up(Scancode::CapsLock, true, true, &mut input, &mut out, &mut |_| true);
+            }
+            assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+            assert!(!input.key_held(Scancode::LCtrl as i32));
+        }
+        // Swap CapsLock->Control_L and LCtrl->Escape: synthetic Ctrl from refocused CapsLock
+        // must neither block binde repeats on physical LCtrl nor be stolen on LCtrl KeyUp.
+        fn swap_ctrl_esc(code: Scancode) -> i32 {
+            match code {
+                Scancode::CapsLock => us_keycode_for_scancode(Scancode::LCtrl),
+                Scancode::LCtrl => us_keycode_for_scancode(Scancode::Escape),
+                _ => us_keycode_for_scancode(code),
+            }
+        }
+        let binde_json: Value = serde_json::from_str(r#"[
+          {"modmask":4,"key":"Escape","keycode":0,"release":false,"repeat":true,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        router.set_keymap(swap_ctrl_esc);
+        router.local_binds = parse_hyprland_binds(&binde_json);
+        let mut out = Vec::new();
+        let mut ops = Vec::new();
+        router.handle_key_down_op(Scancode::C, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        router.handle_key_up_op(Scancode::C, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        out.clear();
+        router.handle_key_down_op(Scancode::LCtrl, Mod::LCTRLMOD, false, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+        out.clear();
+        router.flush_before_pointer(&mut input, &mut out, false);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2})]);
+        out.clear();
+        ops.clear();
+        router.handle_key_down_op(Scancode::LCtrl, Mod::LCTRLMOD, true, false, &[], &remote, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(ops.len(), 1, "binde repeat on remapped LCtrl must still fire");
+        out.clear();
+        router.flush_before_pointer(&mut input, &mut out, false);
+        assert_eq!(out, vec![json!({"action":"kbd_press","key":0xa2})]);
+        out.clear();
+        router.handle_key_up_op(Scancode::LCtrl, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert!(out.is_empty() && input.modifier_held(Scancode::LCtrl as i32), "CapsLock synthetic Ctrl must stay held: {out:?}");
+        router.handle_key_up_op(Scancode::CapsLock, false, true, &mut input, &mut out, &mut |op| { ops.push(op); true });
+        assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+        // Activating routing while both CapsLock (Control_L) and LCtrl are physically held
+        // preserves independent per-key ownership across either release order.
+        for release_caps_first in [true, false] {
+            let mut input = super::super::input::Input::new(false);
+            let _ = input.key_mapped(Scancode::CapsLock as i32, Scancode::LCtrl as i32, true);
+            let _ = input.key_mapped(Scancode::LCtrl as i32, Scancode::LCtrl as i32, true);
+            let mut router = ShortcutRouter::new();
+            router.set_keymap(nocaps_keymap);
+            let mut out = Vec::new();
+            router.activate_from_physical_state(&[Scancode::CapsLock, Scancode::LCtrl], Mod::LCTRLMOD, &mut input, &mut out);
+            assert!(out.is_empty());
+            let (first, second) = if release_caps_first { (Scancode::CapsLock, Scancode::LCtrl) } else { (Scancode::LCtrl, Scancode::CapsLock) };
+            router.handle_key_up(first, true, true, &mut input, &mut out, &mut |_| true);
+            assert!(out.is_empty() && input.modifier_held(Scancode::LCtrl as i32));
+            router.handle_key_up(second, true, true, &mut input, &mut out, &mut |_| true);
+            assert_eq!(out, vec![json!({"action":"kbd_release","key":0xa2})]);
+            assert!(!input.modifier_held(Scancode::LCtrl as i32));
+        }
     }
 }

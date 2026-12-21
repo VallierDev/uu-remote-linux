@@ -278,9 +278,10 @@ impl Window {
             self.key_router.cancel_modifiers(input,&mut messages);
         }
         if std::mem::take(&mut self.activate_modifiers_pending) {
-            input.normalize_modifiers_for_router();
             if self.routing_active && self.focused {
-                self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
+                self.key_router.activate_from_physical_state(&self.phys_keys,self.phys_mods,input,&mut messages);
+            } else {
+                input.normalize_modifiers_for_router(|_|false);
             }
         }
         let mut forward=Vec::with_capacity(events.len());
@@ -332,8 +333,11 @@ impl Window {
                         self.key_router.cancel_modifiers(input,&mut messages);
                     }
                     if self.routing_active && (activated || matches!(event,Event::KeyDown{..})) {
-                        if activated {input.normalize_modifiers_for_router();}
-                        self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
+                        if activated {
+                            self.key_router.activate_from_physical_state(&self.phys_keys,self.phys_mods,input,&mut messages);
+                        } else {
+                            self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
+                        }
                     }
                     if was_key&&active {match &event {
                         Event::KeyDown{scancode:Some(code),repeat:false,..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
@@ -341,8 +345,11 @@ impl Window {
                         Event::KeyUp{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,false,input,&mut messages),
                         _=>{}
                     }} else if let Event::KeyUp{scancode:Some(code),..}=&event {
-                        let eff=shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()).unwrap_or(*code);
-                        if let Some(m)=input.key_mapped(*code as i32,eff as i32,false) {messages.push(m);}
+                        let msg=match shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()) {
+                            Some(eff)=>input.key_mapped(*code as i32,eff as i32,false),
+                            None=>input.key_non_modifier(*code as i32,false),
+                        };
+                        if let Some(m)=msg {messages.push(m);}
                     }
                     if files_chord {messages.extend(input.release_all());}
                 }
@@ -1163,13 +1170,19 @@ fn translate_actions_with_keymap(
                     // FocusLost releases remote keys, while a modifier may remain physically held.
                     // SDL_Keysym.mod is the event-time snapshot: restore it before the next key,
                     // without querying the final state of a whole polled batch or typing text.
-                    let eff=shortcuts::mapped_modifier_for_scancode(s,keymap).unwrap_or(s);
-                    if !(224..=231).contains(&(eff as i32)){messages.extend(sync_modifiers(input,keymod));}
-                    input.key_mapped(s as i32,eff as i32,true)
+                    match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(eff)=>input.key_mapped(s as i32,eff as i32,true),
+                        None=>{
+                            messages.extend(sync_modifiers(input,keymod));
+                            input.key_non_modifier(s as i32,true)
+                        }
+                    }
                 },
                 Event::KeyUp{scancode:Some(s),..}=>{
-                    let eff=shortcuts::mapped_modifier_for_scancode(s,keymap).unwrap_or(s);
-                    input.key_mapped(s as i32,eff as i32,false)
+                    match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(eff)=>input.key_mapped(s as i32,eff as i32,false),
+                        None=>input.key_non_modifier(s as i32,false),
+                    }
                 },
                 Event::MouseMotion{x,y,..}=>viewport.motion(x as f64,y as f64),
                 Event::MouseButtonDown{mouse_btn,..}=>button(mouse_btn).and_then(|b|input.button(b,true)),
