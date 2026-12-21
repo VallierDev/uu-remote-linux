@@ -65,8 +65,10 @@ impl Viewport {
         Some(json!({"action":"mouse_move_absolute","abs_x":((x-self.x)/self.width).clamp(0.,1.),"abs_y":((y-self.y)/self.height).clamp(0.,1.)}))
     }
 }
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum KeySlot { Physical(i32), Synthetic(i32) }
 #[derive(Default)]
-pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<i32,i32>, buttons:BTreeSet<i32>, generation:u64 }
+pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<KeySlot,(i32,i32)>, buttons:BTreeSet<i32>, generation:u64 }
 pub fn view_only(argument:Option<&str>,environment:Option<&str>)->Result<bool,String> {
     match argument {None=>Ok(environment==Some("1")),Some("--view-only")=>Ok(true),_=>Err("Expected --view-only".into())}
 }
@@ -80,16 +82,52 @@ impl Input {
         if self.mac{mac_keycode(scan).is_some()}else{windows_vk(scan).is_some()}
     }
     pub fn key(&mut self,scan:i32,down:bool)->Option<Value> {
+        self.key_mapped(scan,scan,down)
+    }
+    pub fn key_mapped(&mut self,phys_scan:i32,eff_scan:i32,down:bool)->Option<Value> {
         if self.view_only {return None}
-        let vk=if self.mac{mac_keycode(scan)}else{windows_vk(scan)}?;
-        let changed=if down {
-            if self.keys.contains_key(&scan) {return None}
-            let already=self.keys.values().any(|v|*v==vk);self.keys.insert(scan,vk);!already
+        if down {
+            let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+            if self.keys.contains_key(&KeySlot::Physical(phys_scan)) {return None}
+            let already=self.keys.values().any(|&(_,v)|v==vk);
+            self.keys.remove(&KeySlot::Synthetic(eff_scan));
+            self.keys.insert(KeySlot::Physical(phys_scan),(eff_scan,vk));
+            (!already).then(||json!({"action":"kbd_press","key":vk}))
         }else{
-            if self.keys.remove(&scan).is_none(){return None}
-            !self.keys.values().any(|v|*v==vk)
-        };
-        changed.then(||json!({"action":if down{"kbd_press"}else{"kbd_release"},"key":vk}))
+            let (_,vk)=self.keys.remove(&KeySlot::Physical(phys_scan))
+                .or_else(||self.keys.remove(&KeySlot::Synthetic(eff_scan)))?;
+            let still_held=self.keys.values().any(|&(_,v)|v==vk);
+            (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+        }
+    }
+    pub fn sync_modifier(&mut self,eff_scan:i32,down:bool)->Option<Value> {
+        if self.view_only {return None}
+        let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+        if down {
+            if self.keys.values().any(|&(eff,_)|eff==eff_scan) {return None}
+            let already=self.keys.values().any(|&(_,v)|v==vk);
+            self.keys.insert(KeySlot::Synthetic(eff_scan),(eff_scan,vk));
+            (!already).then(||json!({"action":"kbd_press","key":vk}))
+        }else{
+            let slots:Vec<KeySlot>=self.keys.iter()
+                .filter_map(|(&slot,&(eff,_))|(eff==eff_scan).then_some(slot))
+                .collect();
+            if slots.is_empty() {return None}
+            for slot in slots {self.keys.remove(&slot);}
+            let still_held=self.keys.values().any(|&(_,v)|v==vk);
+            (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+        }
+    }
+    pub fn normalize_modifiers_for_router(&mut self) {
+        let remapped:Vec<(KeySlot,i32,i32)>=self.keys.iter()
+            .filter_map(|(&slot,&(eff,vk))|{
+                ((224..=231).contains(&eff)&&slot!=KeySlot::Physical(eff)).then_some((slot,eff,vk))
+            })
+            .collect();
+        for (slot,eff,vk) in remapped {
+            self.keys.remove(&slot);
+            self.keys.entry(KeySlot::Synthetic(eff)).or_insert((eff,vk));
+        }
     }
     pub fn button(&mut self,button:i32,down:bool)->Option<Value> {
         if self.view_only {return None}
@@ -109,23 +147,27 @@ impl Input {
         Some(json!({"action":"mouse_scroll","delta_x":dx,"delta_y":dy}))
     }
     pub fn generation(&self)->u64 {self.generation}
-    pub fn key_held(&self,scan:i32)->bool {self.keys.contains_key(&scan)}
+    pub fn key_held(&self,scan:i32)->bool {
+        self.keys.iter().any(|(&slot,&(eff,_))|eff==scan||matches!(slot,KeySlot::Physical(p) if p==scan))
+    }
     pub fn pointer_held(&self)->bool {!self.buttons.is_empty()}
     pub fn release_all(&mut self)->Vec<Value> {
         self.generation=self.generation.wrapping_add(1);
         let mut out=Vec::new();
-        for key in std::mem::take(&mut self.keys).into_values().collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
+        for key in std::mem::take(&mut self.keys).into_values().map(|(_,vk)|vk).collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
         for button in std::mem::take(&mut self.buttons) {out.push(json!({"action":"mouse_release","button":button}));}
         out
     }
     /// Release only physical modifier keys currently held on the remote side, leaving a
     /// concurrently held regular key alone. Used when the local compositor handles a chord.
     pub fn release_modifiers(&mut self)->Vec<Value> {
-        let scans: Vec<i32> = self.keys.keys().copied().filter(|s| (224..=231).contains(s)).collect();
+        let slots:Vec<KeySlot>=self.keys.iter()
+            .filter_map(|(&slot,&(eff,_))|(224..=231).contains(&eff).then_some(slot))
+            .collect();
         let mut out=Vec::new();
-        for scan in scans {
-            if let Some(vk)=self.keys.remove(&scan) {
-                if !self.keys.values().any(|v|*v==vk) {out.push(json!({"action":"kbd_release","key":vk}));}
+        for slot in slots {
+            if let Some((_,vk))=self.keys.remove(&slot) {
+                if !self.keys.values().any(|&(_,v)|v==vk) {out.push(json!({"action":"kbd_release","key":vk}));}
             }
         }
         out

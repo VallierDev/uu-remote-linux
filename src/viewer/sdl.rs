@@ -273,6 +273,9 @@ impl Window {
         if std::mem::take(&mut self.release_modifiers_pending) {
             self.key_router.cancel_modifiers(input,&mut messages);
         }
+        if self.routing_active {
+            input.normalize_modifiers_for_router();
+        }
         let mut forward=Vec::with_capacity(events.len());
         let mut quit=false;
         let mut remaining=events.into_iter();
@@ -320,6 +323,7 @@ impl Window {
                         self.key_router.cancel_modifiers(input,&mut messages);
                     }
                     if self.routing_active && (activated || matches!(event,Event::KeyDown{..})) {
+                        if activated {input.normalize_modifiers_for_router();}
                         self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
                     }
                     if was_key&&active {match &event {
@@ -329,8 +333,7 @@ impl Window {
                         _=>{}
                     }} else if let Event::KeyUp{scancode:Some(code),..}=&event {
                         let eff=shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()).unwrap_or(*code);
-                        if let Some(m)=input.key(eff as i32,false) {messages.push(m);}
-                        if eff!=*code {if let Some(m)=input.key(*code as i32,false) {messages.push(m);}}
+                        if let Some(m)=input.key_mapped(*code as i32,eff as i32,false) {messages.push(m);}
                     }
                     if files_chord {messages.extend(input.release_all());}
                 }
@@ -1120,12 +1123,11 @@ fn translate_actions_with_keymap(
                     // without querying the final state of a whole polled batch or typing text.
                     let eff=shortcuts::mapped_modifier_for_scancode(s,keymap).unwrap_or(s);
                     if !(224..=231).contains(&(eff as i32)){messages.extend(sync_modifiers(input,keymod));}
-                    input.key(eff as i32,true)
+                    input.key_mapped(s as i32,eff as i32,true)
                 },
                 Event::KeyUp{scancode:Some(s),..}=>{
                     let eff=shortcuts::mapped_modifier_for_scancode(s,keymap).unwrap_or(s);
-                    let m=input.key(eff as i32,false);
-                    if eff!=s { m.or_else(||input.key(s as i32,false)) } else { m }
+                    input.key_mapped(s as i32,eff as i32,false)
                 },
                 Event::MouseMotion{x,y,..}=>viewport.motion(x as f64,y as f64),
                 Event::MouseButtonDown{mouse_btn,..}=>button(mouse_btn).and_then(|b|input.button(b,true)),
@@ -1151,7 +1153,7 @@ fn sync_modifiers(input:&mut Input,keymod:sdl2::keyboard::Mod)->Vec<serde_json::
     // Release stale modifiers before pressing new ones. Input deduplicates transitions.
     // Caps/Num/Scroll Lock and MODE are not physical held modifiers.
     for down in [false,true]{for (scan,flag) in modifiers{
-        if keymod.contains(flag)==down{out.extend(input.key(scan,down));}
+        if keymod.contains(flag)==down{out.extend(input.sync_modifier(scan,down));}
     }}out
 }
 
@@ -1639,6 +1641,39 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             if watch{assert!(send(&mut input,&mut focused,[focus(WindowEvent::FocusGained),key(S::A,true,M::LSHIFTMOD)]).is_empty());}
             assert!(input.release_all().is_empty());
         }
+    }
+    #[test] fn non_router_shared_mapped_modifiers_preserve_hold_until_all_physical_keys_release(){
+        fn nocaps(code:S)->i32{
+            if code==S::CapsLock { S::LCtrl as i32 | (1<<30) } else { shortcuts::active_keycode_for_scancode(code) }
+        }
+        let vp=Viewport::fit((800,600),(1920,1080));
+        // Hold LCtrl, press/release CapsLock (both Control_L), then click/scroll before releasing LCtrl.
+        let mut input=Input::default();let mut focused=true;let mut files=false;
+        let (_,out1)=translate_actions_with_keymap([
+            key(S::LCtrl,true,M::LCTRLMOD),
+            key(S::CapsLock,true,M::LCTRLMOD),
+            key(S::CapsLock,false,M::NOMOD),
+            Event::MouseButtonDown{timestamp:0,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:400,y:300},
+            Event::MouseButtonUp{timestamp:0,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:400,y:300},
+            Event::MouseWheel{timestamp:0,window_id:1,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:400,mouse_y:300},
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert!(input.key_held(S::LCtrl as i32),"{out1:?}");
+        assert_eq!(out1[0],serde_json::json!({"action":"kbd_press","key":0xa2}));
+        assert!(!out1.iter().any(|m|m["action"]=="kbd_release"),"{out1:?}");
+        let (_,out2)=translate_actions_with_keymap([key(S::LCtrl,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out2,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Reverse order: hold CapsLock, press/release LCtrl, then release CapsLock.
+        let (_,out3)=translate_actions_with_keymap([
+            key(S::CapsLock,true,M::LCTRLMOD),
+            key(S::LCtrl,true,M::LCTRLMOD),
+            key(S::LCtrl,false,M::NOMOD),
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out3,vec![serde_json::json!({"action":"kbd_press","key":0xa2})]);
+        assert!(input.key_held(S::LCtrl as i32));
+        let (_,out4)=translate_actions_with_keymap([key(S::CapsLock,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out4,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(input.release_all().is_empty());
     }
 }
 
@@ -2623,6 +2658,33 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             json!({"action":"mouse_release","button":1}),
             json!({"action":"kbd_release","key":0xa2}),
         ]);
+        // Remote-first with empty exception lists (non-router Window path) and nocaps_keymap:
+        // holding LCtrl across a CapsLock tap keeps Ctrl held for pointer clicks and scrolling.
+        window.key_router.set_keymap(nocaps_keymap);
+        window.chrome.state.local_shortcuts.clear();
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(!window.routing_active);
+        for e in [
+            Event::KeyDown{timestamp:19,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:20,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:21,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:22,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:23,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseWheel{timestamp:24,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:300,mouse_y:300},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m6)=window.poll(&mut input);
+        assert!(input.key_held(S::LCtrl as i32),"{m6:?}");
+        assert_eq!(m6,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:25,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m7)=window.poll(&mut input);
+        assert_eq!(m7,vec![json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
     }
