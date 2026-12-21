@@ -14,10 +14,15 @@ struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State,
     menu_cache:Option<(hud::State,hud::Menu,f32,hud::Layer)> }
 use super::hud;
 /// Linux desktop shortcuts which the official client keeps local in local-first mode.
-fn is_linux_system_shortcut(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod)->bool{
+fn is_linux_system_shortcut_with_keymap(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod,keymap:fn(sdl2::keyboard::Scancode)->i32)->bool{
     use sdl2::keyboard::{Mod as M,Scancode as S};
-    if matches!(code,S::LGui|S::RGui) || keymod.intersects(M::LGUIMOD|M::RGUIMOD) {return true}
+    let eff=shortcuts::mapped_modifier_for_scancode(code,keymap).unwrap_or(code);
+    if matches!(eff,S::LGui|S::RGui) || keymod.intersects(M::LGUIMOD|M::RGUIMOD) {return true}
     Shortcut::from_event(code,keymod).is_some_and(shortcuts::is_official_system_chord)
+}
+#[cfg(test)]
+fn is_linux_system_shortcut(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod)->bool{
+    is_linux_system_shortcut_with_keymap(code,keymod,shortcuts::active_keycode_for_scancode)
 }
 fn phys_mod_mask()->sdl2::keyboard::Mod{
     use sdl2::keyboard::Mod as M;
@@ -401,10 +406,19 @@ impl Window {
             } else {
                 let pointer_flush=matches!(event,Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..})
                     || matches!(event,Event::MouseMotion{..})&&input.pointer_held();
-                if self.focused&&!was_key&&active&&pointer_flush&&self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
-                    drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
-                    if self.focused && !quit {
-                        self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
+                if self.focused&&!was_key&&pointer_flush {
+                    if active {
+                        if self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
+                            drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                            if self.focused && !quit {
+                                self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
+                            }
+                        }
+                    } else if !self.chrome.menu.open && self.needs_inactive_pointer_flush(input) {
+                        drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                        if self.focused && !quit {
+                            self.flush_inactive_modifiers_before_pointer(input,&mut messages);
+                        }
                     }
                 }
                 forward.push(event);
@@ -436,6 +450,47 @@ impl Window {
         }else{self.loading_frame(true);}}
         (quit,messages)
     }
+    fn needs_inactive_pointer_flush(&self,input:&Input)->bool{
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        if !input.enabled() {return false}
+        let allow_super=self.chrome.state.grab_keys;
+        let keymap=self.key_router.keymap();
+        for &phys in &self.phys_keys {
+            if let Some(eff)=shortcuts::mapped_modifier_for_scancode(phys,keymap) {
+                if !allow_super && matches!(eff,S::LGui|S::RGui) {continue;}
+                if !input.physical_held(phys as i32) {return true}
+            }
+        }
+        for (scan,flag) in [
+            (S::LCtrl,M::LCTRLMOD),(S::LShift,M::LSHIFTMOD),(S::LAlt,M::LALTMOD),(S::LGui,M::LGUIMOD),
+            (S::RCtrl,M::RCTRLMOD),(S::RShift,M::RSHIFTMOD),(S::RAlt,M::RALTMOD),(S::RGui,M::RGUIMOD),
+        ] {
+            if !allow_super && matches!(scan,S::LGui|S::RGui) {continue;}
+            if self.phys_mods.contains(flag) && !input.modifier_held(scan as i32) {return true}
+        }
+        false
+    }
+    fn flush_inactive_modifiers_before_pointer(&self,input:&mut Input,out:&mut Vec<serde_json::Value>){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        if !input.enabled() {return}
+        let allow_super=self.chrome.state.grab_keys;
+        let keymap=self.key_router.keymap();
+        for &phys in &self.phys_keys {
+            if let Some(eff)=shortcuts::mapped_modifier_for_scancode(phys,keymap) {
+                if !allow_super && matches!(eff,S::LGui|S::RGui) {continue;}
+                if let Some(m)=input.key_mapped(phys as i32,eff as i32,true) {out.push(m);}
+            }
+        }
+        for (scan,flag) in [
+            (S::LCtrl,M::LCTRLMOD),(S::LShift,M::LSHIFTMOD),(S::LAlt,M::LALTMOD),(S::LGui,M::LGUIMOD),
+            (S::RCtrl,M::RCTRLMOD),(S::RShift,M::RSHIFTMOD),(S::RAlt,M::RALTMOD),(S::RGui,M::RGUIMOD),
+        ] {
+            if !allow_super && matches!(scan,S::LGui|S::RGui) {continue;}
+            if self.phys_mods.contains(flag) && !input.modifier_held(scan as i32) {
+                if let Some(m)=input.press_synthetic_modifier(scan as i32) {out.push(m);}
+            }
+        }
+    }
     /// Menu, hotkeys and the control tab. Returns (consumed, needs redraw).
     fn chrome_event(&mut self,event:&Event)->(bool,bool){
         use sdl2::keyboard::{Mod,Scancode};
@@ -466,7 +521,7 @@ impl Window {
             // Local-first keeps Linux system shortcuts on the local desktop. Bound shortcuts are
             // consumed by the compositor before they reach us; also drop unbound ones so they are
             // never sent to the remote host. Key-up still passes through to release forwarded keys.
-            if !self.shortcut_routing_active() && !self.chrome.state.grab_keys && is_linux_system_shortcut(*code,*keymod) {return (true,false)}
+            if !self.shortcut_routing_active() && !self.chrome.state.grab_keys && is_linux_system_shortcut_with_keymap(*code,*keymod,self.key_router.keymap()) {return (true,false)}
         }
         if !self.chrome.menu.open {
             return match *event {
@@ -2856,6 +2911,34 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let (_,m15)=window.poll(&mut input);
         assert_eq!(m15,vec![json!({"action":"kbd_release","key":0xa2})]);
         assert!(!input.key_held(S::LCtrl as i32));
+        // Local-first with empty remote_shortcuts (inactive router): pressing Shift while Super is
+        // held drops Shift-down locally, and releasing Super before clicking/scrolling restores Shift.
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.local_shortcuts.clear();
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(!window.routing_active);
+        let _=window.poll(&mut input);
+        for e in [
+            Event::KeyDown{timestamp:42,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:43,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::LGUIMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:44,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:45,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:46,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseWheel{timestamp:47,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:300,mouse_y:300},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m16)=window.poll(&mut input);
+        assert!(input.key_held(S::LShift as i32) && !input.key_held(S::LGui as i32),"{m16:?}");
+        assert_eq!(m16,vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:48,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m17)=window.poll(&mut input);
+        assert_eq!(m17,vec![json!({"action":"kbd_release","key":0xa0})]);
+        assert!(!input.key_held(S::LShift as i32));
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
     }
