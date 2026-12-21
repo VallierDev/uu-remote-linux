@@ -342,10 +342,12 @@ impl Window {
                     if was_key&&active {match &event {
                         Event::KeyDown{scancode:Some(code),repeat:false,..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
                         Event::KeyDown{scancode:Some(_),repeat:true,..}=>self.key_router.cancel_modifiers(input,&mut messages),
-                        Event::KeyUp{scancode:Some(code),..}=>self.key_router.on_consumed_key(*code,false,input,&mut messages),
+                        Event::KeyUp{scancode:Some(code),keymod,..}=>self.key_router.on_consumed_key_with_mod(*code,*keymod,false,input,&mut messages),
                         _=>{}
-                    }} else if let Event::KeyUp{scancode:Some(code),..}=&event {
+                    }} else if let Event::KeyUp{scancode:Some(code),keymod,..}=&event {
                         let msg=match shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()) {
+                            Some(eff) if !input.physical_held(*code as i32)
+                                && keymod.intersects(mod_flag_for_scancode(eff))=>None,
                             Some(eff)=>input.key_mapped(*code as i32,eff as i32,false),
                             None=>input.key_non_modifier(*code as i32,false),
                         };
@@ -385,7 +387,7 @@ impl Window {
                     match &event {
                         Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down_op(*code,*keymod,*repeat,state.grab_keys,
                             &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
-                        Event::KeyUp{scancode:Some(code),..}=>key_router.handle_key_up_op(*code,state.grab_keys,true,input,&mut messages,&mut replay),
+                        Event::KeyUp{scancode:Some(code),keymod,..}=>key_router.handle_key_up_with_mod_op(*code,*keymod,state.grab_keys,true,input,&mut messages,&mut replay),
                         _=>{}
                     }
                 }
@@ -762,12 +764,17 @@ fn step_phys_state_with_keymap(
             else if keymod.is_empty() {mods.insert(own);}
             else {*mods=(*keymod&mask)|own;}
         }
-        Event::KeyUp{scancode:Some(code),..}=>{
+        Event::KeyUp{scancode:Some(code),keymod,..}=>{
             phys_keys.retain(|c|c!=code);
             let own=scancode_mod_flag_with_keymap(*code,keymap);
-            if !own.is_empty() && !phys_keys.iter().any(|&k|scancode_mod_flag_with_keymap(k,keymap)==own) {
+            if own.is_empty() {
+                *mods=(*keymod&mask)|phys_keys.iter().fold(sdl2::keyboard::Mod::NOMOD,|acc,&k|acc|scancode_mod_flag_with_keymap(k,keymap));
+            } else if !keymod.intersects(own) && !phys_keys.iter().any(|&k|scancode_mod_flag_with_keymap(k,keymap)==own) {
                 mods.remove(own);
+            } else {
+                mods.insert(own);
             }
+            *mods|=*keymod&mask;
         }
         _=>{}
     }
@@ -1178,8 +1185,10 @@ fn translate_actions_with_keymap(
                         }
                     }
                 },
-                Event::KeyUp{scancode:Some(s),..}=>{
+                Event::KeyUp{scancode:Some(s),keymod,..}=>{
                     match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(eff) if !input.physical_held(s as i32)
+                            && keymod.intersects(mod_flag_for_scancode(eff))=>None,
                         Some(eff)=>input.key_mapped(s as i32,eff as i32,false),
                         None=>input.key_non_modifier(s as i32,false),
                     }
@@ -2798,6 +2807,28 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             json!({"action":"mouse_release","button":1}),
             json!({"action":"kbd_release","key":0xa2}),
         ]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Regain focus while both CapsLock (Control_L) and LCtrl are already held: tap C, release
+        // CapsLock with LCTRLMOD still present, click, then release LCtrl.
+        ev.push_event(Event::Window{timestamp:34,window_id:id,win_event:WindowEvent::FocusLost}).unwrap();
+        ev.push_event(Event::Window{timestamp:35,window_id:id,win_event:WindowEvent::FocusGained}).unwrap();
+        ev.push_event(Event::KeyDown{timestamp:36,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:37,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:38,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::MouseButtonDown{timestamp:39,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:40,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        let (_,m14)=window.poll(&mut input);
+        assert!(input.key_held(S::LCtrl as i32),"{m14:?}");
+        assert_eq!(m14,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"kbd_press","key":0x43}),
+            json!({"action":"kbd_release","key":0x43}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:41,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m15)=window.poll(&mut input);
+        assert_eq!(m15,vec![json!({"action":"kbd_release","key":0xa2})]);
         assert!(!input.key_held(S::LCtrl as i32));
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
