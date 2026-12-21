@@ -100,6 +100,20 @@ impl Input {
             (!still_held).then(||json!({"action":"kbd_release","key":vk}))
         }
     }
+    pub fn press_synthetic_modifier(&mut self,eff_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+        if self.keys.contains_key(&KeySlot::Synthetic(eff_scan)) {return None}
+        let already=self.keys.values().any(|&(_,v)|v==vk);
+        self.keys.insert(KeySlot::Synthetic(eff_scan),(eff_scan,vk));
+        (!already).then(||json!({"action":"kbd_press","key":vk}))
+    }
+    pub fn release_synthetic_modifier(&mut self,eff_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        let (_,vk)=self.keys.remove(&KeySlot::Synthetic(eff_scan))?;
+        let still_held=self.keys.values().any(|&(_,v)|v==vk);
+        (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+    }
     pub fn sync_modifier(&mut self,eff_scan:i32,down:bool)->Option<Value> {
         if self.view_only {return None}
         let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
