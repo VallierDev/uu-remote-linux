@@ -4,7 +4,7 @@ use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum
 pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
-    release_modifiers_pending:bool, phys_mods:sdl2::keyboard::Mod, phys_keys:Vec<sdl2::keyboard::Scancode>,
+    activate_modifiers_pending:bool, release_modifiers_pending:bool, phys_mods:sdl2::keyboard::Mod, phys_keys:Vec<sdl2::keyboard::Scancode>,
     held_avoid_left:Vec<(u32,u8)>, deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
 struct ReplayJob { op:shortcuts::ReplayOp, held_avoid:u8, tap_avoid:u8, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
 enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
@@ -87,7 +87,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -152,7 +152,11 @@ impl Window {
         if active!=self.routing_active {
             if self.routing_active {
                 self.release_modifiers_pending=true;
+                self.activate_modifiers_pending=false;
                 self.held_avoid_left.clear();
+            } else {
+                self.activate_modifiers_pending=true;
+                self.release_modifiers_pending=false;
             }
             self.routing_active=active;
             self.key_router.reset();
@@ -273,8 +277,11 @@ impl Window {
         if std::mem::take(&mut self.release_modifiers_pending) {
             self.key_router.cancel_modifiers(input,&mut messages);
         }
-        if self.routing_active {
+        if std::mem::take(&mut self.activate_modifiers_pending) {
             input.normalize_modifiers_for_router();
+            if self.routing_active && self.focused {
+                self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
+            }
         }
         let mut forward=Vec::with_capacity(events.len());
         let mut quit=false;
@@ -286,6 +293,7 @@ impl Window {
                 Event::Window{win_event:WindowEvent::FocusLost,..}=>{
                     drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
                     self.focused=false;
+                    self.activate_modifiers_pending=false;
                     self.release_modifiers_pending=false;
                     self.phys_mods=sdl2::keyboard::Mod::NOMOD;
                     self.phys_keys.clear();
@@ -309,12 +317,13 @@ impl Window {
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
             self.key_router.set_suppress_remote(self.chrome.menu.open);
             let deactivated=std::mem::take(&mut self.release_modifiers_pending);
+            let activated_pending=std::mem::take(&mut self.activate_modifiers_pending);
             let active=was_active||self.routing_active;
             if consumed {
                 let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
                     if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD|sdl2::keyboard::Mod::RCTRLMOD)
                         && keymod.intersects(sdl2::keyboard::Mod::LALTMOD|sdl2::keyboard::Mod::RALTMOD));
-                let activated=!was_active&&self.routing_active;
+                let activated=(!was_active&&self.routing_active)||activated_pending;
                 let closed_keyup=!active&&matches!(event,Event::KeyUp{scancode:Some(_),..});
                 if (was_key&&active)||activated||deactivated||closed_keyup||files_chord {
                     drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
@@ -2684,6 +2693,38 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         ev.push_event(Event::KeyUp{timestamp:25,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
         let (_,m7)=window.poll(&mut input);
         assert_eq!(m7,vec![json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Active routing across multiple poll ticks with nocaps_keymap: hold CapsLock, begin a
+        // Ctrl-drag, press LCtrl, move the pointer, then release only LCtrl on separate polls.
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let _=window.poll(&mut input);
+        ev.push_event(Event::KeyDown{timestamp:26,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m8)=window.poll(&mut input);
+        assert!(m8.is_empty());
+        ev.push_event(Event::MouseButtonDown{timestamp:27,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseMotion{timestamp:28,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x:310,y:300,xrel:10,yrel:0}).unwrap();
+        let (_,m9)=window.poll(&mut input);
+        assert_eq!(m9[0],json!({"action":"kbd_press","key":0xa2}));
+        assert_eq!(m9[1],json!({"action":"mouse_press","button":1}));
+        assert!(input.key_held(S::LCtrl as i32) && input.key_held(S::CapsLock as i32));
+        ev.push_event(Event::KeyDown{timestamp:29,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m10)=window.poll(&mut input);
+        assert!(m10.is_empty());
+        ev.push_event(Event::MouseMotion{timestamp:30,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x:320,y:300,xrel:10,yrel:0}).unwrap();
+        let (_,m11)=window.poll(&mut input);
+        assert!(!m11.iter().any(|m|m["action"]=="kbd_press"||m["action"]=="kbd_release"),"{m11:?}");
+        ev.push_event(Event::KeyUp{timestamp:31,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m12)=window.poll(&mut input);
+        assert!(m12.is_empty() && input.key_held(S::LCtrl as i32),"CapsLock must still own remote Ctrl across polls: {m12:?}");
+        ev.push_event(Event::MouseButtonUp{timestamp:32,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:320,y:300}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:33,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m13)=window.poll(&mut input);
+        assert_eq!(m13,vec![
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
         assert!(!input.key_held(S::LCtrl as i32));
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");

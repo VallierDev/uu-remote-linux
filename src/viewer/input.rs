@@ -90,7 +90,6 @@ impl Input {
             let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
             if self.keys.contains_key(&KeySlot::Physical(phys_scan)) {return None}
             let already=self.keys.values().any(|&(_,v)|v==vk);
-            self.keys.remove(&KeySlot::Synthetic(eff_scan));
             self.keys.insert(KeySlot::Physical(phys_scan),(eff_scan,vk));
             (!already).then(||json!({"action":"kbd_press","key":vk}))
         }else{
