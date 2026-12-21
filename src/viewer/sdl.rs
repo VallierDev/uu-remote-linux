@@ -346,9 +346,7 @@ impl Window {
                         _=>{}
                     }} else if let Event::KeyUp{scancode:Some(code),keymod,..}=&event {
                         let msg=match shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()) {
-                            Some(eff) if !input.physical_held(*code as i32)
-                                && keymod.intersects(mod_flag_for_scancode(eff))=>None,
-                            Some(eff)=>input.key_mapped(*code as i32,eff as i32,false),
+                            Some(eff)=>input.release_nonrouted_modifier(*code as i32,eff as i32,keymod.intersects(mod_flag_for_scancode(eff))),
                             None=>input.key_non_modifier(*code as i32,false),
                         };
                         if let Some(m)=msg {messages.push(m);}
@@ -1187,9 +1185,7 @@ fn translate_actions_with_keymap(
                 },
                 Event::KeyUp{scancode:Some(s),keymod,..}=>{
                     match shortcuts::mapped_modifier_for_scancode(s,keymap) {
-                        Some(eff) if !input.physical_held(s as i32)
-                            && keymod.intersects(mod_flag_for_scancode(eff))=>None,
-                        Some(eff)=>input.key_mapped(s as i32,eff as i32,false),
+                        Some(eff)=>input.release_nonrouted_modifier(s as i32,eff as i32,keymod.intersects(mod_flag_for_scancode(eff))),
                         None=>input.key_non_modifier(s as i32,false),
                     }
                 },
@@ -1738,6 +1734,36 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let (_,out4)=translate_actions_with_keymap([key(S::CapsLock,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
         assert_eq!(out4,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
         assert!(input.release_all().is_empty());
+        // Refocus with CapsLock held, tap C (creates Synthetic(LCtrl)), press LCtrl, then release both.
+        for release_caps_first in [true,false] {
+            let mut input=Input::default();let mut focused=false;let mut files=false;
+            let (_,out5)=translate_actions_with_keymap([
+                focus(WindowEvent::FocusGained),
+                key(S::C,true,M::LCTRLMOD),
+                key(S::C,false,M::LCTRLMOD),
+                key(S::LCtrl,true,M::LCTRLMOD),
+            ],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert_eq!(codes(&out5),vec![("kbd_press",0xa2),("kbd_press",0x43),("kbd_release",0x43)]);
+            let (first,second)=if release_caps_first{(S::CapsLock,S::LCtrl)}else{(S::LCtrl,S::CapsLock)};
+            let (_,out6)=translate_actions_with_keymap([key(first,false,M::LCTRLMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert!(out6.is_empty()&&input.key_held(S::LCtrl as i32),"release_caps_first={release_caps_first}: {out6:?}");
+            let (_,out7)=translate_actions_with_keymap([key(second,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert_eq!(out7,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+            assert!(!input.key_held(S::LCtrl as i32));
+        }
+        // Refocus with both CapsLock and LCtrl already held, tap C, release CapsLock, then release LCtrl.
+        let mut input=Input::default();let mut focused=false;let mut files=false;
+        let (_,out8)=translate_actions_with_keymap([
+            focus(WindowEvent::FocusGained),
+            key(S::C,true,M::LCTRLMOD),
+            key(S::C,false,M::LCTRLMOD),
+            key(S::CapsLock,false,M::LCTRLMOD),
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(codes(&out8),vec![("kbd_press",0xa2),("kbd_press",0x43),("kbd_release",0x43)]);
+        assert!(input.key_held(S::LCtrl as i32));
+        let (_,out9)=translate_actions_with_keymap([key(S::LCtrl,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out9,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
     }
 }
 

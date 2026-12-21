@@ -118,6 +118,25 @@ impl Input {
         if !matches!(self.keys.get(&KeySlot::Physical(phys_scan)),Some(&(Some(_),_))) {return None}
         self.release_physical(phys_scan)
     }
+    pub fn release_nonrouted_modifier(&mut self,phys_scan:i32,eff_scan:i32,still_depressed:bool)->Option<Value> {
+        if self.view_only {return None}
+        let has_other_phys=self.keys.iter().any(|(&slot,&(m,_))|{
+            m==Some(eff_scan)&&matches!(slot,KeySlot::Physical(p) if p!=phys_scan)
+        });
+        let removed=if let Some(entry)=self.keys.remove(&KeySlot::Physical(phys_scan)) {
+            if still_depressed && !has_other_phys {
+                self.keys.entry(KeySlot::Synthetic(eff_scan)).or_insert(entry);
+            }
+            Some(entry)
+        } else if !still_depressed || has_other_phys {
+            self.keys.remove(&KeySlot::Synthetic(eff_scan))
+        } else {
+            None
+        }?;
+        let vk=removed.1;
+        let still_held=self.keys.values().any(|&(_,v)|v==vk);
+        (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+    }
     pub fn press_synthetic_modifier(&mut self,eff_scan:i32)->Option<Value> {
         if self.view_only {return None}
         let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
