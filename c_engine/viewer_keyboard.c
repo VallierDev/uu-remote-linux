@@ -215,12 +215,12 @@ static uint32_t modifier_mask_for_evdev(uint32_t key) {
     return 0u;
 }
 
-static unsigned collect_mod_keys(uint32_t mods, uint32_t key, unsigned mod_keys[4]) {
+static unsigned collect_mod_keys(uint32_t mods, uint32_t key, uint32_t avoid_left, unsigned mod_keys[4]) {
     unsigned mod_count = 0;
-    if (mods & 4u) mod_keys[mod_count++] = (key == 29u) ? 97u : 29u;
-    if (mods & 8u) mod_keys[mod_count++] = (key == 56u) ? 100u : 56u;
-    if (mods & 1u) mod_keys[mod_count++] = (key == 42u) ? 54u : 42u;
-    if (mods & 64u) mod_keys[mod_count++] = (key == 125u) ? 126u : 125u;
+    if (mods & 4u) mod_keys[mod_count++] = (key == 29u || ((avoid_left & 4u) && key != 97u)) ? 97u : 29u;
+    if (mods & 8u) mod_keys[mod_count++] = (key == 56u || ((avoid_left & 8u) && key != 100u)) ? 100u : 56u;
+    if (mods & 1u) mod_keys[mod_count++] = (key == 42u || ((avoid_left & 1u) && key != 54u)) ? 54u : 42u;
+    if (mods & 64u) mod_keys[mod_count++] = (key == 125u || ((avoid_left & 64u) && key != 126u)) ? 126u : 125u;
     return mod_count;
 }
 
@@ -318,14 +318,14 @@ static void send_chord_up(struct wl_proxy *vk, uint32_t mods, uint32_t key, uint
 /* mods is the XKB modifier mask: Shift=1, Ctrl=4, Alt=8, Super=64. key is a Linux evdev keycode.
    When keysym_lo is non-zero, override key+8 in the virtual keymap so active non-US layouts replay
    the exact logical symbol (including characters absent from US QWERTY). */
-int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t keysym_lo, uint32_t keysym_hi) {
+int uu_viewer_keyboard_replay(uint32_t mods, uint32_t key, uint32_t avoid_left, uint32_t keysym_lo, uint32_t keysym_hi) {
     if (!key && !mods) return 0;
     uint32_t key_mod = modifier_mask_for_evdev(key);
     struct wl_display *display = NULL;
     struct wl_proxy *vk = NULL;
     if (!open_virtual_keyboard(key, key_mod, keysym_lo, keysym_hi, &display, &vk)) return 0;
     unsigned mod_keys[4];
-    unsigned mod_count = collect_mod_keys(mods, key, mod_keys);
+    unsigned mod_count = collect_mod_keys(mods, key, avoid_left, mod_keys);
     send_chord_down(vk, mods, key, key_mod, mod_keys, mod_count);
     api.flush(display);
     usleep(20000);
@@ -364,7 +364,7 @@ static int release_held_slot(struct held_vk *s) {
     return ok;
 }
 
-int uu_viewer_keyboard_hold(uint32_t mods, uint32_t key, uint32_t keysym_lo, uint32_t keysym_hi) {
+int uu_viewer_keyboard_hold(uint32_t mods, uint32_t key, uint32_t avoid_left, uint32_t keysym_lo, uint32_t keysym_hi) {
     if (!key && !mods) return 0;
     struct held_vk stale = {0};
     pthread_mutex_lock(&held_lock);
@@ -383,7 +383,7 @@ int uu_viewer_keyboard_hold(uint32_t mods, uint32_t key, uint32_t keysym_lo, uin
     struct wl_proxy *vk = NULL;
     if (!open_virtual_keyboard(key, key_mod, keysym_lo, keysym_hi, &display, &vk)) return 0;
     unsigned mod_keys[4];
-    unsigned mod_count = collect_mod_keys(mods, key, mod_keys);
+    unsigned mod_count = collect_mod_keys(mods, key, avoid_left, mod_keys);
     send_chord_down(vk, mods, key, key_mod, mod_keys, mod_count);
     api.flush(display);
     if (api.roundtrip(display) < 0) {

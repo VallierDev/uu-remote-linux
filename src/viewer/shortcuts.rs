@@ -162,12 +162,7 @@ impl Shortcut {
         Some(Self { mods: mods_from_sdl(keymod), key: code })
     }
     pub fn xkb_modmask(self) -> u32 {
-        let mut mask = 0;
-        if self.mods & MOD_SHIFT != 0 { mask |= 1; }
-        if self.mods & MOD_CTRL != 0 { mask |= 4; }
-        if self.mods & MOD_ALT != 0 { mask |= 8; }
-        if self.mods & MOD_SUPER != 0 { mask |= 64; }
-        mask
+        xkb_modmask_from_bits(self.mods)
     }
     pub fn evdev_key(self) -> Option<u32> { scancode_to_evdev(self.key).map(u32::from) }
     pub fn can_encode_remote_for(self, mac: bool) -> bool {
@@ -299,10 +294,23 @@ pub fn scancode_to_evdev(code: Scancode) -> Option<u16> {
     })
 }
 
+pub fn xkb_modmask_from_bits(mods: u8) -> u32 {
+    let mut mask = 0;
+    if mods & MOD_SHIFT != 0 { mask |= 1; }
+    if mods & MOD_CTRL != 0 { mask |= 4; }
+    if mods & MOD_ALT != 0 { mask |= 8; }
+    if mods & MOD_SUPER != 0 { mask |= 64; }
+    mask
+}
+
 /// Whether a queued keydown was produced by our own virtual-keyboard replay rather than the
-/// physical keyboard. Replay injects left-side modifiers (or the opposite side when `chord.key`
-/// is itself that left-side modifier) and the exact chord modifiers.
+/// physical keyboard. Replay injects left-side modifiers unless `avoid_left` or `chord.key`
+/// selects the right-side counterpart, and sets the exact chord modifiers.
 pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> bool {
+    is_replay_generated_key_avoiding(chord, 0, code, keymod)
+}
+
+pub fn is_replay_generated_key_avoiding(chord: Shortcut, avoid_left: u8, code: Scancode, keymod: Mod) -> bool {
     let mods = mods_from_sdl(keymod);
     let key_bit = modifier_bit(chord.key).unwrap_or(0);
     let full_mods = mods == chord.mods || mods == (chord.mods | key_bit);
@@ -311,13 +319,13 @@ pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> 
     }
     if let Some(bit) = modifier_bit(code) {
         let expected = match bit {
-            MOD_CTRL if chord.key == Scancode::LCtrl => Scancode::RCtrl,
+            MOD_CTRL if chord.key == Scancode::LCtrl || ((avoid_left & MOD_CTRL != 0) && chord.key != Scancode::RCtrl) => Scancode::RCtrl,
             MOD_CTRL => Scancode::LCtrl,
-            MOD_ALT if chord.key == Scancode::LAlt => Scancode::RAlt,
+            MOD_ALT if chord.key == Scancode::LAlt || ((avoid_left & MOD_ALT != 0) && chord.key != Scancode::RAlt) => Scancode::RAlt,
             MOD_ALT => Scancode::LAlt,
-            MOD_SHIFT if chord.key == Scancode::LShift => Scancode::RShift,
+            MOD_SHIFT if chord.key == Scancode::LShift || ((avoid_left & MOD_SHIFT != 0) && chord.key != Scancode::RShift) => Scancode::RShift,
             MOD_SHIFT => Scancode::LShift,
-            MOD_SUPER if chord.key == Scancode::LGui => Scancode::RGui,
+            MOD_SUPER if chord.key == Scancode::LGui || ((avoid_left & MOD_SUPER != 0) && chord.key != Scancode::RGui) => Scancode::RGui,
             MOD_SUPER => Scancode::LGui,
             _ => return false,
         };
@@ -327,6 +335,10 @@ pub fn is_replay_generated_key(chord: Shortcut, code: Scancode, keymod: Mod) -> 
 }
 
 pub fn replay_injected_modifier_scancodes(chord: Shortcut) -> Vec<Scancode> {
+    replay_injected_modifier_scancodes_avoiding(chord, 0)
+}
+
+pub fn replay_injected_modifier_scancodes_avoiding(chord: Shortcut, avoid_left: u8) -> Vec<Scancode> {
     let mut out = Vec::with_capacity(4);
     for (bit, left, right) in [
         (MOD_CTRL, Scancode::LCtrl, Scancode::RCtrl),
@@ -335,14 +347,19 @@ pub fn replay_injected_modifier_scancodes(chord: Shortcut) -> Vec<Scancode> {
         (MOD_SUPER, Scancode::LGui, Scancode::RGui),
     ] {
         if chord.mods & bit != 0 {
-            out.push(if chord.key == left { right } else { left });
+            let use_right = chord.key == left || ((avoid_left & bit != 0) && chord.key != right);
+            out.push(if use_right { right } else { left });
         }
     }
     out
 }
 
 pub fn replay_injected_scancodes(chord: Shortcut) -> Vec<Scancode> {
-    let mut out = replay_injected_modifier_scancodes(chord);
+    replay_injected_scancodes_avoiding(chord, 0)
+}
+
+pub fn replay_injected_scancodes_avoiding(chord: Shortcut, avoid_left: u8) -> Vec<Scancode> {
+    let mut out = replay_injected_modifier_scancodes_avoiding(chord, avoid_left);
     if !out.contains(&chord.key) { out.push(chord.key); }
     out
 }
@@ -424,8 +441,12 @@ pub fn active_keycode_for_scancode(code: Scancode) -> i32 {
     if mapped != 0 { mapped } else { us_keycode_for_scancode(code) }
 }
 
+pub fn mapped_modifier_for_scancode(code: Scancode, keymap: fn(Scancode) -> i32) -> Option<Scancode> {
+    ShortcutRouter::mapped_modifier_for_keycode(keymap(code))
+}
+
 pub fn active_modifier_scancode(code: Scancode) -> Option<Scancode> {
-    ShortcutRouter::mapped_modifier_for_keycode(active_keycode_for_scancode(code))
+    mapped_modifier_for_scancode(code, active_keycode_for_scancode)
 }
 
 fn modifier_from_token(token: &str) -> Option<Scancode> {
@@ -752,14 +773,17 @@ impl ReplayOp {
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    fn uu_viewer_keyboard_replay(mods: u32, key: u32, keysym_lo: u32, keysym_hi: u32) -> i32;
-    fn uu_viewer_keyboard_hold(mods: u32, key: u32, keysym_lo: u32, keysym_hi: u32) -> i32;
+    fn uu_viewer_keyboard_replay(mods: u32, key: u32, avoid_left: u32, keysym_lo: u32, keysym_hi: u32) -> i32;
+    fn uu_viewer_keyboard_hold(mods: u32, key: u32, avoid_left: u32, keysym_lo: u32, keysym_hi: u32) -> i32;
     fn uu_viewer_keyboard_release(key: u32) -> i32;
     fn uu_viewer_keyboard_release_all();
     fn uu_viewer_xkb_symbol_from_name(name: *const libc::c_char, out_utf32: *mut u32) -> i32;
     fn uu_viewer_xkb_keysyms_for_utf32(utf32: u32, out_lo: *mut u32, out_hi: *mut u32);
 }
 pub fn execute_replay_op(op: ReplayOp, keysyms: (u32, u32)) -> bool {
+    execute_replay_op_avoiding(op, 0, keysyms)
+}
+pub fn execute_replay_op_avoiding(op: ReplayOp, avoid_left: u8, keysyms: (u32, u32)) -> bool {
     let chord = op.chord();
     let Some(key) = chord.evdev_key() else {
         if let ReplayOp::Release { held, .. } = op {
@@ -769,18 +793,19 @@ pub fn execute_replay_op(op: ReplayOp, keysyms: (u32, u32)) -> bool {
     };
     #[cfg(target_os = "linux")]
     {
+        let avoid = xkb_modmask_from_bits(avoid_left);
         // SAFETY: the C helpers read plain scalar values and dynamically load Wayland.
         unsafe {
             match op {
-                ReplayOp::Tap(_) => uu_viewer_keyboard_replay(chord.xkb_modmask(), key, keysyms.0, keysyms.1) != 0,
-                ReplayOp::Hold(_) => uu_viewer_keyboard_hold(chord.xkb_modmask(), key, keysyms.0, keysyms.1) != 0,
+                ReplayOp::Tap(_) => uu_viewer_keyboard_replay(chord.xkb_modmask(), key, avoid, keysym_lo_hi(keysyms).0, keysym_lo_hi(keysyms).1) != 0,
+                ReplayOp::Hold(_) => uu_viewer_keyboard_hold(chord.xkb_modmask(), key, avoid, keysym_lo_hi(keysyms).0, keysym_lo_hi(keysyms).1) != 0,
                 ReplayOp::Release { held, chord } => {
                     let Some(held_key) = held.evdev_key() else { return false; };
                     let released = uu_viewer_keyboard_release(held_key) != 0;
                     if held == chord {
                         released
                     } else {
-                        let tapped = uu_viewer_keyboard_replay(chord.xkb_modmask(), key, keysyms.0, keysyms.1) != 0;
+                        let tapped = uu_viewer_keyboard_replay(chord.xkb_modmask(), key, avoid, keysym_lo_hi(keysyms).0, keysym_lo_hi(keysyms).1) != 0;
                         released && tapped
                     }
                 }
@@ -789,10 +814,12 @@ pub fn execute_replay_op(op: ReplayOp, keysyms: (u32, u32)) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (key, keysyms);
+        let _ = (avoid_left, key, keysyms);
         false
     }
 }
+#[cfg(target_os = "linux")]
+fn keysym_lo_hi(keysyms: (u32, u32)) -> (u32, u32) { keysyms }
 pub fn release_local_hold(shortcut: Shortcut) {
     #[cfg(target_os = "linux")]
     if let Some(key) = shortcut.evdev_key() {
@@ -897,6 +924,9 @@ impl ShortcutRouter {
     }
     pub fn set_keymap(&mut self, keymap: fn(Scancode) -> i32) {
         self.keymap = keymap;
+    }
+    pub fn keymap(&self) -> fn(Scancode) -> i32 {
+        self.keymap
     }
     pub fn set_suppress_remote(&mut self, suppress: bool) {
         self.suppress_remote = suppress;
