@@ -215,8 +215,9 @@ pub async fn run() -> Result<(), String> {
     line("encoder probe", probe_text);
     line("encoder", format!("{:?} (source={}; UU_VIDEO_ENCODER={env_enc})", selection.encoder, crate::video_select::encoder_source_label(selection.encoder_source)));
     line("codec", format!("{codec} (source={})", crate::video_select::source_label(selection.codec_source)));
-    // Both codecs offered: hardware prefers H.265, CPU stays H.264 unless the preference forces one.
-    let resolved = crate::capture_setting::pick_codec(true, true, crate::video_select::codec_force(selection.codec_pref), crate::video_select::hardware(selection.encoder));
+    // Mirror desktop codec negotiation; a compiled-in FFmpeg encoder is not sufficient.
+    let hevc = crate::video::hevc_available(selection).await;
+    let resolved = crate::capture_setting::pick_codec(true, hevc, crate::video_select::codec_force(selection.codec_pref), crate::video_select::hardware(selection.encoder));
     line("resolved codec", format!("{resolved:?}"));
     match crate::video::ffmpeg_encoders().await {
         Some(found) => line("ffmpeg encoders", if found.is_empty() { "none of libx264/libx265/nvenc/vaapi".to_owned() } else { found.join(", ") }),

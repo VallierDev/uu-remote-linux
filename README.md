@@ -461,8 +461,8 @@ systemctl --user restart uuremote-native.service
 | `UU_PORTAL_CURSOR_MODE` | 启动时的光标模式：`embedded` 让合成器把指针画进抓屏流，默认隐藏。运行中按客户端发来的相对/绝对位移自动切换；每次切换重建一次 portal 会话，画面和输入短暂中断 |
 | `UU_TERMINAL_SHORTCUTS=0` | 关闭终端窗口里的 Ctrl+V 粘贴转换 |
 | `UU_MAC_SHORTCUTS=0` | Mac 控制端：Command 立即作为 Super 透传，不再延迟、不把 Cmd+C/V/A/F/X/Z 转成 Ctrl（niri/Hyprland/Sway 等用 Super 的窗口管理器） |
-| `UU_VIDEO_ENCODER` | `cpu` 强制 CPU；`vaapi` 显式启用 Intel/AMD 硬编；`nvenc` 强制 NVENC；未设置或 `auto` 时后台探测（每个候选编码一帧，限时 3 秒）。有 NVIDIA 驱动时顺序是 NVENC → CPU；没有 NVIDIA 时只有 CPU，不探测。探测未完成就建流则沿用旧规则（有 NVIDIA 用 NVENC，否则 CPU）。自行编译的 `--features inproc-av` 上，仅 X11 会先走进程内引擎：外部 FFmpeg 探测失败时记为 `native_unprobed`，沿用旧规则（NVENC）；Wayland、portal、KMS 回退 CPU。只有 CPU 时跳过探测，记为 `not probed (only candidate)`。探测成功和这种只含 CPU 的跳过会缓存到 NVIDIA 是否存在发生变化为止（`/proc/driver/nvidia/version` 或 `/dev/nvidia0`）。之后的桌面连接在后台再探测一次（不挡住这一路，仍用缓存的编码器）。NVENC 探测失败、选用 CPU 时只缓存 10 分钟；到期后下一次桌面连接同样在后台再探测一次，再次失败则重新计 10 分钟。显式 `cpu` / `vaapi` / `nvenc` 不启动探测。`native_unprobed` 不算失败缓存。优先级低于 `host_settings.json` 里非 `auto` 的 `video_encoder`。VAAPI 要等 #33 解决后才会进入 auto |
-| `UU_VAAPI_BUFFER_MS` | VAAPI 的 VBV 缓冲（10–1000 ms，仅 `UU_VIDEO_ENCODER=vaapi` 时生效）；高分辨率下关键帧被压糊时用它换稳定画质 |
+| `UU_VIDEO_ENCODER` | `cpu` 强制软件编码；`vaapi` 显式选择 Intel/AMD 硬编；`nvenc` 强制 NVENC；`auto` 或未设置则按可用设备探测 NVENC → Intel VAAPI → CPU。非 `auto` 的持久化设置优先。 |
+| `UU_VAAPI_BUFFER_MS` | VAAPI 的 VBV 缓冲（10–1000 ms，选中 VAAPI 时生效）；高分辨率下关键帧被压糊时用它换稳定画质 |
 | `UU_NVENC_BUFFER_MS` | NVENC 的 VBV 缓冲（10–1000 ms，仅 NVENC 生效，含进程内引擎）；默认与 libx264 相同，取 1 秒码率上限并限制在 500–8000 kbit，高分辨率关键帧不再被压糊、按 GOP 周期闪烁（#103）。弱网下想要更小的低延迟缓冲可设小值（如 `50`） |
 | `UU_VIDEO_FPS_ADAPT=1` | 弱网自适应帧率（默认关闭）：码率上限已降到 800k 仍持续拥塞时逐级降帧（60→45→30…），恢复后再升回。跨境/丢包链路上升级后仍花屏、发糊时建议开启（#259） |
 | `UU_PORTAL_APP_ID=uu-remote-linux` | 通过 Portal Registry 注册调用方 app_id（默认不注册，app_id 为空）。用于在 KDE 给这个 app_id 永久授权，锁屏冷连接时不再弹授权框；改变后需在本机重新授权一次（#266，实验性） |
@@ -480,7 +480,7 @@ systemctl --user restart uuremote-native.service
 
 开启后主机还会经 TCP/TLS 连接云端 TURN 中继（使用 `HTTPS_PROXY`/`ALL_PROXY` 里的无认证 `http://` 代理做 CONNECT，没有代理则直连），适用于 UDP 到不了 TURN 服务器、只有 TCP/代理能出网的主机；TURN 证书按 CA 链校验，云端下发的 TURN 地址是 IP 时容忍名称不匹配（媒体本身由 DTLS-SRTP 端到端加密）。默认（不开代理）只用 UDP 中继，行为不变。**这不创建任何新的网络出口**：登录、信令和媒体仍需各自有允许使用的网络路径。连接器只返回固定错误类别/HTTP 状态；不要为诊断开启会记录 URL/认证信息的依赖库 TRACE 日志。
 
-「远程结束后自动锁屏」「静音运行」等设置保存在 `~/.config/uuremote/host_settings.json`。同一文件里的 `local_unlock`（Windows 控制端兜底解锁，见「锁屏与自动解锁」）用 `uuremote-server set-unlock on|off` 写入（非法参数退出码 2），默认关闭；每次桌面连接时读盘，下一条连接即生效，无需重启。同一文件里的 `video_encoder`（`auto`/`cpu`/`vaapi`/`nvenc`）和 `video_codec`（`auto`/`h264`/`h265`）用 `uuremote-server set-encoder`、`uuremote-server set-codec` 写入（非法参数退出码 2）。非 `auto` 的值优先于 `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`；`auto` 或留空则落到环境变量，再落到 auto（有 NVIDIA 时 NVENC 优先，失败再 CPU；没有 NVIDIA 时就是 CPU，不探测；codec 仍是硬件优先 H.265、CPU 用 H.264）。探测在启动时后台进行，不挡住第一路出图。成功结果缓存到进程退出，但 NVIDIA 是否存在（`/proc/driver/nvidia/version` 或 `/dev/nvidia0`）与报告不一致时，下一次桌面连接会在后台再探测一次（`warm_auto_probe`），这一路仍用缓存的编码器，直到新结果写入。NVENC 失败只缓存 10 分钟，到期后的桌面连接同样在后台再探测一次，这一路仍用当前结果。`set-encoder` 和 `set-codec` 写完后若 `host.pid` 指向正在运行的本程序，都会发 `SIGUSR2`：编码器变化时进行中的桌面流立刻换编码器（不断开，沿用本会话已协商的 codec；新编码器起不来时按进程内 → FFmpeg 进程 → CPU 回退）。手改文件后可 `kill -USR2 $(cat ~/.config/uuremote/host.pid)`。`SIGUSR2` 不重新探测。codec 偏好仍在下次建立桌面连接时生效（运行中的 host 只记日志，不重开编码）。显式 `vaapi` 请求真彩时仍用 VAAPI、编码 4:2:0，并在 CaptureSettingSync 的 field 3 回报 4:2:0。所选编码器在本机不可用时，建流回退 CPU 并记 warning。VAAPI 进入 auto 要等 #33。
+「远程结束后自动锁屏」「静音运行」等设置保存在 `~/.config/uuremote/host_settings.json`。同一文件里的 `local_unlock`（Windows 控制端兜底解锁，见「锁屏与自动解锁」）用 `uuremote-server set-unlock on|off` 写入（非法参数退出码 2），默认关闭；每次桌面连接时读盘，下一条连接即生效，无需重启。同一文件里的 `video_encoder`（`auto`/`cpu`/`vaapi`/`nvenc`）和 `video_codec`（`auto`/`h264`/`h265`）用 `uuremote-server set-encoder`、`uuremote-server set-codec` 写入（非法参数退出码 2）。非 `auto` 的值优先于 `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`；`auto` 或留空则落到环境变量，再落到 auto（NVENC → Intel VAAPI → CPU）。启动会后台实编一帧探测；Intel 首次桌面连接会等待正在进行的初始探测。硬件探测失败回退 CPU，缓存 10 分钟，到期后的新连接触发后台重探；GPU 是否可用发生变化也会重探。`set-encoder` 和 `set-codec` 写完后若 `host.pid` 指向正在运行的本程序，都会发 `SIGUSR2`：编码器变化时进行中的桌面流立刻换编码器（不断开，沿用本会话已协商的 codec；新编码器起不来时按进程内 → FFmpeg 进程 → CPU 回退）。手改文件后可 `kill -USR2 $(cat ~/.config/uuremote/host.pid)`。`SIGUSR2` 不重新探测。codec 偏好仍在下次建立桌面连接时生效（运行中的 host 只记日志，不重开编码）。显式 `vaapi` 请求真彩时仍用 VAAPI、编码 4:2:0，并在 CaptureSettingSync 的 field 3 回报 4:2:0。所选编码器不可用时会记录 warning；Intel VAAPI 不支持 H.265 时，自动模式使用 GPU H.264，不用 CPU H.265 冒充硬编能力。
 
 上表的环境变量也可以统一写进 `~/.config/uuremote/env.conf`（与 `config.json` 同目录）：每行一条 `KEY=VALUE`，行首 `#` 为整行注释（值里可以含 `#`），只接受 `UU_` 开头的大写设置名（`UU_CONFIG` 除外——它会把配置文件指向别处，只认真实环境）；真实环境里已存在的变量优先（unit 里的 `Environment=` 仍是覆盖层），文件只在启动时读取，改完重启服务生效。账号凭据（`UU_TOKEN` / `UU_CSRF` / `UU_USER_ID` / `UU_SIGN_KEY` / `UU_SYSTEM_ID`）不允许写在这里，凭据仍归 `config.json` 或真实环境，非法行会记日志（只记行号和设置名，不记值）。适合把重装 systemd unit 后会丢的调优项（如 `UU_FT_BLOCK`、`UU_DESKTOP_BACKEND`）固定下来。
 
@@ -578,8 +578,14 @@ Hyprland 原生采集可选启用 **DMA-BUF → 进程内 VAAPI**，并根据画
 
 `UU_VIDEO_ENCODER=vaapi` 或 `set-encoder vaapi` 显式选择 Intel/AMD H.264 VAAPI。
 `UU_VAAPI_DEVICE` 默认 `/dev/dri/renderD128`，运行用户需要 render 节点权限。
-`auto` 有 NVIDIA 驱动时是 NVENC → CPU，没有 NVIDIA 时是 CPU。VAAPI 只通过显式选择启用，进入 auto 要等 #33。
+`auto` 按 NVENC → Intel VAAPI → CPU 探测。AMD VAAPI 仍需显式开启。
 设备或驱动初始化失败会明确警告并回退 libx264。外部 FFmpeg 先转 NV12 再上传硬件帧。
+Ubuntu 24.04 的 Intel UHD 620 实测：`intel-media-va-driver-non-free:amd64`（multiverse）
+支持本项目所需的 H.264/H.265 VBR 硬编。免费的 `intel-media-va-driver:amd64` 在该设备
+只提供 H.264 CQP，不满足本项目的码率控制要求，不会选为硬编。
+驱动装好后用新二进制运行 `uuremote-server doctor` 查看探测结果，接入控制端后看
+`Desktop encoder:` 日志是否为 `h264_vaapi` 或 `hevc_vaapi`。
+X11 抓屏、颜色转换和上传仍消耗 CPU，并非零拷贝。
 VBR 使用控制端码率预设及 CQ 对应的最小 QP，无 B 帧、async depth=1，并保留现有 GOP/VFR 规则。
 Intel 核显（UHD 770，iHD 驱动）已实机验收：默认的外部 FFmpeg 管线用官方 Mac 控制端测试了各档画质、帧率、缩放和重连，全程硬件编码、无回退，CPU 占用比 libx264 低约 40%（该数字为 FFmpeg 进程管线时代的测量）。AMD 核显已在**进程内原生引擎**上实机验收（`--features inproc-av`）：官方 Mac 客户端的端到端会话在 HawkPoint（Mesa 26.2.3）与 Cezanne（Mesa 26.2.5）上通过验收（HEVC，含画质档、帧率、缩放）；Cezanne 上另以探测验证了 H.264 与两条采集路径——XShm 上传（码流可解码、画面正确）与 DRI3 DMA-BUF 零拷贝导入。同机实测（1920×1200@60，Cezanne iGPU + RTX 3050 Ti 双显卡）：进程内 VAAPI 每帧编码 CPU 约为 libx264（FFmpeg 管线 superfast）的 **1/12**、进程内 NVENC 的 **1/5**；外部 FFmpeg 进程管线（预编译包使用）在 AMD 上未单独验证。
 

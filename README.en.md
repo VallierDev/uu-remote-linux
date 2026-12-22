@@ -503,7 +503,7 @@ Common environment variables:
 | `UU_PORTAL_CURSOR_MODE` | Startup cursor mode: `embedded` draws the compositor pointer into the stream; hidden by default. The host switches at runtime as the viewer sends relative or absolute motion. A switch rebuilds the portal session and interrupts picture and input for a moment |
 | `UU_TERMINAL_SHORTCUTS=0` | Disable the Ctrl+V paste rewrite in terminal windows |
 | `UU_MAC_SHORTCUTS=0` | Mac controller: pass Command through as Super immediately, no hold-back and no Cmd+C/V/A/F/X/Z → Ctrl rewrite (for Super-based window managers such as niri/Hyprland/Sway) |
-| `UU_VIDEO_ENCODER` | `cpu`: libx264; `vaapi`: opt-in Intel/AMD; `nvenc`: force NVENC; unset or `auto`: a background probe (one synthetic IDR per candidate, 3 s each). With an NVIDIA driver the order is NVENC then CPU; without one the only candidate is CPU and the probe is skipped. A session that starts before the probe finishes uses the previous rule (NVENC if NVIDIA is present, else CPU). On a self-built `--features inproc-av` binary, a process-only failure of NVENC when the in-process engine would try it first on X11 is logged `native_unprobed` and keeps the previous NVENC choice (Wayland, portal, and KMS fall back to CPU). The skipped CPU-only probe is logged `not probed (only candidate)`. A successful probe and that CPU-only skip stay cached while NVIDIA presence matches the report. A later desktop connection whose presence differs starts one background re-probe and still uses the cached encoder until the new result is stored. A hardware-candidate failure (NVENC failed, CPU chosen) is kept for 10 minutes; the next desktop connection after that starts the same re-probe and still uses the cached encoder until the new result is stored. Explicit `cpu` / `vaapi` / `nvenc` does not start the probe. Another failure restarts the 10 minutes. `native_unprobed` is not a temporary failure. A non-`auto` `video_encoder` in `host_settings.json` wins. VAAPI stays out of auto until #33 |
+| `UU_VIDEO_ENCODER` | `cpu`: software; `vaapi`: opt-in Intel/AMD; `nvenc`: force NVENC. Unset or `auto` probes detected NVENC → Intel VAAPI → CPU. A non-`auto` setting in `host_settings.json` wins. |
 | `UU_VAAPI_BUFFER_MS` | VAAPI VBV buffer in ms (10-1000, VAAPI only); raise it when keyframes are squeezed into a blur at high resolution |
 | `UU_NVENC_BUFFER_MS` | NVENC VBV buffer in ms (10-1000, NVENC only, including the in-process engine); the default matches libx264, one second of the bitrate cap within 500-8000 kbit, so high-resolution keyframes no longer blur and flicker once per GOP (#103). Set a small value (e.g. `50`) for a smaller low-latency buffer on a weak link |
 | `UU_VIDEO_FPS_ADAPT=1` | Adaptive frame rate on weak links (default OFF): once the bitrate cap has dropped to 800k and congestion persists, steps the frame rate down (60→45→30…) and back up after recovery. Recommended on lossy / cross-border links that still smear or blur after upgrading (#259) |
@@ -529,14 +529,11 @@ re-read on every desktop connection, so no restart is needed). The same file sto
 (`auto`/`cpu`/`vaapi`/`nvenc`) and `video_codec` (`auto`/`h264`/`h265`), written by
 `uuremote-server set-encoder` and `uuremote-server set-codec` (illegal arguments exit 2).
 A value other than `auto` beats `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`; `auto` or a missing
-field falls through to the environment, then to auto (NVENC then CPU when an NVIDIA driver
-is loaded; CPU with no probe when it is not; codec stays H.265 on hardware and H.264 on CPU).
-The probe runs in the background at startup and does not delay the first picture. A success
-stays cached until the process exits, except when NVIDIA presence (`/proc/driver/nvidia/version`
-or `/dev/nvidia0`) no longer matches the report: the next desktop connection then starts one
-background re-probe (`warm_auto_probe`) and still uses the cached encoder until the new result
-is stored. An NVENC failure is kept for 10 minutes, and the next desktop connection after that
-starts the same background re-probe while still using the cached encoder. `set-encoder` and
+field falls through to the environment, then to auto (NVENC → Intel VAAPI → CPU).
+The startup probe encodes a synthetic frame; the first Intel desktop connection waits
+for the initial probe if necessary. A hardware failure falling back to CPU is cached for
+10 minutes; a later connection triggers a background retry after expiry or when GPU availability changes.
+`set-encoder` and
 `set-codec` both send `SIGUSR2` to the host in `host.pid` when that process is this program.
 An encoder change switches each live desktop stream without disconnecting and keeps the codec
 negotiated for that session. A failed start follows the existing fallback (in-process, then the
@@ -544,8 +541,8 @@ FFmpeg process, then CPU). After a hand edit, `kill -USR2 $(cat ~/.config/uuremo
 does the same. `SIGUSR2` does not re-probe. A codec change takes effect the next time a desktop
 connection starts; the running host only logs it. Explicit `vaapi` with 真彩 stays on VAAPI,
 encodes 4:2:0, and reports chroma 4:2:0 in CaptureSettingSync field 3. If the chosen encoder
-cannot start, the stream falls back to CPU and logs a warning. VAAPI is not an auto candidate
-until #33.
+cannot start, the stream logs a warning. If Intel VAAPI cannot encode HEVC, automatic codec
+selection uses hardware H.264 rather than software HEVC.
 
 The environment variables above can also live in one file: `~/.config/uuremote/env.conf` (next to `config.json`), one `KEY=VALUE` per line, a leading `#` comments the whole line (values may contain `#`), only uppercase `UU_` setting names are accepted — except `UU_CONFIG`, refused here because it would point the config file somewhere else than this file (real environment only). A variable already set in the real environment wins (the unit's `Environment=` stays the override layer); the file is read once at startup, so a restart is needed after an edit. Account credentials (`UU_TOKEN` / `UU_CSRF` / `UU_USER_ID` / `UU_SIGN_KEY` / `UU_SYSTEM_ID`) are refused there — they belong to `config.json` or the real environment. Rejected lines are logged by line number and key only, never by value. It is the durable home for tuning knobs (`UU_FT_BLOCK`, `UU_DESKTOP_BACKEND`, …) that a systemd unit reinstall would wipe.
 
@@ -661,11 +658,16 @@ Hyprland native capture can opt into **DMA-BUF → in-process VAAPI** with damag
 
 `UU_VIDEO_ENCODER=vaapi` or `set-encoder vaapi` selects Intel/AMD H.264 VAAPI explicitly.
 `UU_VAAPI_DEVICE` defaults to `/dev/dri/renderD128` (render-node permissions required).
-`auto` is NVENC then CPU when an NVIDIA driver is present, and CPU otherwise. VAAPI is
-selected only explicitly; putting it in auto waits on #33.
+`auto` probes NVENC, then Intel VAAPI, then CPU. AMD VAAPI remains opt-in.
 The FFmpeg process uploads NV12 frames to a VAAPI frame pool; a self-built `--features inproc-av`
 binary instead runs VAAPI in process on X11 (a DRI3 DMA-BUF of the root window zero-copy, or XShm
 upload without DRI3, then VPP to NV12 and VCN; H.264/HEVC).
+On Intel UHD 620 / Ubuntu 24.04, `intel-media-va-driver-non-free:amd64` (multiverse)
+provided H.264 and HEVC with VBR. The free `intel-media-va-driver:amd64` only
+provided H.264 CQP on this device, so it did not pass the host's rate-controlled probe.
+After installing a driver, run `uuremote-server doctor` with the new binary and look for
+`h264_vaapi` or `hevc_vaapi` in the running host's `Desktop encoder:` log.
+X11 capture, format conversion and frame upload still use CPU in the FFmpeg path.
 VBR uses the viewer bitrate preset and CQ-derived minimum QP, no B-frames, async depth 1,
 AUD and the existing GOP/VFR timing. Unsupported device/driver/initialization falls back to libx264
 with a warning. Accepted on Intel UHD 770 (iHD) with the default FFmpeg process pipeline and the official Mac

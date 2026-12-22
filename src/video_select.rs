@@ -1,6 +1,6 @@
 //! Runtime encoder / codec preference. host_settings.json beats the environment,
 //! and "auto" or a missing field falls through. Illegal values are ignored.
-//! Auto follows `auto_order` (NVENC then CPU when NVIDIA is present, else CPU).
+//! Auto probes NVIDIA NVENC and Intel VAAPI before CPU.
 //! A finished background probe can replace that choice; an unfinished probe keeps
 //! the legacy NVIDIA/CPU result so the first connection is not delayed.
 
@@ -71,11 +71,13 @@ pub fn legacy_auto(nvidia: bool) -> Encoder {
     if nvidia { Encoder::Nvenc } else { Encoder::Cpu }
 }
 
-/// Auto candidate order. NVIDIA present: NVENC then CPU. No NVIDIA: CPU only.
-/// VAAPI is not an auto candidate until #33 (FFmpeg-process VAAPI ignores maxrate).
-/// Explicit vaapi (setting or `UU_VIDEO_ENCODER`) is unchanged.
-pub fn auto_order(nvidia: bool) -> Vec<Encoder> {
-    if nvidia { vec![Encoder::Nvenc, Encoder::Cpu] } else { vec![Encoder::Cpu] }
+/// VAAPI auto-selection is scoped to Intel render nodes.
+pub fn auto_order(nvidia: bool, intel_vaapi: bool) -> Vec<Encoder> {
+    let mut order = Vec::with_capacity(3);
+    if nvidia { order.push(Encoder::Nvenc); }
+    if intel_vaapi { order.push(Encoder::Vaapi); }
+    order.push(Encoder::Cpu);
+    order
 }
 
 /// Why one candidate's synthetic IDR did not count. Logged as the variant name only.
@@ -176,21 +178,23 @@ pub fn probe_expired(report: &ProbeReport, now: std::time::Instant) -> bool {
     report.expires_at.is_some_and(|at| now >= at)
 }
 
-/// Time-to-live elapsed, or NVIDIA presence no longer matches the report.
-/// Presence is `nvidia_present()` (proc version or `/dev/nvidia0`).
-pub fn probe_stale(report: &ProbeReport, now: std::time::Instant, nvidia: bool) -> bool {
+/// Time-to-live elapsed, or the detected GPU candidates changed.
+pub fn probe_stale(report: &ProbeReport, now: std::time::Instant, nvidia: bool, intel_vaapi: bool) -> bool {
     probe_expired(report, now) || report.nvidia != nvidia
+        || report.order.contains(&Encoder::Vaapi) != intel_vaapi
 }
 
 /// Log suffix for a probe that replaces `previous`. `None` is a first probe.
 /// A failure deadline (`expires_at`) is "retry after failure". A presence
-/// mismatch without that deadline is "NVIDIA availability changed".
-pub fn reprobe_reason(previous: Option<&ProbeReport>, nvidia_now: bool) -> Option<&'static str> {
+/// mismatch without that deadline reports which GPU changed.
+pub fn reprobe_reason(previous: Option<&ProbeReport>, nvidia_now: bool, intel_vaapi: bool) -> Option<&'static str> {
     let previous = previous?;
     if previous.expires_at.is_some() {
         Some("retry after failure")
     } else if previous.nvidia != nvidia_now {
         Some("NVIDIA availability changed")
+    } else if previous.order.contains(&Encoder::Vaapi) != intel_vaapi {
+        Some("Intel VAAPI availability changed")
     } else {
         None
     }
@@ -198,10 +202,10 @@ pub fn reprobe_reason(previous: Option<&ProbeReport>, nvidia_now: bool) -> Optio
 
 /// Empty cache, or the cached report is stale for `nvidia` at `now`.
 /// Callers still use the cached encoder until the replacement probe is stored.
-pub fn probe_needs_run(now: std::time::Instant, nvidia: bool) -> bool {
+pub fn probe_needs_run(now: std::time::Instant, nvidia: bool, intel_vaapi: bool) -> bool {
     match cached_probe() {
         None => true,
-        Some(report) => probe_stale(&report, now, nvidia),
+        Some(report) => probe_stale(&report, now, nvidia, intel_vaapi),
     }
 }
 
@@ -521,27 +525,39 @@ mod tests {
 
     #[test]
     fn native_unprobed_hardware_uses_legacy_choice() {
-        let order = auto_order(true);
+        let order = auto_order(true, false);
         let outcomes = [ProbeOutcome::NativeUnprobed, ProbeOutcome::Ok];
         let probed = choose_from_probe(&order, &outcomes);
         assert_eq!(probed, Encoder::Cpu);
         assert_eq!(chosen_after_native(true, &order, &outcomes, probed), Encoder::Nvenc);
-        let cpu_only = auto_order(false);
+        let cpu_only = auto_order(false, false);
         assert_eq!(chosen_after_native(false, &cpu_only, &[ProbeOutcome::Ok], Encoder::Cpu), Encoder::Cpu);
         let both_ok = [ProbeOutcome::Ok, ProbeOutcome::Ok];
         assert_eq!(chosen_after_native(true, &order, &both_ok, Encoder::Nvenc), Encoder::Nvenc);
     }
 
     fn probe_report(nvidia: bool, outcomes: &[ProbeOutcome]) -> ProbeReport {
-        let order = auto_order(nvidia);
+        let order = auto_order(nvidia, false);
         let chosen = choose_from_probe(&order, outcomes);
         ProbeReport::fresh(order, outcomes.to_vec(), chosen, std::time::Instant::now(), nvidia)
     }
 
     #[test]
+    fn auto_order_probes_intel_before_cpu_and_invalidates_old_reports() {
+        assert_eq!(auto_order(false, true), vec![Encoder::Vaapi, Encoder::Cpu]);
+        assert_eq!(auto_order(true, true), vec![Encoder::Nvenc, Encoder::Vaapi, Encoder::Cpu]);
+        let now = std::time::Instant::now();
+        let old = ProbeReport::fresh(auto_order(false, false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
+        assert!(probe_stale(&old, now, false, true));
+        assert_eq!(reprobe_reason(Some(&old), false, true), Some("Intel VAAPI availability changed"));
+        assert_eq!(choose_from_probe(&auto_order(false, true), &[ProbeOutcome::Ok]), Encoder::Vaapi);
+        assert_eq!(choose_from_probe(&auto_order(false, true), &[ProbeOutcome::Fail(ProbeFail::Exit)]), Encoder::Cpu);
+    }
+
+    #[test]
     fn auto_order_keeps_nvenc_when_nvidia_is_present() {
-        assert_eq!(auto_order(true), vec![Encoder::Nvenc, Encoder::Cpu]);
-        assert_eq!(auto_order(false), vec![Encoder::Cpu]);
+        assert_eq!(auto_order(true, false), vec![Encoder::Nvenc, Encoder::Cpu]);
+        assert_eq!(auto_order(false, false), vec![Encoder::Cpu]);
         assert_eq!(legacy_auto(true), Encoder::Nvenc);
         assert_eq!(legacy_auto(false), Encoder::Cpu);
     }
@@ -671,7 +687,7 @@ mod tests {
         assert_eq!(nvenc.encoder, Encoder::Nvenc);
         assert_eq!(preferred_codec_for(true, true, nvenc), VideoCodec::H265);
 
-        let order = auto_order(true);
+        let order = auto_order(true, false);
         let unprobed = [ProbeOutcome::NativeUnprobed, ProbeOutcome::Ok];
         let chosen = chosen_after_native(true, &order, &unprobed, choose_from_probe(&order, &unprobed));
         let report = ProbeReport::fresh(order.clone(), unprobed.to_vec(), chosen, std::time::Instant::now(), true);
@@ -708,14 +724,14 @@ mod tests {
     fn success_and_not_probed_do_not_expire() {
         let now = std::time::Instant::now();
         let later = now + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1);
-        let ok = ProbeReport::fresh(auto_order(true), vec![ProbeOutcome::Ok, ProbeOutcome::Ok], Encoder::Nvenc, now, true);
+        let ok = ProbeReport::fresh(auto_order(true, false), vec![ProbeOutcome::Ok, ProbeOutcome::Ok], Encoder::Nvenc, now, true);
         assert!(ok.expires_at.is_none());
         assert!(!probe_expired(&ok, later));
-        let skipped = ProbeReport::fresh(auto_order(false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
+        let skipped = ProbeReport::fresh(auto_order(false, false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
         assert!(skipped.expires_at.is_none());
         assert!(!probe_expired(&skipped, later));
         let native = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::NativeUnprobed, ProbeOutcome::Ok],
             Encoder::Nvenc,
             now,
@@ -729,7 +745,7 @@ mod tests {
     fn hardware_failure_expires_after_ttl() {
         let now = std::time::Instant::now();
         let failed = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Fail(ProbeFail::Timeout), ProbeOutcome::Ok],
             Encoder::Cpu,
             now,
@@ -747,7 +763,7 @@ mod tests {
     fn nvenc_ok_cpu_fail_does_not_expire() {
         let now = std::time::Instant::now();
         let report = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Ok, ProbeOutcome::Fail(ProbeFail::Exit)],
             Encoder::Nvenc,
             now,
@@ -757,7 +773,7 @@ mod tests {
         assert!(report.expires_at.is_none());
         assert!(!probe_expired(&report, now + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1)));
         let cpu_only_fail = ProbeReport::fresh(
-            auto_order(false),
+            auto_order(false, false),
             vec![ProbeOutcome::Fail(ProbeFail::Exit)],
             Encoder::Cpu,
             now,
@@ -776,7 +792,7 @@ mod tests {
         clear_probe();
         let t0 = std::time::Instant::now();
         let failed = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Fail(ProbeFail::Exit), ProbeOutcome::Ok],
             Encoder::Cpu,
             t0,
@@ -784,21 +800,21 @@ mod tests {
         );
         store_probe(failed);
         let before = t0 + PROBE_FAILURE_TTL - std::time::Duration::from_secs(1);
-        assert!(!probe_needs_run(before, true), "no re-probe before the failure expires");
+        assert!(!probe_needs_run(before, true, false), "no re-probe before the failure expires");
         assert_eq!(
             resolve_pair(None, None, None, None, true, cached_probe().as_ref()).encoder,
             Encoder::Cpu
         );
         let after = t0 + PROBE_FAILURE_TTL;
         assert!(probe_expired(cached_probe().as_ref().unwrap(), after));
-        assert!(probe_needs_run(after, true), "desktop connection starts one background re-probe");
+        assert!(probe_needs_run(after, true, false), "desktop connection starts one background re-probe");
         assert_eq!(
             resolve_pair(None, None, None, None, true, cached_probe().as_ref()).encoder,
             Encoder::Cpu,
             "the connection that notices expiry still uses the cached encoder"
         );
         let retried = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Ok, ProbeOutcome::Ok],
             Encoder::Nvenc,
             after,
@@ -809,17 +825,17 @@ mod tests {
             resolve_pair(None, None, None, None, true, cached_probe().as_ref()).encoder,
             Encoder::Nvenc
         );
-        assert!(!probe_needs_run(after + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1), true));
+        assert!(!probe_needs_run(after + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1), true, false));
         let failed_again = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Fail(ProbeFail::Timeout), ProbeOutcome::Ok],
             Encoder::Cpu,
             after,
             true,
         );
         store_probe(failed_again);
-        assert!(!probe_needs_run(after + PROBE_FAILURE_TTL - std::time::Duration::from_secs(1), true));
-        assert!(probe_needs_run(after + PROBE_FAILURE_TTL, true));
+        assert!(!probe_needs_run(after + PROBE_FAILURE_TTL - std::time::Duration::from_secs(1), true, false));
+        assert!(probe_needs_run(after + PROBE_FAILURE_TTL, true, false));
         clear_probe();
     }
 
@@ -831,18 +847,18 @@ mod tests {
     #[test]
     fn nvidia_presence_change_makes_probe_stale() {
         let now = std::time::Instant::now();
-        let cpu_only = ProbeReport::fresh(auto_order(false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
-        assert!(!probe_stale(&cpu_only, now + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1), false));
-        assert!(probe_stale(&cpu_only, now, true), "NVIDIA appeared after the CPU-only skip");
-        let nvenc_ok = ProbeReport::fresh(auto_order(true), vec![ProbeOutcome::Ok, ProbeOutcome::Ok], Encoder::Nvenc, now, true);
-        assert!(!probe_stale(&nvenc_ok, now, true));
-        assert!(probe_stale(&nvenc_ok, now, false), "NVIDIA gone after a successful NVENC probe");
+        let cpu_only = ProbeReport::fresh(auto_order(false, false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
+        assert!(!probe_stale(&cpu_only, now + PROBE_FAILURE_TTL + std::time::Duration::from_secs(1), false, false));
+        assert!(probe_stale(&cpu_only, now, true, false), "NVIDIA appeared after the CPU-only skip");
+        let nvenc_ok = ProbeReport::fresh(auto_order(true, false), vec![ProbeOutcome::Ok, ProbeOutcome::Ok], Encoder::Nvenc, now, true);
+        assert!(!probe_stale(&nvenc_ok, now, true, false));
+        assert!(probe_stale(&nvenc_ok, now, false, false), "NVIDIA gone after a successful NVENC probe");
 
         let _guard = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_probe();
         store_probe(cpu_only);
-        assert!(!probe_needs_run(now, false));
-        assert!(probe_needs_run(now, true));
+        assert!(!probe_needs_run(now, false, false));
+        assert!(probe_needs_run(now, true, false));
         assert_eq!(
             resolve_pair(None, None, None, None, true, cached_probe().as_ref()).encoder,
             Encoder::Cpu,
@@ -854,35 +870,35 @@ mod tests {
     #[test]
     fn reprobe_reason_follows_previous_state() {
         let now = std::time::Instant::now();
-        assert_eq!(reprobe_reason(None, false), None);
-        assert_eq!(reprobe_reason(None, true), None);
+        assert_eq!(reprobe_reason(None, false, false), None);
+        assert_eq!(reprobe_reason(None, true, false), None);
 
         let failed = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Fail(ProbeFail::Exit), ProbeOutcome::Ok],
             Encoder::Cpu,
             now,
             true,
         );
         assert!(failed.expires_at.is_some());
-        assert_eq!(reprobe_reason(Some(&failed), true), Some("retry after failure"));
-        assert_eq!(reprobe_reason(Some(&failed), false), Some("retry after failure"));
+        assert_eq!(reprobe_reason(Some(&failed), true, false), Some("retry after failure"));
+        assert_eq!(reprobe_reason(Some(&failed), false, false), Some("retry after failure"));
 
         let nvenc_ok = ProbeReport::fresh(
-            auto_order(true),
+            auto_order(true, false),
             vec![ProbeOutcome::Ok, ProbeOutcome::Ok],
             Encoder::Nvenc,
             now,
             true,
         );
-        assert_eq!(reprobe_reason(Some(&nvenc_ok), true), None);
-        assert_eq!(reprobe_reason(Some(&nvenc_ok), false), Some("NVIDIA availability changed"));
+        assert_eq!(reprobe_reason(Some(&nvenc_ok), true, false), None);
+        assert_eq!(reprobe_reason(Some(&nvenc_ok), false, false), Some("NVIDIA availability changed"));
 
-        let skipped = ProbeReport::fresh(auto_order(false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
-        assert_eq!(reprobe_reason(Some(&skipped), false), None);
-        assert_eq!(reprobe_reason(Some(&skipped), true), Some("NVIDIA availability changed"));
-        assert_ne!(reprobe_reason(Some(&nvenc_ok), false), Some("retry after failure"));
-        assert_ne!(reprobe_reason(Some(&skipped), true), Some("retry after failure"));
+        let skipped = ProbeReport::fresh(auto_order(false, false), vec![ProbeOutcome::NotProbed], Encoder::Cpu, now, false);
+        assert_eq!(reprobe_reason(Some(&skipped), false, false), None);
+        assert_eq!(reprobe_reason(Some(&skipped), true, false), Some("NVIDIA availability changed"));
+        assert_ne!(reprobe_reason(Some(&nvenc_ok), false, false), Some("retry after failure"));
+        assert_ne!(reprobe_reason(Some(&skipped), true, false), Some("retry after failure"));
     }
 
     #[test]

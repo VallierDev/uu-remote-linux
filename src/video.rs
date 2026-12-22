@@ -256,6 +256,16 @@ fn chroma_args(settings: &VideoSettings, encoder: Encoder) -> (&'static str, &'s
 }
 pub(crate) fn vaapi_device() -> String { std::env::var("UU_VAAPI_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into()) }
 
+/// The actual VAAPI probe still verifies that the selected Intel node can encode.
+pub(crate) fn intel_vaapi_present() -> bool {
+    let Ok(device) = std::fs::canonicalize(vaapi_device()) else { return false };
+    let Some(node) = device.file_name().and_then(|name| name.to_str()) else { return false };
+    if !node.strip_prefix("renderD").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor")).is_ok_and(|v| v.trim() == "0x8086")
+}
+
 /// NV12 conversion must precede upload; scaling runs on software frames, before hwupload.
 fn vaapi_filter(output: Option<(u32, u32)>) -> String {
     let scale = output.map_or(String::new(), |(w,h)| format!("scale={w}:{h}:flags=bilinear,"));
@@ -519,16 +529,16 @@ async fn ffmpeg_timing_mode(spec: &FfmpegSpec) -> FfmpegTimingMode {
     *cell.get_or_init(|| probe_timing_mode(spec)).await
 }
 
-type HevcCache = Mutex<HashMap<(FfmpegSpec, Encoder), Arc<tokio::sync::OnceCell<bool>>>>;
+type HevcCache = Mutex<HashMap<(FfmpegSpec, Encoder, bool), Arc<tokio::sync::OnceCell<bool>>>>;
 
 fn hevc_cache() -> &'static HevcCache {
     static CACHE: OnceLock<HevcCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn hevc_cell(cache: &HevcCache, spec: &FfmpegSpec, encoder: Encoder) -> Arc<tokio::sync::OnceCell<bool>> {
+fn hevc_cell(cache: &HevcCache, spec: &FfmpegSpec, encoder: Encoder, cpu_fallback: bool) -> Arc<tokio::sync::OnceCell<bool>> {
     let mut cache = cache.lock().expect("HEVC probe cache poisoned");
-    cache.entry((spec.clone(), encoder)).or_insert_with(|| Arc::new(tokio::sync::OnceCell::const_new())).clone()
+    cache.entry((spec.clone(), encoder, cpu_fallback)).or_insert_with(|| Arc::new(tokio::sync::OnceCell::const_new())).clone()
 }
 
 /// A compiled-in encoder name does not prove that its driver can initialize.
@@ -558,8 +568,9 @@ pub(crate) async fn probe_encoder_idr(encoder: Encoder) -> crate::video_select::
     };
     // The native engine opens against a real X display, so a synthetic lavfi frame cannot
     // exercise it. When this build would try that engine first, a process-only failure must
-    // not drop the candidate (NativeUnprobed → legacy auto for it).
-    crate::video_select::outcome_for_candidate(process, native_engine_would_run(encoder))
+    // not drop NVENC (NativeUnprobed → legacy auto for it). Intel VAAPI auto
+    // requires a successful process probe so failures remain eligible for retry.
+    crate::video_select::outcome_for_candidate(process, encoder == Encoder::Nvenc && native_engine_would_run(encoder))
 }
 
 /// True when `read_encoder_with` would open the in-process engine for this candidate
@@ -584,12 +595,12 @@ fn auto_probe_flight() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// Start the auto probe when auto is selected and the cache is empty or stale
-/// (TTL, or NVIDIA presence changed since the report). Returns immediately.
+/// (TTL, or GPU availability changed since the report). Returns immediately.
 /// One probe runs at a time; an in-flight probe is left alone.
 /// Explicit encoder (setting or `UU_VIDEO_ENCODER`) does not spawn a probe.
 pub fn warm_auto_probe() {
     if !crate::video_select::should_warm_auto_probe(crate::video_select::selection().encoder_source) { return; }
-    if !crate::video_select::probe_needs_run(std::time::Instant::now(), nvidia_present()) { return; }
+    if !crate::video_select::probe_needs_run(std::time::Instant::now(), nvidia_present(), intel_vaapi_present()) { return; }
     tokio::spawn(async { let _ = run_auto_probe().await; });
 }
 
@@ -607,18 +618,19 @@ pub async fn ensure_auto_probed() {
 pub async fn run_auto_probe() -> crate::video_select::ProbeReport {
     let now = std::time::Instant::now();
     let nvidia = nvidia_present();
+    let intel_vaapi = intel_vaapi_present();
     if let Some(cached) = crate::video_select::cached_probe() {
-        if !crate::video_select::probe_stale(&cached, now, nvidia) { return cached; }
+        if !crate::video_select::probe_stale(&cached, now, nvidia, intel_vaapi) { return cached; }
     }
     let _flight = auto_probe_flight().lock().await;
     let now = std::time::Instant::now();
     let nvidia = nvidia_present();
+    let intel_vaapi = intel_vaapi_present();
     if let Some(cached) = crate::video_select::cached_probe() {
-        if !crate::video_select::probe_stale(&cached, now, nvidia) { return cached; }
+        if !crate::video_select::probe_stale(&cached, now, nvidia, intel_vaapi) { return cached; }
     }
-    let reason = crate::video_select::reprobe_reason(crate::video_select::cached_probe().as_ref(), nvidia);
-    let nvidia = nvidia_present();
-    let order = crate::video_select::auto_order(nvidia);
+    let reason = crate::video_select::reprobe_reason(crate::video_select::cached_probe().as_ref(), nvidia, intel_vaapi);
+    let order = crate::video_select::auto_order(nvidia, intel_vaapi);
     // One candidate (CPU, no NVIDIA) has nothing to choose; skip the synthetic IDR.
     let mut outcomes = Vec::with_capacity(order.len());
     if order.len() == 1 {
@@ -639,15 +651,21 @@ pub async fn run_auto_probe() -> crate::video_select::ProbeReport {
     report
 }
 
-pub async fn hevc_available(requested: Encoder) -> bool {
-    let spec = ffmpeg_spec();
-    let cell = hevc_cell(hevc_cache(), &spec, requested);
-    *cell.get_or_init(|| probe_hevc(spec, requested)).await
+fn hevc_cpu_fallback(selection: crate::video_select::Selection) -> bool {
+    // Some Intel drivers only support H.264. Do not prefer CPU HEVC over VAAPI H.264.
+    selection.encoder != Encoder::Vaapi || selection.codec_pref == crate::video_select::CodecPref::H265
 }
 
-async fn probe_hevc(spec: FfmpegSpec, requested: Encoder) -> bool {
+pub async fn hevc_available(selection: crate::video_select::Selection) -> bool {
+    let spec = ffmpeg_spec();
+    let cpu_fallback = hevc_cpu_fallback(selection);
+    let cell = hevc_cell(hevc_cache(), &spec, selection.encoder, cpu_fallback);
+    *cell.get_or_init(|| probe_hevc(spec, selection.encoder, cpu_fallback)).await
+}
+
+async fn probe_hevc(spec: FfmpegSpec, requested: Encoder, cpu_fallback: bool) -> bool {
     let mut candidates = vec![requested];
-    if requested != Encoder::Cpu { candidates.push(Encoder::Cpu); }
+    if cpu_fallback && requested != Encoder::Cpu { candidates.push(Encoder::Cpu); }
     for encoder in candidates {
         let settings = VideoSettings { codec: VideoCodec::H265, ..Default::default() };
         let mut command = spec.command();
@@ -753,7 +771,8 @@ async fn read_encoder(
     }
     match result {
         Ok(())=>Ok(()),
-        Err(error) if encoder_fallback_allowed(
+        Err(error) if (settings.codec != VideoCodec::H265 || hevc_cpu_fallback(selection))
+            && encoder_fallback_allowed(
             latest.is_closed(),
             x11_resized(&display, portal.is_some(), size).is_some(),
             wayland_output_lost(&display, settings.source_id),
@@ -1971,7 +1990,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires installed FFmpeg with a working HEVC encoder"]
     async fn hevc_capability_probe_initializes_real_encoder() {
-        assert!(hevc_available(crate::video_select::selection().encoder).await);
+        assert!(hevc_available(crate::video_select::selection()).await);
     }
     #[tokio::test]
     async fn hevc_probe_cache_is_keyed_by_encoder_and_ffmpeg_spec() {
@@ -1979,17 +1998,26 @@ mod tests {
         let spec = FfmpegSpec { program: PathBuf::from("ffmpeg"), ld_library_path: None, path: None };
         let other = FfmpegSpec { program: PathBuf::from("/opt/ffmpeg/bin/ffmpeg"), ld_library_path: None, path: None };
         let calls = Arc::new(AtomicUsize::new(0));
-        let lookup = |spec: &FfmpegSpec, encoder: Encoder, result: bool| {
-            let cell = hevc_cell(&cache, spec, encoder);
+        let lookup = |spec: &FfmpegSpec, encoder: Encoder, cpu_fallback, result: bool| {
+            let cell = hevc_cell(&cache, spec, encoder, cpu_fallback);
             let calls = calls.clone();
             async move { *cell.get_or_init(|| async move { calls.fetch_add(1, Ordering::SeqCst); result }).await }
         };
-        assert!(lookup(&spec, Encoder::Cpu, true).await);
-        assert!(lookup(&spec, Encoder::Cpu, false).await);
+        assert!(lookup(&spec, Encoder::Cpu, true, true).await);
+        assert!(lookup(&spec, Encoder::Cpu, true, false).await);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(!lookup(&spec, Encoder::Nvenc, false).await);
-        assert!(lookup(&other, Encoder::Cpu, true).await);
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!lookup(&spec, Encoder::Nvenc, true, false).await);
+        assert!(lookup(&other, Encoder::Cpu, true, true).await);
+        assert!(!lookup(&spec, Encoder::Vaapi, false, false).await);
+        assert!(lookup(&spec, Encoder::Vaapi, true, true).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+    #[test]
+    fn vaapi_auto_has_no_software_hevc_fallback() {
+        use crate::video_select::{resolve_pair, CodecPref};
+        let auto = resolve_pair(Some("vaapi"), None, None, None, false, None);
+        assert!(!hevc_cpu_fallback(auto));
+        assert!(hevc_cpu_fallback(crate::video_select::Selection { codec_pref: CodecPref::H265, ..auto }));
     }
     #[test]
     fn hevc_annex_b_boundaries_and_irap_use_two_byte_headers() {
