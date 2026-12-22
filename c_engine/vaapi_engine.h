@@ -39,7 +39,15 @@ int vaapi_can_update_rate(const VaapiEngine *engine);
 int vaapi_update_rate(VaapiEngine *engine, uint32_t fps, uint32_t gop,
                       int64_t target_bps, int64_t max_bps, int64_t buffer_bits);
 
-// Encode one frame
+// Adapt RC cadence/average without changing the nominal FPS, sequence level, or cap.
+int vaapi_update_content_rate(VaapiEngine *engine, uint32_t fps, int idle);
+uint64_t vaapi_vpp_runs(const VaapiEngine *engine);
+
+// Reuse the converted NV12 surface only when the caller knows the RGB source is unchanged.
+int vaapi_encode_frame_cached(VaapiEngine *engine, int force_idr, int input_changed,
+                              const uint8_t **out_data, uint32_t *out_len);
+
+// Encode one frame (always refreshes the NV12 surface)
 int vaapi_encode_frame(
     VaapiEngine* engine,
     int force_idr,

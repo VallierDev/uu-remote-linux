@@ -98,6 +98,9 @@ extern "C" {
     fn vaapi_can_update_rate(engine: *const VaapiEngineOpaque) -> libc::c_int;
     fn vaapi_update_rate(engine: *mut VaapiEngineOpaque, fps:u32, gop:u32,
         target_bps:i64, max_bps:i64, buffer_bits:i64) -> libc::c_int;
+    fn vaapi_update_content_rate(engine: *mut VaapiEngineOpaque, fps: u32, idle: libc::c_int) -> libc::c_int;
+    fn vaapi_encode_frame_cached(engine: *mut VaapiEngineOpaque, force_idr: libc::c_int,
+        input_changed: libc::c_int, out_data: *mut *const u8, out_len: *mut u32) -> libc::c_int;
     fn vaapi_import_dma_buffer(engine: *mut VaapiEngineOpaque, dma_fd: libc::c_int, stride: u32) -> libc::c_int;
     fn vaapi_import_frame(engine: *mut VaapiEngineOpaque, frame: *const crate::portal::DmaFrame) -> libc::c_int;
     fn vaapi_upload_host_buffer(engine: *mut VaapiEngineOpaque, host_ptr: *const u8, pitch: u32) -> libc::c_int;
@@ -266,6 +269,94 @@ fn random_keepalive(seed: &mut u32) -> Duration {
     *seed ^= *seed >> 17;
     *seed ^= *seed << 5;
     Duration::from_millis(50 + u64::from(*seed % 16))
+}
+
+// X11 native Intel HEVC: use actual output cadence for idle RC while preserving
+// the viewer's nominal FPS/cap. Bound GOP by wall time rather than frame count.
+struct DesktopActivity {
+    fps: u32,
+    rc_fps: u32,
+    last_change: Instant,
+    last_idr: Option<Instant>,
+    window: Instant,
+    frames: u32,
+    observed: u32,
+    idle: bool,
+}
+impl DesktopActivity {
+    fn new(fps: u32, now: Instant) -> Self {
+        Self { fps, rc_fps: fps, last_change: now, last_idr: None, window: now,
+            frames: 0, observed: fps, idle: false }
+    }
+    fn set_nominal(&mut self, fps: u32, now: Instant) {
+        if self.fps == fps { return; }
+        self.fps = fps;
+        self.rc_fps = fps;
+        self.window = now;
+        self.frames = 0;
+        self.observed = fps;
+    }
+    fn before_frame(&mut self, now: Instant, changed: bool) -> (Option<u32>, bool) {
+        if changed { self.last_change = now; }
+        let idle = now.saturating_duration_since(self.last_change) >= Duration::from_secs(2);
+        let elapsed = now.saturating_duration_since(self.window);
+        if elapsed >= Duration::from_secs(2) {
+            self.observed = ((self.frames as f64 / elapsed.as_secs_f64()).round() as u32).clamp(1, self.fps);
+            self.window = now;
+            self.frames = 0;
+        }
+        let desired = if idle { self.observed.max(self.fps.min(5)) } else { self.fps };
+        let changed_mode = idle != self.idle;
+        self.idle = idle;
+        let update = (changed_mode ||
+            self.rc_fps.abs_diff(desired) >= (self.rc_fps / 10).max(2))
+            .then(|| { self.rc_fps = desired; desired });
+        let period = Duration::from_secs(if idle { 6 } else { 2 });
+        let keyframe = self.last_idr.is_none_or(|last| now.saturating_duration_since(last) >= period);
+        (update, keyframe)
+    }
+    fn sent(&mut self, now: Instant, keyframe: bool) {
+        self.frames += 1;
+        if keyframe { self.last_idr = Some(now); }
+    }
+}
+
+#[cfg(test)]
+mod desktop_activity_tests {
+    use super::*;
+    #[test]
+    fn idle_observed_cadence_and_bounded_keyframes() {
+        let start = Instant::now();
+        let mut policy = DesktopActivity::new(30, start);
+        assert_eq!(policy.before_frame(start, true), (None, true));
+        policy.sent(start, true);
+        for i in 1..40 {
+            let t = start + Duration::from_millis(i * 50);
+            assert_eq!(policy.before_frame(t, false), (None, false));
+            policy.sent(t, false);
+        }
+        let idle = start + Duration::from_secs(2);
+        assert_eq!(policy.before_frame(idle, false), (Some(20), false));
+        policy.sent(idle, false);
+        let t = start + Duration::from_secs(6);
+        assert!(policy.before_frame(t, false).1);
+        policy.sent(t, true);
+        let motion = t + Duration::from_millis(100);
+        assert_eq!(policy.before_frame(motion, true), (Some(30), false));
+        policy.sent(motion, false);
+        assert!(policy.before_frame(t + Duration::from_secs(2), true).1);
+    }
+    #[test]
+    fn nominal_reduction_and_manual_recovery_remain_bounded() {
+        let t = Instant::now();
+        let mut policy = DesktopActivity::new(60, t);
+        policy.set_nominal(8, t);
+        policy.sent(t, true);
+        assert_eq!(policy.before_frame(t + Duration::from_secs(2), false).0, Some(5));
+        assert_eq!(policy.before_frame(t + Duration::from_secs(2), true).0, Some(8));
+        policy.set_nominal(30, t + Duration::from_secs(3));
+        assert_eq!(policy.rc_fps, 30);
+    }
 }
 
 pub fn run(
@@ -805,6 +896,19 @@ fn run_vaapi(
     // withdraws that capability before read_encoder can fall back to FFmpeg.
     struct Withdraw<'a>(&'a crate::video::HotRateControl);
     impl Drop for Withdraw<'_> { fn drop(&mut self) { self.0.deactivate(); } }
+    let intel_adaptive = unsafe { vaapi_can_update_rate(engine.0) != 0 }
+        && std::env::var("UU_VAAPI_ADAPTIVE").as_deref() != Ok("0")
+        && std::env::var("UU_VIDEO_GOP_SECONDS").ok().and_then(|v| v.parse::<f64>().ok())
+            .is_none_or(|v| !v.is_finite() || v <= 0.0 || v > 10.0);
+    let mut activity = intel_adaptive.then(|| DesktopActivity::new(config.fps, Instant::now()));
+    if intel_adaptive {
+        // Set a six-second maximum in the driver; request active/idle IDRs explicitly below.
+        let result = unsafe { vaapi_update_rate(engine.0, config.fps, config.gop * 3,
+            config.target_bps, config.max_bps, config.buffer_bits) };
+        if result != 0 { return Err(format!("Native VAAPI adaptive initialization failed ({result})")); }
+        log::info!("Native VAAPI adaptive desktop cadence: active GOP 2s, idle GOP 6s");
+    }
+    let reuse_nv12 = std::env::var("UU_VAAPI_REUSE_NV12").as_deref() != Ok("0");
     let hot=hot.as_deref().filter(|_|unsafe { vaapi_can_update_rate(engine.0)!=0 });
     let _withdraw=hot.map(Withdraw);
     let mut hot_active=false;
@@ -833,6 +937,10 @@ fn run_vaapi(
             frame_interval=Duration::from_nanos(1_000_000_000/u64::from(fps));
             keepalive=random_keepalive(&mut seed).max(frame_interval);
             next_tick=Instant::now();
+            let gop = if let Some(activity) = activity.as_mut() {
+                activity.set_nominal(fps, Instant::now());
+                gop * 3
+            } else { gop };
             let ret=unsafe { vaapi_update_rate(engine.0,fps,gop,target,max,buffer) };
             if ret!=0 { return Err(format!("Native VAAPI hot rate update failed ({ret})")); }
             log::info!("Native VAAPI hot rate update: target={}k max={}k buffer={}k fps={} GOP={gop}",
@@ -872,13 +980,21 @@ fn run_vaapi(
             last_locked = state;
         }
 
-        let force_idr = if idr.swap(false, Ordering::AcqRel) {
-            1
-        } else {
-            0
-        };
+        let requested_idr = idr.swap(false, Ordering::AcqRel);
+        let mut timed_idr = false;
+        if let Some(activity) = activity.as_mut() {
+            let (rate, due) = activity.before_frame(Instant::now(), dirty);
+            if let Some(fps) = rate {
+                let ret = unsafe { vaapi_update_content_rate(engine.0, fps, libc::c_int::from(activity.idle)) };
+                if ret != 0 { return Err(format!("Native VAAPI observed FPS update failed ({ret})")); }
+                log::info!("Native VAAPI content rate: observed FPS {fps}, idle={} (idle target 80% of normal)", activity.idle);
+            }
+            timed_idr = due;
+        }
+        let force_idr = libc::c_int::from(requested_idr || timed_idr);
 
-        // Keepalive frames re-encode the last surface; only damage needs a new copy of the screen.
+        // Reuse converted NV12 on keepalive: XDamage guarantees the DRI3
+        // snapshot or XShm upload is unchanged. New input always refreshes VPP.
         if dirty {
             match (dri3.as_ref(), capture.as_mut()) {
                 (Some(c), _) => {
@@ -899,13 +1015,17 @@ fn run_vaapi(
 
         let mut out_data: *const u8 = std::ptr::null();
         let mut out_len: u32 = 0;
-        let res = unsafe { vaapi_encode_frame(engine.0, force_idr, &mut out_data, &mut out_len) };
+        let res = unsafe { vaapi_encode_frame_cached(engine.0, force_idr,
+            libc::c_int::from(dirty || !reuse_nv12), &mut out_data, &mut out_len) };
         if res != 0 {
             return Err(format!("vaapi_encode_frame failed with error {res}"));
         }
 
         if out_len > 0 && !out_data.is_null() {
             let data = unsafe { std::slice::from_raw_parts(out_data, out_len as usize) }.to_vec();
+            if let Some(activity) = activity.as_mut() {
+                activity.sent(Instant::now(), crate::video::is_independent_frame_for(&data, config.codec));
+            }
             permits.push_back(permit);
             let send_permit = permits.pop_front().unwrap();
 

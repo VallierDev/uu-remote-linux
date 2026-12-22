@@ -179,7 +179,7 @@ fn au_offsets_for(bytes: &[u8], codec: VideoCodec) -> Vec<usize> {
         VideoCodec::H265 => hevc_au_offsets(bytes),
     }
 }
-fn is_independent_frame_for(bytes: &[u8], codec: VideoCodec) -> bool {
+pub(crate) fn is_independent_frame_for(bytes: &[u8], codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::H264 => !nal_offsets_for(bytes, 5, codec).is_empty() && nal_offsets_for(bytes, 1, codec).is_empty(),
         // BLA/IDR/CRA are IRAP (RFC 7798 §4.1); no leading pictures with our no-B-frame encoder.

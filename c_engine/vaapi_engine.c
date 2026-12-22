@@ -90,6 +90,7 @@ struct VaapiEngine {
     uint32_t width;       // encode (output) size
     uint32_t height;
     uint32_t fps;
+    uint32_t rc_fps; // observed cadence for rate control; nominal fps still governs sequence level
     uint32_t gop;
     int64_t target_bps;
     int64_t max_bps;
@@ -105,6 +106,7 @@ struct VaapiEngine {
     uint32_t frame_num;
     uint32_t rc_mode;
     int rate_pending;
+    int content_idle;
 
     // DMA-BUF backing
     int dma_fd;
@@ -113,6 +115,8 @@ struct VaapiEngine {
     // Surfaces & Contexts
     VASurfaceID in_rgb_surf;
     VASurfaceID nv12_surf;
+    int nv12_valid;
+    uint64_t vpp_runs;
     VASurfaceID recon_surfs[2];
 
     VAConfigID vpp_cfg;
@@ -155,6 +159,7 @@ VaapiEngine* vaapi_create(const VaapiConfig* config) {
     engine->width = config->width;
     engine->height = config->height;
     engine->fps = config->fps > 0 ? config->fps : 60;
+    engine->rc_fps = engine->fps;
     engine->gop = config->gop > 0 ? config->gop : 30;
     engine->target_bps = config->target_bps > 0 ? config->target_bps : 6000000;
     engine->max_bps = config->max_bps > engine->target_bps ? config->max_bps : engine->target_bps;
@@ -301,6 +306,7 @@ int vaapi_import_dma_buffer(VaapiEngine* engine, int dma_fd, uint32_t stride) {
 }
 
 static void vaapi_clear_input(VaapiEngine *engine) {
+    engine->nv12_valid = 0;
     if (engine->vpp_buf != VA_INVALID_ID) {
         RT.vaDestroyBuffer(engine->va_dpy, engine->vpp_buf);
         engine->vpp_buf = VA_INVALID_ID;
@@ -370,6 +376,7 @@ int vaapi_import_frame(VaapiEngine *engine, const UuDmaFrame *frame) {
 
 int vaapi_upload_host_buffer(VaapiEngine* engine, const uint8_t* host_ptr, uint32_t pitch) {
     if (!engine || !host_ptr) return -1;
+    engine->nv12_valid = 0;
     /* Never write a fallback image into the compositor's imported buffer. */
     if (engine->dma_fd >= 0) vaapi_clear_input(engine);
 
@@ -763,6 +770,7 @@ int vaapi_update_rate(VaapiEngine *engine, uint32_t fps, uint32_t gop,
         buffer <= 0 || buffer > UINT32_MAX) return -1;
     if (engine->fps == fps && engine->gop == gop && engine->target_bps == target &&
         engine->max_bps == max && engine->buffer_bits == buffer) return 0;
+    if (engine->fps != fps) engine->rc_fps = fps;
     engine->fps = fps;
     engine->gop = gop;
     engine->target_bps = target;
@@ -772,9 +780,25 @@ int vaapi_update_rate(VaapiEngine *engine, uint32_t fps, uint32_t gop,
     return 0;
 }
 
-int vaapi_encode_frame(
+int vaapi_update_content_rate(VaapiEngine *engine, uint32_t fps, int idle) {
+    if (!vaapi_can_update_rate(engine) || !fps || fps > engine->fps) return -1;
+    idle = !!idle;
+    if (engine->rc_fps != fps || engine->content_idle != idle) {
+        engine->rc_fps = fps;
+        engine->content_idle = idle;
+        engine->rate_pending = 1;
+    }
+    return 0;
+}
+
+uint64_t vaapi_vpp_runs(const VaapiEngine *engine) {
+    return engine ? engine->vpp_runs : 0;
+}
+
+int vaapi_encode_frame_cached(
     VaapiEngine* engine,
     int force_idr,
+    int input_changed,
     const uint8_t** out_data,
     uint32_t* out_len
 ) {
@@ -788,12 +812,18 @@ int vaapi_encode_frame(
     VASurfaceID prev_recon = engine->recon_surfs[(engine->frame_count + 1) & 1];
 
     // 1. Hardware VPP Color Conversion + scaling (RGB -> NV12 entirely inside VRAM)
-    VAStatus st = RT.vaBeginPicture(engine->va_dpy, engine->vpp_ctx, engine->nv12_surf);
-    if (st != VA_STATUS_SUCCESS) return -10;
-    st = RT.vaRenderPicture(engine->va_dpy, engine->vpp_ctx, &engine->vpp_buf, 1);
-    if (st != VA_STATUS_SUCCESS) return -10;
-    st = RT.vaEndPicture(engine->va_dpy, engine->vpp_ctx);
-    if (st != VA_STATUS_SUCCESS) return -10;
+    VAStatus st;
+    if (input_changed || !engine->nv12_valid) {
+        engine->nv12_valid = 0;
+        st = RT.vaBeginPicture(engine->va_dpy, engine->vpp_ctx, engine->nv12_surf);
+        if (st != VA_STATUS_SUCCESS) return -10;
+        st = RT.vaRenderPicture(engine->va_dpy, engine->vpp_ctx, &engine->vpp_buf, 1);
+        if (st != VA_STATUS_SUCCESS) return -10;
+        st = RT.vaEndPicture(engine->va_dpy, engine->vpp_ctx);
+        if (st != VA_STATUS_SUCCESS) return -10;
+        engine->nv12_valid = 1;
+        engine->vpp_runs++;
+    }
 
     // 2. Rate control (every IDR) and the codec's sequence / picture / slice parameters + packed headers
     EncBuffers b = { .seq = VA_INVALID_ID, .pic = VA_INVALID_ID, .slice = VA_INVALID_ID };
@@ -805,7 +835,12 @@ int vaapi_encode_frame(
         memset(&rc, 0, sizeof(rc));
         // VBR: bits_per_second is the ceiling (maxrate) and target_percentage the average (#33)
         rc.bits_per_second = (uint32_t)engine->max_bps;
-        rc.target_percentage = engine->rc_mode == VA_RC_VBR ? (uint32_t)(engine->target_bps * 100 / engine->max_bps) : 100;
+        // The idle stream has fewer new pictures. Back off its average target
+        // by 20%, retaining the viewer's full ceiling for a requested IDR.
+        int64_t target = engine->content_idle ? engine->target_bps * 4 / 5 : engine->target_bps;
+        rc.target_percentage = engine->rc_mode == VA_RC_VBR ?
+            (uint32_t)(target * 100 / engine->max_bps) : 100;
+        if (!rc.target_percentage) rc.target_percentage = 1;
         rc.window_size = 1000;
         rc.initial_qp = 28;
         rc.min_qp = 16;
@@ -823,7 +858,7 @@ int vaapi_encode_frame(
         b.misc[b.misc_n++] = vaapi_create_misc_buffer(engine, VAEncMiscParameterTypeHRD, &hrd, sizeof(hrd));
 
         // numerator in the low 16 bits, denominator in the high 16 bits
-        VAEncMiscParameterFrameRate fr = { .framerate = (1u << 16) | engine->fps };
+        VAEncMiscParameterFrameRate fr = { .framerate = (1u << 16) | engine->rc_fps };
         b.misc[b.misc_n++] = vaapi_create_misc_buffer(engine, VAEncMiscParameterTypeFrameRate, &fr, sizeof(fr));
         if (engine->rate_pending) {
             for (int i = 0; i < b.misc_n; i++) {
@@ -896,6 +931,10 @@ done:
     if (b.slice != VA_INVALID_ID) RT.vaDestroyBuffer(engine->va_dpy, b.slice);
     for (int i = 0; i < b.packed_n; i++) RT.vaDestroyBuffer(engine->va_dpy, b.packed[i]);
     return ret;
+}
+
+int vaapi_encode_frame(VaapiEngine *engine, int force_idr, const uint8_t **out_data, uint32_t *out_len) {
+    return vaapi_encode_frame_cached(engine, force_idr, 1, out_data, out_len);
 }
 
 void vaapi_destroy(VaapiEngine* engine) {
