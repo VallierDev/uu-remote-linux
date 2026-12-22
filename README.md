@@ -309,7 +309,7 @@ cargo build --release --features wayland,portal   # + GNOME/KDE Wayland
 
 CPU H.264 默认 GOP 为 0.5 秒；`UU_VIDEO_GOP_SECONDS=2` 可选择 2 秒以减少关键帧开销，但可能延长丢包恢复等待。该变量覆盖所有编码路径，接受大于 0 且不超过 10 的有限秒数，非法值使用各路径默认值。
 
-Intel iHD（UHD 620 等旧平台）的进程内 HEVC 使用驱动兼容的 32×32 CTB、16 像素编码尺寸对齐和匹配的 SPS/PPS；通过裁剪字段保留原分辨率。可用 `cargo build --release --features inproc-av` 构建，在 X11 下自动启用 XDamage 静止检测、按需关键帧和约 2 秒 GOP；`UU_VIDEO_PIPELINE=process` 可切回外部 FFmpeg。码率/帧率变化仍沿用原有重开编码器逻辑。
+Intel iHD（UHD 620 等旧平台）的进程内 HEVC 使用驱动兼容的 32×32 CTB、16 像素编码尺寸对齐和匹配的 SPS/PPS；通过裁剪字段保留原分辨率。可用 `cargo build --release --features inproc-av` 构建，在 X11 下自动启用 XDamage 静止检测、按需关键帧和约 2 秒 GOP；`UU_VIDEO_PIPELINE=process` 可切回外部 FFmpeg。在已验证的 Intel 旧款 iHD HEVC/X11 VBR 进程内路径上，纯码率和帧率变化热更新，不重开编码器或主动插入 IDR；拥塞下降及时应用，小幅回升按 5%/50kbit/s 阈值积累。分辨率、编解码格式和不支持热更新的其他路径仍重开编码器。
 
 GNOME/KDE Wayland 的进程内编码用 `cargo build --release --features wayland,portal,inproc-av` 配合 `set-encoder vaapi` 启用，目前仅支持 Portal + VAAPI。
 `UU_PORTAL_DMABUF=0` 禁用 DMA-BUF、改用进程内上传；`UU_VIDEO_PIPELINE=process` 恢复外部 FFmpeg 管线。

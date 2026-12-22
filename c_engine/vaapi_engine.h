@@ -34,6 +34,11 @@ int vaapi_import_frame(VaapiEngine* engine, const UuDmaFrame *frame);
 // Host fallback: upload ARGB host memory if DMA-BUF is unavailable
 int vaapi_upload_host_buffer(VaapiEngine* engine, const uint8_t* host_ptr, uint32_t pitch);
 
+// Legacy Intel iHD VBR: apply a new rate and pacing configuration without recreating the context.
+int vaapi_can_update_rate(const VaapiEngine *engine);
+int vaapi_update_rate(VaapiEngine *engine, uint32_t fps, uint32_t gop,
+                      int64_t target_bps, int64_t max_bps, int64_t buffer_bits);
+
 // Encode one frame
 int vaapi_encode_frame(
     VaapiEngine* engine,

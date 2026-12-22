@@ -95,6 +95,9 @@ extern "C" {
     fn nvenc_destroy(engine: *mut NvencEngineOpaque);
 
     fn vaapi_create(config: *const VaapiConfigFFI) -> *mut VaapiEngineOpaque;
+    fn vaapi_can_update_rate(engine: *const VaapiEngineOpaque) -> libc::c_int;
+    fn vaapi_update_rate(engine: *mut VaapiEngineOpaque, fps:u32, gop:u32,
+        target_bps:i64, max_bps:i64, buffer_bits:i64) -> libc::c_int;
     fn vaapi_import_dma_buffer(engine: *mut VaapiEngineOpaque, dma_fd: libc::c_int, stride: u32) -> libc::c_int;
     fn vaapi_import_frame(engine: *mut VaapiEngineOpaque, frame: *const crate::portal::DmaFrame) -> libc::c_int;
     fn vaapi_upload_host_buffer(engine: *mut VaapiEngineOpaque, host_ptr: *const u8, pitch: u32) -> libc::c_int;
@@ -272,8 +275,19 @@ pub fn run(
     idr: Arc<AtomicBool>,
     budget: Arc<Semaphore>,
 ) -> Result<(), String> {
+    run_controlled(config, units, stop, idr, budget, None)
+}
+
+pub(crate) fn run_controlled(
+    config: Config,
+    units: mpsc::Sender<EncodedUnit>,
+    stop: Arc<AtomicBool>,
+    idr: Arc<AtomicBool>,
+    budget: Arc<Semaphore>,
+    hot: Option<Arc<crate::video::HotRateControl>>,
+) -> Result<(), String> {
     if config.vaapi {
-        run_vaapi(config, units, stop, idr, budget)
+        run_vaapi(config, units, stop, idr, budget, hot)
     } else if config.cpu {
         run_x264(config, units, stop, idr, budget)
     } else {
@@ -727,6 +741,7 @@ fn run_vaapi(
     stop: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
     budget: Arc<Semaphore>,
+    hot: Option<Arc<crate::video::HotRateControl>>,
 ) -> Result<(), String> {
     let (width, height) = config.output.unwrap_or(config.input);
     let (width, height) = (width + width % 2, height + height % 2);
@@ -786,12 +801,19 @@ fn run_vaapi(
         );
     }
 
-    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(config.fps));
+    // Only advertise hot updates on the tested Intel VBR X11 path. A guard
+    // withdraws that capability before read_encoder can fall back to FFmpeg.
+    struct Withdraw<'a>(&'a crate::video::HotRateControl);
+    impl Drop for Withdraw<'_> { fn drop(&mut self) { self.0.deactivate(); } }
+    let hot=hot.as_deref().filter(|_|unsafe { vaapi_can_update_rate(engine.0)!=0 });
+    let _withdraw=hot.map(Withdraw);
+    let mut hot_active=false;
+    let mut frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(config.fps));
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.subsec_nanos())
         | 1;
-    let mut keepalive = random_keepalive(&mut seed);
+    let mut keepalive = random_keepalive(&mut seed).max(frame_interval);
     let mut dirty = true;
     let mut next_tick = Instant::now();
     let mut last_send = Instant::now();
@@ -804,6 +826,17 @@ fn run_vaapi(
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+
+        if let Some(next)=hot.and_then(|control| control.take()) {
+            let (fps,gop,target,max,buffer)=crate::video::native_vaapi_rate(&next);
+            frame_interval=Duration::from_nanos(1_000_000_000/u64::from(fps));
+            keepalive=random_keepalive(&mut seed).max(frame_interval);
+            next_tick=Instant::now();
+            let ret=unsafe { vaapi_update_rate(engine.0,fps,gop,target,max,buffer) };
+            if ret!=0 { return Err(format!("Native VAAPI hot rate update failed ({ret})")); }
+            log::info!("Native VAAPI hot rate update: target={}k max={}k buffer={}k fps={} GOP={gop}",
+                target/1000,max/1000,buffer/1000,fps);
         }
 
         let deadline = if dirty {
@@ -887,6 +920,10 @@ fn run_vaapi(
             {
                 return Ok(());
             }
+            if !hot_active {
+                if let Some(control)=hot { control.activate(); }
+                hot_active=true;
+            }
         }
 
         let now = Instant::now();
@@ -900,7 +937,7 @@ fn run_vaapi(
             dirty = false;
         }
         last_send = now;
-        keepalive = random_keepalive(&mut seed);
+        keepalive = random_keepalive(&mut seed).max(frame_interval);
     }
 }
 fn vaapi_packet(engine: &SafeVaapiEngine, idr: &AtomicBool) -> Result<Vec<u8>, String> {

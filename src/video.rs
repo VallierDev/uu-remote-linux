@@ -702,6 +702,54 @@ impl DependencyGate{
     }
 }
 
+/// A rate-only change must not cross capture, codec or format boundaries.
+fn rate_only_change(before: VideoSettings, after: VideoSettings) -> bool {
+    before.source_id == after.source_id && before.source_generation == after.source_generation
+        && before.codec == after.codec && before.chroma == after.chroma && before.output == after.output
+}
+
+/// Each reader has its own mailbox. A failed native reader deactivates it before
+/// FFmpeg fallback, and the fallback starts with the newest accepted settings.
+pub(crate) struct HotRateControl(std::sync::Mutex<HotRateState>);
+struct HotRateState {
+    active: bool,
+    latest: VideoSettings,
+    target: VideoSettings,
+    pending: Option<VideoSettings>,
+}
+impl HotRateControl {
+    fn new(settings: VideoSettings) -> Self {
+        Self(std::sync::Mutex::new(HotRateState {active:false, latest:settings, target:settings, pending:None}))
+    }
+    pub(crate) fn activate(&self) { self.0.lock().unwrap_or_else(|e|e.into_inner()).active=true; }
+    pub(crate) fn deactivate(&self) { self.0.lock().unwrap_or_else(|e|e.into_inner()).active=false; }
+    pub(crate) fn take(&self) -> Option<VideoSettings> {
+        self.0.lock().unwrap_or_else(|e|e.into_inner()).pending.take()
+    }
+    fn snapshot(&self) -> VideoSettings { self.0.lock().unwrap_or_else(|e|e.into_inner()).latest }
+    fn submit(&self, next:VideoSettings)->bool {
+        let mut state=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if !state.active || !rate_only_change(state.latest,next) { return false; }
+        let previous=state.target;
+        state.latest=next;
+        let old=previous.max_kbps().unwrap_or(30_000);
+        let new=next.max_kbps().unwrap_or(30_000);
+        let fps_same=previous.effective_fps()==next.effective_fps();
+        let same_preset=previous.quality==next.quality && previous.custom_bps==next.custom_bps
+            && previous.fps==next.fps;
+        // Do not discard reductions, manual changes or frame-rate reductions. Coalesce small
+        // congestion-recovery increases against the *last requested hardware target* so they accumulate.
+        if fps_same && old==new {
+            state.target=next;
+            return true;
+        }
+        if same_preset && fps_same && new>old && new-old < (old/20).max(50) { return true; }
+        state.target=next;
+        state.pending=Some(next);
+        true
+    }
+}
+
 // Aborting the owner task drops Child, whose kill_on_drop kills only this encoder.
 struct EncoderTask(Option<tokio::task::JoinHandle<Result<(), String>>>);
 impl Drop for EncoderTask {
@@ -745,7 +793,7 @@ async fn read_encoder(
     size: (u32, u32), display: String, portal:Option<Arc<crate::portal::PortalSession>>,
     latest: mpsc::Sender<Arc<CompleteFrame>>,
     mut settings: VideoSettings, sequence: Arc<std::sync::atomic::AtomicU64>, idr: Arc<AtomicBool>, budget: Arc<Semaphore>,
-    selection: crate::video_select::Selection,
+    selection: crate::video_select::Selection, hot: Option<Arc<HotRateControl>>,
 ) -> Result<(), String> {
     #[cfg(test)]
     if display == wake_tests::DISPLAY { return wake_tests::encode(latest, settings, sequence, budget).await; }
@@ -758,7 +806,7 @@ async fn read_encoder(
     }
     if encoder == Encoder::Cpu { return read_encoder_cpu(size,display,portal,latest,sequence,settings,idr,budget,selection).await; }
     #[cfg_attr(not(feature = "inproc-av"), allow(unused_mut))]
-    let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
+    let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection,hot.clone()).await;
     // A failed native session still leaves the matching FFmpeg hardware pipeline.
     #[cfg(feature = "inproc-av")]
     if let Err(error) = &result {
@@ -766,7 +814,9 @@ async fn read_encoder(
         if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size))
             && !wayland_output_lost(&display, settings.source_id) {
             log::warn!("In-process {} stream unavailable; switching to the FFmpeg process pipeline: {}",encoder.name_for(settings.codec),error);
-            result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,false,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
+            if let Some(control)=&hot { settings=control.snapshot(); }
+            if !full_chroma_for(encoder) { settings.chroma=crate::capture_setting::CHROMA_420; }
+            result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,false,sequence.clone(),settings,idr.clone(),budget.clone(),selection,None).await;
         }
     }
     match result {
@@ -793,19 +843,19 @@ async fn read_encoder_cpu(
 ) -> Result<(), String> {
     #[cfg(feature = "inproc-av")]
     {
-        let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),Encoder::Cpu,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
+        let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),Encoder::Cpu,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection,None).await;
         if let Err(error) = &result {
             let inproc = cpu_inproc(&display, portal.is_some(), Encoder::Cpu, &settings);
             if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size))
                 && !wayland_output_lost(&display, settings.source_id) {
                 log::warn!("In-process libx264 stream unavailable; switching to the FFmpeg process pipeline: {error}");
-                result = read_encoder_with(size,display,portal,latest,Encoder::Cpu,false,sequence,settings,idr,budget,selection).await;
+                result = read_encoder_with(size,display,portal,latest,Encoder::Cpu,false,sequence,settings,idr,budget,selection,None).await;
             }
         }
         result
     }
     #[cfg(not(feature = "inproc-av"))]
-    read_encoder_with(size,display,portal,latest,Encoder::Cpu,true,sequence,settings,idr,budget,selection).await
+    read_encoder_with(size,display,portal,latest,Encoder::Cpu,true,sequence,settings,idr,budget,selection,None).await
 }
 
 /// A resized X11 root fails every encoder alike (x11grab BadMatch on the old size);
@@ -876,7 +926,7 @@ fn display_kind(display: &str, portal: bool) -> NativeDisplayKind {
 #[cfg(feature = "inproc-av")]
 async fn read_inprocess(
     config: crate::inproc_encoder::Config, latest: mpsc::Sender<Arc<CompleteFrame>>,
-    sequence: Arc<std::sync::atomic::AtomicU64>, idr: Arc<AtomicBool>, budget: Arc<Semaphore>, source: (usize, u64),
+    sequence: Arc<std::sync::atomic::AtomicU64>, idr: Arc<AtomicBool>, budget: Arc<Semaphore>, source: (usize, u64), hot: Option<Arc<HotRateControl>>,
 ) -> Result<(), String> {
     let codec = config.codec;
     let (units_tx, mut units) = mpsc::channel::<crate::inproc_encoder::EncodedUnit>(4);
@@ -887,7 +937,7 @@ async fn read_inprocess(
     let slot = crate::inproc_encoder::stream_slot(&idr).await;
     let job = tokio::task::spawn_blocking({
         let stop = stop.clone();
-        move || { let _slot = slot; crate::inproc_encoder::run(config, units_tx, stop, idr, budget) }
+        move || { let _slot = slot; crate::inproc_encoder::run_controlled(config, units_tx, stop, idr, budget, hot) }
     });
     let mut gate = DependencyGate::default();
     while let Some(unit) = units.recv().await {
@@ -965,6 +1015,12 @@ fn rate_args(settings: &VideoSettings, encoder: Encoder) -> (String, String) {
 }
 
 #[cfg(feature = "inproc-av")]
+pub(crate) fn native_vaapi_rate(settings:&VideoSettings)->(u32,u32,i64,i64,i64) {
+    let rate=inproc_rate_control(settings,Encoder::Vaapi);
+    let fps=settings.effective_fps();
+    (fps,gop_frames(fps,true) as u32,rate.target_bps,rate.max_bps,rate.buffer_bits)
+}
+#[cfg(feature = "inproc-av")]
 fn inproc_config(
     settings: &VideoSettings, encoder: Encoder, size: (u32, u32), display: String,
     portal: Option<Arc<crate::portal::PortalSession>>,
@@ -986,6 +1042,7 @@ async fn read_encoder_with(
     #[cfg_attr(not(feature = "inproc-av"), allow(unused_variables))] allow_inproc: bool,sequence:Arc<std::sync::atomic::AtomicU64>,
     settings: VideoSettings, #[cfg_attr(not(feature = "inproc-av"), allow(unused_variables))] idr: Arc<AtomicBool>, budget: Arc<Semaphore>,
     selection: crate::video_select::Selection,
+    #[cfg_attr(not(feature = "inproc-av"), allow(unused_variables))] hot: Option<Arc<HotRateControl>>,
 )->Result<(),String>{
     let selected_output=crate::wayland::capture_source(&display,portal.is_some(),settings.source_id);
     if display=="wayland:native" && crate::wayland::live_outputs() && selected_output.is_none() {
@@ -1009,7 +1066,7 @@ async fn read_encoder_with(
         log::info!("Desktop encoder: display={} source={}x{} output={:?} fps={} cq={} maxrate={}k encoder={} source={} pipeline=in-process",
             display,size.0,size.1,settings.output,settings.effective_fps(),config.cq,config.max_bps / 1000,encoder.name_for(settings.codec),
             crate::video_select::encoder_source_label(selection.encoder_source));
-        return read_inprocess(config, latest, sequence, idr, budget, (settings.source_id, settings.source_generation)).await;
+        return read_inprocess(config, latest, sequence, idr, budget, (settings.source_id, settings.source_generation), hot).await;
     }
     let source_size = size;
     let size = format!("{}x{}", size.0, size.1);
@@ -1315,12 +1372,20 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let sequence=Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (selection, settings)=probe_plan()?;
     let idr=Arc::new(AtomicBool::new(false));
-    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,idr.clone(),Arc::new(Semaphore::new(4)),selection));
+    let hot=Arc::new(HotRateControl::new(settings));
+    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,idr.clone(),Arc::new(Semaphore::new(4)),selection,Some(hot.clone())));
     let mut count=0;
     let mut bytes=0;
     let mut new_frames=0u64;
     let mut keyframes=0u64;
     let force_at=std::env::var("UU_PROBE_FORCE_IDR_AT").ok().and_then(|v|v.parse::<u64>().ok()).filter(|n|*n>0);
+    let hot_at=std::env::var("UU_PROBE_HOT_RATE").ok().map(|value| {
+        let parts=value.split(':').map(str::parse::<u32>).collect::<Result<Vec<_>,_>>()
+            .map_err(|_|"UU_PROBE_HOT_RATE must be frame:kbps:fps")?;
+        if parts.len()!=3 || parts[0]==0 || !(1..=100_000).contains(&parts[1]) ||
+            !(5..=144).contains(&parts[2]) { return Err("UU_PROBE_HOT_RATE must be frame:kbps:fps"); }
+        Ok((u64::from(parts[0]),parts[1],parts[2]))
+    }).transpose().map_err(str::to_owned)?;
     // UU_PROBE_FRAMES lengthens the sample for baseline measurements; default is 5 frames.
     let wanted:u64=std::env::var("UU_PROBE_FRAMES").ok().and_then(|v|v.parse().ok()).unwrap_or(5);
     tokio::time::timeout(Duration::from_secs(15+wanted/30),async {
@@ -1332,6 +1397,11 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
             if frame.is_new { new_frames+=1; }
             if is_independent_frame_for(&frame.data, frame.codec) { keyframes+=1; }
             if force_at==Some(count) { idr.store(true, std::sync::atomic::Ordering::Release); }
+            if let Some((at,kbps,fps))=hot_at.filter(|(at,_,_)|*at==count) {
+                let mut next=settings; next.net_kbps=Some(kbps); next.net_fps=Some(fps);
+                if !hot.submit(next) { return Err("Native hot rate update not available".into()); }
+                println!("Requested hot rate at frame {at}: {kbps}k {fps} fps");
+            }
         }
         Ok::<(),String>(())
     }).await.map_err(|_|"Video probe timed out".to_owned())??;
@@ -1404,7 +1474,9 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // Only a SIGUSR2 since the session snapshot. A probe that finishes during setup is not a reload
     // (sessions started before the probe keep the legacy encoder for their lifetime).
     let mut reload_pending = crate::video_select::reload_since_session(reload_at_session, *reload.borrow());
+    let hot_slot=Arc::new(std::sync::Mutex::new(None::<Arc<HotRateControl>>));
     let open = {
+        let hot_slot=hot_slot.clone();
         let display = display.clone();
         let portal = portal.clone();
         let latest = latest.clone();
@@ -1412,7 +1484,9 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
         let idr = idr.clone();
         let budget = budget.clone();
         move |size: (u32, u32), selection: crate::video_select::Selection, settings: VideoSettings| {
-            read_encoder(size, display.clone(), portal.clone(), latest.clone(), settings, sequence.clone(), idr.clone(), budget.clone(), selection)
+            let control=Arc::new(HotRateControl::new(settings));
+            *hot_slot.lock().unwrap_or_else(|e|e.into_inner())=Some(control.clone());
+            read_encoder(size, display.clone(), portal.clone(), latest.clone(), settings, sequence.clone(), idr.clone(), budget.clone(), selection,Some(control))
         }
     };
     let mut reader = EncoderTask::spawn(open(size, live_selection, current));
@@ -1471,10 +1545,15 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
         let next = *settings.borrow_and_update();
         if next != current || send_interrupted {
             let discard = next.codec != current.codec || next.source_generation != current.source_generation || next.source_id != current.source_id || send_interrupted;
-            current = next;
             // A viewer resolution choice may have changed the X11 display mode (desktop_mode).
-            if let Some(resized) = x11_resized(&display, portal_stream, size) { size = resized; }
-            if discard {
+            let resized=x11_resized(&display, portal_stream, size);
+            let hot_applied=!discard && resized.is_none() && rate_only_change(current,next) &&
+                hot_slot.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|control|control.submit(next));
+            current = next;
+            if let Some(resized)=resized { size=resized; }
+            if hot_applied {
+                // Native thread applies the new parameters without recreating the capture or codec.
+            } else if discard {
                 reader.stop().await;
                 while receiver.try_recv().is_ok() {}
                 reader = EncoderTask::spawn(open(size, live_selection, next));
@@ -1615,6 +1694,51 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hot_rate_mailbox_coalesces_only_small_recovery_increases() {
+        let initial=super::VideoSettings {quality:crate::capture_setting::QUALITY_GENERAL, fps:30,..Default::default()};
+        let control=super::HotRateControl::new(initial);
+        let mut next=initial; next.net_kbps=Some(800);
+        assert!(!control.submit(next));
+        control.activate();
+        assert!(control.submit(next));
+        assert_eq!(control.take(),Some(next));
+        // Small recovery changes accumulate against the old hardware target.
+        next.net_kbps=Some(820);
+        assert!(control.submit(next));
+        assert_eq!(control.take(),None);
+        assert_eq!(control.snapshot(),next);
+        next.net_kbps=Some(865);
+        assert!(control.submit(next));
+        assert_eq!(control.take(),Some(next));
+        // Lowers and FPS changes are never suppressed.
+        next.net_kbps=Some(855);
+        assert!(control.submit(next));
+        assert_eq!(control.take(),Some(next));
+        next.net_fps=Some(15);
+        assert!(control.submit(next));
+        assert_eq!(control.take(),Some(next));
+        let different=super::VideoSettings {output:Some((640,480)),..next};
+        assert!(!control.submit(different));
+        assert_eq!(control.snapshot(),next);
+        control.deactivate();
+        assert!(!control.submit(next));
+    }
+
+    #[test]
+    fn hot_rate_mailbox_keeps_latest_for_fallback() {
+        let initial=super::VideoSettings {quality:crate::capture_setting::QUALITY_GENERAL, fps:30,..Default::default()};
+        let control=super::HotRateControl::new(initial);
+        control.activate();
+        let first=super::VideoSettings {net_kbps:Some(1000), ..initial};
+        let last=super::VideoSettings {net_kbps:Some(800), ..first};
+        assert!(control.submit(first));
+        assert!(control.submit(last));
+        assert_eq!(control.take(),Some(last));
+        control.deactivate();
+        assert_eq!(control.snapshot(),last);
+    }
+
     #[tokio::test]
     async fn hevc_fallback_requires_a_fresh_unchanged_wayland_source() {
         use super::{wayland_can_fall_back, VideoCodec, VideoSettings};

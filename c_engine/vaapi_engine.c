@@ -104,6 +104,7 @@ struct VaapiEngine {
     // frame_num / POC bookkeeping since the last IDR; H264 state the driver does not derive itself
     uint32_t frame_num;
     uint32_t rc_mode;
+    int rate_pending;
 
     // DMA-BUF backing
     int dma_fd;
@@ -751,6 +752,26 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
     return vaapi_add_packed(engine, VAEncPackedHeaderSlice, &sh, 1, b->packed, &b->packed_n);
 }
 
+int vaapi_can_update_rate(const VaapiEngine *engine) {
+    return engine && engine->intel_hevc_32 && engine->rc_mode == VA_RC_VBR;
+}
+
+int vaapi_update_rate(VaapiEngine *engine, uint32_t fps, uint32_t gop,
+                      int64_t target, int64_t max, int64_t buffer) {
+    if (!vaapi_can_update_rate(engine) || !fps || fps > 144 || !gop ||
+        target <= 0 || max < target || max > UINT32_MAX ||
+        buffer <= 0 || buffer > UINT32_MAX) return -1;
+    if (engine->fps == fps && engine->gop == gop && engine->target_bps == target &&
+        engine->max_bps == max && engine->buffer_bits == buffer) return 0;
+    engine->fps = fps;
+    engine->gop = gop;
+    engine->target_bps = target;
+    engine->max_bps = max;
+    engine->buffer_bits = buffer;
+    engine->rate_pending = 1;
+    return 0;
+}
+
 int vaapi_encode_frame(
     VaapiEngine* engine,
     int force_idr,
@@ -777,7 +798,9 @@ int vaapi_encode_frame(
     // 2. Rate control (every IDR) and the codec's sequence / picture / slice parameters + packed headers
     EncBuffers b = { .seq = VA_INVALID_ID, .pic = VA_INVALID_ID, .slice = VA_INVALID_ID };
     int ret = -11;
-    if (is_idr) {
+    // iHD accepts an explicit RC reset on the next P picture. This does not
+    // invalidate references or require restarting capture or forcing an IDR.
+    if (is_idr || engine->rate_pending) {
         VAEncMiscParameterRateControl rc;
         memset(&rc, 0, sizeof(rc));
         // VBR: bits_per_second is the ceiling (maxrate) and target_percentage the average (#33)
@@ -789,6 +812,7 @@ int vaapi_encode_frame(
         // The driver's VBR raises QP only up to max_qp; 44 blocked the capped presets from reaching
         // the QP 51 hardware floor on hard content (2560x1600 testsrc2: 4.16 -> 2.60 Mbps, #33)
         rc.max_qp = 51;
+        rc.rc_flags.bits.reset = engine->rate_pending;
         rc.rc_flags.bits.disable_frame_skip = 1; // a remote desktop must not drop frames silently
         b.misc[b.misc_n++] = vaapi_create_misc_buffer(engine, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
 
@@ -801,6 +825,11 @@ int vaapi_encode_frame(
         // numerator in the low 16 bits, denominator in the high 16 bits
         VAEncMiscParameterFrameRate fr = { .framerate = (1u << 16) | engine->fps };
         b.misc[b.misc_n++] = vaapi_create_misc_buffer(engine, VAEncMiscParameterTypeFrameRate, &fr, sizeof(fr));
+        if (engine->rate_pending) {
+            for (int i = 0; i < b.misc_n; i++) {
+                if (b.misc[i] == VA_INVALID_ID) goto done;
+            }
+        }
     }
     if ((engine->is_hevc ? vaapi_hevc_params : vaapi_h264_params)(engine, is_idr, curr_recon, prev_recon, &b) != 0) goto done;
 
@@ -853,6 +882,7 @@ int vaapi_encode_frame(
     engine->frame_num = is_idr ? 1 : ((engine->frame_num + 1) & 15);
     engine->since_idr = is_idr ? 1 : engine->since_idr + 1;
     engine->frame_count++;
+    if (*out_len != 0) engine->rate_pending = 0;
     ret = 0;
 
 done:
