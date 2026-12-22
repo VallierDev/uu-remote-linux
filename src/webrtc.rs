@@ -959,8 +959,19 @@ impl WebRtcSession {
                 enabled: std::env::var("UU_VIDEO_FPS_ADAPT").map(|v| v.trim() == "1").unwrap_or(false),
             };
             let mut twcc_windows=0u64;
+            let mut keyframes=FeedbackKeyframes::new(std::env::var("UU_VIDEO_KEYFRAME_COALESCE").as_deref()!=Ok("0"));
             loop {
+                let deadline=keyframes.deadline();
                 let packets=tokio::select! {
+                    _=async {
+                        if let Some(at)=deadline {tokio::time::sleep_until(at).await;}
+                        else {std::future::pending::<()>().await;}
+                    }=>{
+                        if keyframes.due(tokio::time::Instant::now()) {
+                            idr_on_feedback.store(true,std::sync::atomic::Ordering::Release);
+                        }
+                        continue;
+                    },
                     read=sender.read(&mut feedback)=>match read {Ok((packets,_))=>packets,Err(_)=>break},
                     changed=twcc_samples.changed(),if twcc_enabled=>{
                         if changed.is_err() {break;}
@@ -990,9 +1001,12 @@ impl WebRtcSession {
                     feedback_counts.observe(packet.as_any());
                     if packet.as_any().is::<webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
                         || packet.as_any().is::<webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>() {
-                        // Dedupe only while an IDR is pending; the encoder clears the flag when it emits one,
-                        // so a lost IDR does not block the next recovery request.
-                        if !idr_on_feedback.load(std::sync::atomic::Ordering::Acquire) {
+                        // Official Windows requests a 600ms minimum keyframe
+                        // interval. Coalesce *feedback* requests only (not
+                        // codec/source changes) and deliver a deferred request
+                        // even if a damaged receiver sends no additional PLI.
+                        if keyframes.request(tokio::time::Instant::now(),
+                            idr_on_feedback.load(std::sync::atomic::Ordering::Acquire)) {
                             idr_on_feedback.store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
@@ -2731,6 +2745,37 @@ fn ice_interface_allowed(name: &str) -> bool {
     !["zt", "docker", "br-", "veth", "virbr", "lo"].iter().any(|prefix| name.starts_with(prefix))
 }
 
+// A sender-side request gate, not an encoder GOP constraint. Periodic
+// keyframes and source/codec resets remain independent.
+struct FeedbackKeyframes {
+    interval: std::time::Duration,
+    last: Option<tokio::time::Instant>,
+    deferred: Option<tokio::time::Instant>,
+}
+impl FeedbackKeyframes {
+    fn new(enabled: bool)->Self {
+        Self{interval:std::time::Duration::from_millis(if enabled {600} else {0}),last:None,deferred:None}
+    }
+    fn deadline(&self)->Option<tokio::time::Instant> {self.deferred}
+    fn request(&mut self,now:tokio::time::Instant,encoder_pending:bool)->bool {
+        if encoder_pending { return false; }
+        let earliest=self.last.map(|t|t+self.interval).unwrap_or(now);
+        if now<earliest {
+            self.deferred=Some(earliest);
+            return false;
+        }
+        self.last=Some(now);
+        self.deferred=None;
+        true
+    }
+    fn due(&mut self,now:tokio::time::Instant)->bool {
+        if self.deferred.is_none_or(|at|now<at) {return false;}
+        self.deferred=None;
+        self.last=Some(now);
+        true
+    }
+}
+
 /// Viewer feedback seen on the video sender: retransmission and keyframe requests.
 #[derive(Default)]
 pub(crate) struct FeedbackCounts { pub nack_packets: u64, pub pli: u64, pub fir: u64 }
@@ -2758,6 +2803,27 @@ mod network_tests {
     fn ice_skips_overlay_and_container_interfaces_only() {
         for name in ["ztfp6jdvog", "docker0", "br-1a2b", "veth12", "virbr0", "lo"] { assert!(!ice_interface_allowed(name), "{name}"); }
         for name in ["eno1", "enp5s0", "wlp3s0", "eth0"] { assert!(ice_interface_allowed(name), "{name}"); }
+    }
+    #[test]
+    fn feedback_keyframes_preserve_deferred_recovery_and_rate_limit_bursts() {
+        use std::time::Duration;
+        let at=tokio::time::Instant::now();
+        let mut gate=FeedbackKeyframes::new(true);
+        assert!(gate.request(at,false));
+        assert!(!gate.request(at+Duration::from_millis(10),true));
+        assert_eq!(gate.deadline(),None);
+        assert!(!gate.request(at+Duration::from_millis(100),false));
+        assert!(!gate.request(at+Duration::from_millis(500),false));
+        assert_eq!(gate.deadline(),Some(at+Duration::from_millis(600)));
+        assert!(!gate.due(at+Duration::from_millis(599)));
+        assert!(gate.due(at+Duration::from_millis(600)));
+        assert_eq!(gate.deadline(),None);
+        assert!(!gate.request(at+Duration::from_millis(601),false));
+        assert!(gate.request(at+Duration::from_millis(1200),false));
+        assert_eq!(gate.deadline(),None);
+        let mut legacy=FeedbackKeyframes::new(false);
+        assert!(legacy.request(at,false));
+        assert!(legacy.request(at+Duration::from_millis(1),false));
     }
     #[test]
     fn feedback_counts_nacked_packets_and_keyframe_requests() {

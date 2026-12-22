@@ -209,7 +209,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config \
             libx11-dev libxext-dev libxtst-dev libxfixes-dev libgtk-3-dev \
-            libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev libx264-dev \
+            libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev libxcb-xfixes0-dev libx264-dev \
             libpulse-dev libopus-dev xvfb xauth \
             libwayland-dev libxkbcommon-dev libglib2.0-dev libpipewire-0.3-dev libei-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -220,6 +220,12 @@ jobs:
             -Wall -Wextra tests/uinput_keymap.c -o /tmp/uu-uinput-keymap-test -lX11
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
             xvfb-run -a /tmp/uu-uinput-keymap-test
+      - name: Synthetic XDamage region snapshot regression
+        run: |
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra tests/dri3_dirty_region.c -o /tmp/uu-dri3-dirty-test \
+            -lX11-xcb -lX11 -lxcb -lxcb-dri3 -lxcb-damage -lxcb-xfixes -lgbm
+          xvfb-run -a -s "-screen 0 320x240x24 -nolisten tcp" sh -c 'UU_TEST_DISPLAY="$DISPLAY" /tmp/uu-dri3-dirty-test'
       - run: cargo test --locked --features inproc-av
       - run: cargo test --locked --features inproc-av,wayland,portal
       - run: cargo check --tests --locked --features inproc-av,wayland,portal,engine-plugins

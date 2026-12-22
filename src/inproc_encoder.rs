@@ -113,7 +113,7 @@ extern "C" {
     fn vaapi_destroy(engine: *mut VaapiEngineOpaque);
 
     fn dri3_capture_create(display_name: *const libc::c_char, width: u32, height: u32) -> *mut Dri3CaptureOpaque;
-    fn dri3_capture_blit(cap: *mut Dri3CaptureOpaque) -> libc::c_int;
+    fn dri3_capture_blit(cap: *mut Dri3CaptureOpaque, force_full: libc::c_int, copied_pixels: *mut u64) -> libc::c_int;
     fn dri3_capture_wait_damage(cap: *mut Dri3CaptureOpaque, timeout_ms: libc::c_int) -> libc::c_int;
     fn dri3_capture_get_dma_fd(cap: *mut Dri3CaptureOpaque) -> libc::c_int;
     fn dri3_capture_get_stride(cap: *mut Dri3CaptureOpaque) -> u32;
@@ -245,6 +245,7 @@ pub struct EncodedUnit {
     pub permit: OwnedSemaphorePermit,
     pub completed_at: Instant,
     pub is_new: bool,
+    pub stages: Option<crate::video::FrameStages>,
 }
 
 fn acquire(
@@ -809,7 +810,7 @@ fn encode_x264_inner(
                 latencies.clear();
             }
             if units
-                .blocking_send(EncodedUnit { data, permit: frame.permit, completed_at, is_new: frame.is_new })
+                .blocking_send(EncodedUnit { data, permit: frame.permit, completed_at, is_new: frame.is_new, stages: None })
                 .is_err()
             {
                 return Ok(());
@@ -1001,6 +1002,7 @@ fn run_vaapi(
             continue;
         }
 
+        let budget_started=Instant::now();
         let Some(permit) = acquire(&budget, &units, &handle) else {
             return Ok(());
         };
@@ -1011,7 +1013,8 @@ fn run_vaapi(
         let capture_started=Instant::now();
         dirty |= vaapi_wait(&dri3, &mut capture, Duration::ZERO)?;
         let state = *locked.borrow();
-        if state != last_locked {
+        let force_full = state != last_locked;
+        if force_full {
             dirty = true;
             last_locked = state;
         }
@@ -1031,10 +1034,11 @@ fn run_vaapi(
 
         // Reuse converted NV12 on keepalive: XDamage guarantees the DRI3
         // snapshot or XShm upload is unchanged. New input always refreshes VPP.
+        let mut copied_pixels = 0u64;
         if dirty {
             match (dri3.as_ref(), capture.as_mut()) {
                 (Some(c), _) => {
-                    if unsafe { dri3_capture_blit(c.0) } != 0 {
+                    if unsafe { dri3_capture_blit(c.0, libc::c_int::from(force_full), &mut copied_pixels) } != 0 {
                         return Err("DRI3 blit of the root window failed".into());
                     }
                 }
@@ -1049,6 +1053,7 @@ fn run_vaapi(
             }
         }
 
+        let capture_done=Instant::now();
         let mut out_data: *const u8 = std::ptr::null();
         let mut out_len: u32 = 0;
         let res = unsafe { vaapi_encode_frame_cached(engine.0, force_idr,
@@ -1062,6 +1067,15 @@ fn run_vaapi(
             if let Some(activity) = activity.as_mut() {
                 activity.sent(Instant::now(), crate::video::is_independent_frame_for(&data, config.codec));
             }
+            let completed_at=Instant::now();
+            let stages=crate::video::FrameStages {
+                started_at: capture_started,
+                budget_wait: capture_started.saturating_duration_since(budget_started),
+                capture: capture_done.saturating_duration_since(capture_started),
+                encode: completed_at.saturating_duration_since(capture_done),
+                copied_pixels,
+                full_pixels: if dirty && dri3.is_some() { u64::from(cap_width)*u64::from(cap_height) } else { 0 },
+            };
             permits.push_back(permit);
             let send_permit = permits.pop_front().unwrap();
 
@@ -1069,8 +1083,9 @@ fn run_vaapi(
                 .blocking_send(EncodedUnit {
                     data,
                     permit: send_permit,
-                    completed_at: Instant::now(),
+                    completed_at,
                     is_new: dirty,
+                    stages: Some(stages),
                 })
                 .is_err()
             {
@@ -1209,7 +1224,7 @@ fn run_portal_vaapi(
             DmaCapture::Unavailable(_) => unreachable!(),
         };
         if data.is_empty() { continue; }
-        if units.blocking_send(EncodedUnit { data, permit, completed_at: Instant::now(), is_new: is_new_frame }).is_err() { return Ok(()); }
+        if units.blocking_send(EncodedUnit { data, permit, completed_at: Instant::now(), is_new: is_new_frame, stages: None }).is_err() { return Ok(()); }
         last_send = Instant::now();
         keepalive = random_keepalive(&mut seed);
     }
@@ -1420,6 +1435,7 @@ fn run_nvenc(
                     permit: send_permit,
                     completed_at: Instant::now(),
                     is_new: dirty,
+                    stages: None,
                 })
                 .is_err()
             {
@@ -2234,7 +2250,7 @@ fn run_wayland_vaapi(
         let mut encoded = false;
         if let Some(data) = packet {
             if !data.is_empty() {
-                if units.blocking_send(EncodedUnit { data, permit, completed_at: Instant::now(), is_new: captured }).is_err() { return Ok(()); }
+                if units.blocking_send(EncodedUnit { data, permit, completed_at: Instant::now(), is_new: captured, stages: None }).is_err() { return Ok(()); }
                 pacing.sent(Instant::now());
                 encoded = true;
             }

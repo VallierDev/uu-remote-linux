@@ -130,6 +130,46 @@ and `UU_VIDEO_ADAPTIVE_NETWORK=0` disables the additional control.
 Capture-setting fields on the wire are untouched: `net_kbps` is local to the connection, never sent, and the viewer's
 own settings keep their meaning (`requested_kbps()` vs `max_kbps()`).
 
+### Windows-aligned capture and diagnostic refinements
+
+On the native X11 DRI3 VAAPI path, accumulate XDamage until a frame is
+actually copied, using an XFixes server region. A persistent GPU snapshot is
+updated using at most 32 clipped rectangles. A first frame, lock-state change,
+empty/complex region, >=60% coverage, or five seconds since the last full blit
+uses the whole frame. If the region extension is unavailable or fails, full
+blits remain supported. A copy error discards the capture instead of publishing
+a stale partial snapshot. VPP still converts/scales the entire snapshot on
+changed frames and reuses NV12 on repeats; the encoder receives complete
+pictures. This is not partial video encoding or proof of equivalent DXGI
+performance. `UU_DRI3_PARTIAL=0` restores the original full-frame blit.
+
+For native X11 VAAPI sent frames, report a 30-second window separately for
+new and repeated pictures: buffer-permit wait, capture and preparation, VPP
+plus encode and output collection, encoded-frame queue/slot age, RTP send
+(including pacing), capture-start to send-complete; mean and maximum in ms.
+Report also the number of partial/full GPU blits and area copied as a percent
+of full-frame area on changed DRI3 frames. No desktop pixels or input values
+are stored in timing logs. The local total excludes pre-capture wait, network
+transit and viewer decode/render; viewer telemetry and TWCC remain separate.
+Other capture backends do not claim these native timings. Offline
+`desktop-video-probe` additionally reports its capture/encode means.
+
+The official Windows build configures a 600ms minimum keyframe interval.
+Apply a 600ms sender-side PLI/FIR request coalescer, combining feedback bursts
+and delivering a deferred request when the timer expires, even without
+additional feedback. It does not restrict initial/periodic IDRs or codec and
+source changes. It bounds feedback-request frequency, not absolute on-wire
+keyframe spacing. `UU_VIDEO_KEYFRAME_COALESCE=0` restores prior behavior.
+The existing TWCC governor is still a measured queue-based controller, not
+the complete official GCC/probing/FEC design. No unverified FEC packet format
+or proprietary extension is advertised. A real official viewer offered
+`ulpfec`, `flexfec-03` and `rs-fec-cm256` alongside H.264/H.265.
+Those offers establish compatibility candidates, not successful negotiation.
+Future FEC must be tested with packet-level repair, media SSRC association
+and negotiated repair payload types, and dynamically budgeted with
+retransmissions and video within the path rate. Do not send FlexFEC packets
+to a peer that negotiated only RS-FEC.
+
 ## Verification
 
 `cargo test --bin uuremote-server video_governor` covers the halving sequence down to the floor, a

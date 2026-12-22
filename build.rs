@@ -68,6 +68,7 @@ fn main() {
             println!("cargo:rustc-link-lib=xcb");
             println!("cargo:rustc-link-lib=xcb-dri3");
             println!("cargo:rustc-link-lib=xcb-damage");
+            println!("cargo:rustc-link-lib=xcb-xfixes");
         }
 
 

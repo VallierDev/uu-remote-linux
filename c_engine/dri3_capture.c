@@ -10,6 +10,8 @@
 #include <xcb/xcb.h>
 #include <xcb/dri3.h>
 #include <xcb/damage.h>
+#include <xcb/xfixes.h>
+#include <time.h>
 #include <gbm.h>
 
 struct Dri3Capture {
@@ -29,6 +31,9 @@ struct Dri3Capture {
     xcb_gcontext_t gc;
     xcb_damage_damage_t damage;
     uint8_t damage_event_code;
+    xcb_xfixes_region_t damage_region;
+    int snapshot_valid;
+    uint64_t last_full_ms;
 };
 
 Dri3Capture* dri3_capture_create(const char* display_name, uint32_t width, uint32_t height) {
@@ -145,6 +150,22 @@ Dri3Capture* dri3_capture_create(const char* display_name, uint32_t width, uint3
         xcb_damage_create(conn, damage, screen->root, XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY);
     }
 
+    // Leave Damage pending until the actual blit; subtracting while waiting
+    // would discard rectangles accumulated during the frame interval.
+    xcb_xfixes_region_t region = XCB_NONE;
+    const xcb_query_extension_reply_t *fixes = xcb_get_extension_data(conn, &xcb_xfixes_id);
+    const char *partial = getenv("UU_DRI3_PARTIAL");
+    if (damage && fixes && fixes->present && (!partial || strcmp(partial, "0"))) {
+        xcb_xfixes_query_version_reply_t *version = xcb_xfixes_query_version_reply(
+            conn, xcb_xfixes_query_version(conn, 2, 0), NULL);
+        if (version && version->major_version >= 2) {
+            region = xcb_generate_id(conn);
+            xcb_generic_error_t *region_err = xcb_request_check(conn,
+                xcb_xfixes_create_region_checked(conn, region, 0, NULL));
+            if (region_err) { free(region_err); region = XCB_NONE; }
+        }
+        free(version);
+    }
     Dri3Capture* cap = (Dri3Capture*)calloc(1, sizeof(Dri3Capture));
     cap->dpy = dpy;
     cap->conn = conn;
@@ -160,20 +181,110 @@ Dri3Capture* dri3_capture_create(const char* display_name, uint32_t width, uint3
     cap->gc = gc;
     cap->damage = damage;
     cap->damage_event_code = damage_event_code;
+    cap->damage_region = region;
 
     fprintf(stderr, "[dri3_capture] Initialized: %ux%u (stride: %u, dma_fd: %d) Pure GPU Blit ready!\n",
             w, h, stride, bo_fd);
+    fprintf(stderr, "[dri3_capture] partial damage blit: %s\n", region ? "enabled" : "disabled");
     return cap;
 }
 
-int dri3_capture_blit(Dri3Capture* cap) {
+static uint64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Clip/fold the XFixes region into a bounded list. Complex or mostly changed
+// frames are cheaper as one complete blit. Never truncate a dirty region.
+static size_t plan_damage(const xcb_rectangle_t *rects, size_t n, uint32_t w, uint32_t h,
+                          xcb_rectangle_t out[32], uint64_t *pixels) {
+    *pixels = 0;
+    if (!n || n > 32 || w > INT16_MAX || h > INT16_MAX) return 0;
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        int x = rects[i].x, y = rects[i].y;
+        int x2 = x + rects[i].width, y2 = y + rects[i].height;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x2 > (int)w) x2 = w;
+        if (y2 > (int)h) y2 = h;
+        if (x2 <= x || y2 <= y) continue;
+        out[used++] = (xcb_rectangle_t){x, y, x2 - x, y2 - y};
+        *pixels += (uint64_t)(x2 - x) * (y2 - y);
+    }
+    return *pixels * 5 >= (uint64_t)w * h * 3 ? 0 : used;
+}
+
+int dri3_capture_blit(Dri3Capture* cap, int force_full, uint64_t *copied_pixels) {
     if (!cap) return -1;
-    xcb_copy_area(cap->conn, cap->screen->root, cap->pix, cap->gc, 0, 0, 0, 0, cap->width, cap->height);
-    // Round trip: the server has executed (and flushed to the GPU) the copy before VAAPI reads the BO;
-    // xcb_flush alone only sends the request.
+    uint64_t now = monotonic_ms();
+    uint64_t pixels = (uint64_t)cap->width * cap->height;
+    xcb_rectangle_t rects[32];
+    size_t count = 0;
+    if (cap->damage_region) {
+        // Atomic server-side transfer of all damage to the parts region.
+        // Any subsequent damage stays pending for the next frame.
+        xcb_void_cookie_t subtract = xcb_damage_subtract_checked(cap->conn, cap->damage, XCB_NONE, cap->damage_region);
+        if (cap->snapshot_valid && !force_full && now && now - cap->last_full_ms < 5000) {
+            xcb_generic_error_t *err = NULL;
+            xcb_xfixes_fetch_region_reply_t *reply = xcb_xfixes_fetch_region_reply(cap->conn,
+                xcb_xfixes_fetch_region(cap->conn, cap->damage_region), &err);
+            // The fetch reply is also a barrier for the preceding checked
+            // subtract, so testing its error does not add another round trip.
+            xcb_generic_error_t *subtract_err = xcb_request_check(cap->conn, subtract);
+            if (reply && !err && !subtract_err) {
+                uint64_t changed;
+                count = plan_damage(xcb_xfixes_fetch_region_rectangles(reply),
+                    xcb_xfixes_fetch_region_rectangles_length(reply), cap->width, cap->height, rects, &changed);
+                if (count) pixels = changed;
+            }
+            if (err || subtract_err || !reply) {
+                xcb_xfixes_destroy_region(cap->conn, cap->damage_region);
+                cap->damage_region = XCB_NONE;
+                xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
+                fprintf(stderr, "[dri3_capture] damage region unavailable; using full blits\n");
+            }
+            free(reply);
+            free(err);
+            free(subtract_err);
+        } else {
+            // For a full refresh, flush the checked subtract before using this
+            // region again. An error disables the partial path safely.
+            xcb_generic_error_t *err = xcb_request_check(cap->conn, subtract);
+            if (err) {
+                free(err);
+                xcb_xfixes_destroy_region(cap->conn, cap->damage_region);
+                cap->damage_region = XCB_NONE;
+                xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
+            }
+        }
+    }
+    xcb_void_cookie_t copies[32];
+    size_t copied_rects = count ? count : 1;
+    if (count) {
+        for (size_t i = 0; i < count; i++) {
+            xcb_rectangle_t r = rects[i];
+            copies[i] = xcb_copy_area_checked(cap->conn, cap->screen->root, cap->pix, cap->gc,
+                r.x, r.y, r.x, r.y, r.width, r.height);
+        }
+    } else {
+        copies[0] = xcb_copy_area_checked(cap->conn, cap->screen->root, cap->pix, cap->gc, 0, 0, 0, 0, cap->width, cap->height);
+        cap->last_full_ms = now;
+    }
+    // Preserve the existing synchronization before VAAPI imports the snapshot.
     xcb_get_input_focus_reply_t *r = xcb_get_input_focus_reply(cap->conn, xcb_get_input_focus(cap->conn), NULL);
-    if (!r) return -1;
+    if (!r) { cap->snapshot_valid = 0; return -1; }
     free(r);
+    int failed = 0;
+    for (size_t i = 0; i < copied_rects; i++) {
+        xcb_generic_error_t *err = xcb_request_check(cap->conn, copies[i]);
+        if (err) { failed = 1; free(err); }
+    }
+    // Never reuse or transmit a partially updated snapshot after an X error.
+    if (failed) { cap->snapshot_valid = 0; return -1; }
+    cap->snapshot_valid = 1;
+    if (copied_pixels) *copied_pixels = pixels;
     return 0;
 }
 
@@ -190,8 +301,10 @@ int dri3_capture_wait_damage(Dri3Capture* cap, int timeout_ms) {
         free(ev);
     }
     if (damaged) {
-        xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
-        xcb_flush(cap->conn);
+        if (!cap->damage_region) {
+            xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
+            xcb_flush(cap->conn);
+        }
         return 1;
     }
 
@@ -210,8 +323,10 @@ int dri3_capture_wait_damage(Dri3Capture* cap, int timeout_ms) {
             free(ev);
         } while ((ev = xcb_poll_for_event(cap->conn)) != NULL);
         if (damaged) {
-            xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
-            xcb_flush(cap->conn);
+            if (!cap->damage_region) {
+                xcb_damage_subtract(cap->conn, cap->damage, XCB_NONE, XCB_NONE);
+                xcb_flush(cap->conn);
+            }
             return 1;
         }
     }
@@ -229,6 +344,7 @@ uint32_t dri3_capture_get_stride(Dri3Capture* cap) {
 void dri3_capture_destroy(Dri3Capture* cap) {
     if (!cap) return;
 
+    if (cap->damage_region) xcb_xfixes_destroy_region(cap->conn, cap->damage_region);
     if (cap->damage) xcb_damage_destroy(cap->conn, cap->damage);
     if (cap->gc) xcb_free_gc(cap->conn, cap->gc);
     if (cap->pix) xcb_free_pixmap(cap->conn, cap->pix);

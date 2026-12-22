@@ -14,7 +14,8 @@ Dri3Capture* dri3_capture_create(const char* display_name, uint32_t width, uint3
 
 // Trigger GPU blit from Root Window to the DRI3 DMA-BUF Pixmap.
 // Returns 0 on success, negative on error.
-int dri3_capture_blit(Dri3Capture* cap);
+// Force a full snapshot on source/lock changes; copied_pixels is optional.
+int dri3_capture_blit(Dri3Capture* cap, int force_full, uint64_t *copied_pixels);
 
 // Wait for next XDamage event or timeout (ms).
 // Returns 1 if damaged, 0 if timeout, negative on error.

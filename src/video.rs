@@ -208,6 +208,55 @@ pub(crate) fn is_independent_frame_for(bytes: &[u8], codec: VideoCodec) -> bool 
 fn aud_offsets(bytes: &[u8]) -> Vec<usize> { au_offsets_for(bytes, VideoCodec::H264) }
 fn is_independent_frame(bytes: &[u8]) -> bool { is_independent_frame_for(bytes, VideoCodec::H264) }
 
+// Stage timings are available on native X11 VAAPI. Others intentionally
+// report no sample rather than pretending external encoder timing is known.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameStages {
+    pub started_at: Instant,
+    pub budget_wait: Duration,
+    pub capture: Duration,
+    pub encode: Duration,
+    pub copied_pixels: u64,
+    pub full_pixels: u64,
+}
+
+#[derive(Default)]
+struct StageWindow {
+    count: u64,
+    sums_us: [u128; 6],
+    max_us: [u128; 6],
+    partial: u64,
+    full: u64,
+    pixels: u128,
+    full_pixels: u128,
+}
+impl StageWindow {
+    fn observe(&mut self, stages: FrameStages, completed: Instant, sent_start: Instant, sent_end: Instant) {
+        let values = [stages.budget_wait, stages.capture, stages.encode,
+            sent_start.saturating_duration_since(completed),
+            sent_end.saturating_duration_since(sent_start),
+            sent_end.saturating_duration_since(stages.started_at)];
+        self.count += 1;
+        for (i, duration) in values.into_iter().enumerate() {
+            let us=duration.as_micros();
+            self.sums_us[i]+=us;
+            self.max_us[i]=self.max_us[i].max(us);
+        }
+        if stages.full_pixels>0 {
+            if stages.copied_pixels<stages.full_pixels { self.partial+=1; } else { self.full+=1; }
+            self.pixels+=u128::from(stages.copied_pixels);
+            self.full_pixels+=u128::from(stages.full_pixels);
+        }
+    }
+    fn report(&self, kind: &str) {
+        if self.count==0 { return; }
+        let avg=self.sums_us.map(|v| v as f64 / self.count as f64 / 1000.0);
+        let max=self.max_us.map(|v|v as f64/1000.0);
+        let copied_percent=if self.full_pixels>0 {100.0*self.pixels as f64/self.full_pixels as f64} else {0.0};
+        log::info!("Native video stage timing: kind={kind} frames={} avg_ms(budget/capture/encode_vpp/slot/send/total)={avg:.2?} max_ms={max:.2?} partial_blits={} full_blits={} copied_percent={copied_percent:.1}", self.count,self.partial,self.full);
+    }
+}
+
 #[derive(Debug)]
 struct CompleteFrame {
     source_id: usize,
@@ -215,6 +264,7 @@ struct CompleteFrame {
     codec: VideoCodec,
     sequence: u64,
     completed_at: Instant,
+    stages: Option<FrameStages>,
     data: bytes::Bytes,
     is_new: bool,
     _permit: Option<OwnedSemaphorePermit>,
@@ -961,7 +1011,7 @@ async fn read_inprocess(
     while let Some(unit) = units.recv().await {
         let sequence = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let is_new = unit.is_new;
-        gate.submit(&latest, Arc::new(CompleteFrame { source_generation: source.1, source_id: source.0, codec, sequence, completed_at: unit.completed_at, data: unit.data.into(), is_new, _permit: Some(unit.permit) }));
+        gate.submit(&latest, Arc::new(CompleteFrame { source_generation: source.1, source_id: source.0, codec, sequence, completed_at: unit.completed_at, stages: unit.stages, data: unit.data.into(), is_new, _permit: Some(unit.permit) }));
         if latest.is_closed() { break; }
     }
     // Dropping the receiver also unblocks the encoder if it is waiting to send.
@@ -1257,7 +1307,7 @@ async fn read_encoder_with(
             let sequence = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let permit=if wayland {Some(permits_rx.recv().await.ok_or("Capture producer stopped")?)} else {None};
             gate.submit(&latest, Arc::new(CompleteFrame { source_generation: settings.source_generation, source_id: settings.source_id,
-                codec: settings.codec, sequence, completed_at: Instant::now(), data: frame, is_new: true, _permit: permit,
+                codec: settings.codec, sequence, completed_at: Instant::now(), stages: None, data: frame, is_new: true, _permit: permit,
             }));
             if latest.is_closed() { return Ok(()); }
         }
@@ -1399,6 +1449,9 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let mut bytes=0;
     let mut new_frames=0u64;
     let mut keyframes=0u64;
+    let mut stage_count=0u64;
+    let mut stage_capture=Duration::ZERO;
+    let mut stage_encode=Duration::ZERO;
     let force_at=std::env::var("UU_PROBE_FORCE_IDR_AT").ok().and_then(|v|v.parse::<u64>().ok()).filter(|n|*n>0);
     let hot_at=std::env::var("UU_PROBE_HOT_RATE").ok().map(|value| {
         let parts=value.split(':').map(str::parse::<u32>).collect::<Result<Vec<_>,_>>()
@@ -1415,6 +1468,11 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
             if count==0 && !is_independent_frame_for(&frame.data, settings.codec) { return Err("Video probe did not begin with IDR".to_owned()); }
             if let Some(file)=file.as_mut() { file.write_all(&frame.data).map_err(|e|e.to_string())?; }
             bytes+=frame.data.len(); count+=1;
+            if let Some(stages)=frame.stages {
+                stage_count+=1;
+                stage_capture+=stages.capture;
+                stage_encode+=stages.encode;
+            }
             if frame.is_new { new_frames+=1; }
             if is_independent_frame_for(&frame.data, frame.codec) { keyframes+=1; }
             if force_at==Some(count) { idr.store(true, std::sync::atomic::Ordering::Release); }
@@ -1436,6 +1494,10 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     }).await.map_err(|_|"Video probe timed out".to_owned())??;
     println!("Encoded capture probe: frames={count} h264_bytes={bytes} first_frame_idr=true");
     println!("Capture probe details: new_frames={new_frames} keyframes={keyframes} requested_idr_at={force_at:?}");
+    if stage_count>0 {
+        println!("Capture probe native stages: samples={stage_count} avg_capture_ms={:.3} avg_encode_vpp_ms={:.3}",
+            stage_capture.as_secs_f64()*1000.0/stage_count as f64,stage_encode.as_secs_f64()*1000.0/stage_count as f64);
+    }
     Ok(())
 }
 
@@ -1528,6 +1590,8 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     let mut skipped = 0u64;
     let mut max_age_ms = 0u128;
     let mut max_send_ms = 0u128;
+    let mut changed_stages = StageWindow::default();
+    let mut repeat_stages = StageWindow::default();
     let mut health = tokio::time::interval(Duration::from_millis(200));
     health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stats = Instant::now();
@@ -1720,6 +1784,10 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 }
                 previous = Some(frame.sequence);
                 max_send_ms=max_send_ms.max(send_started.elapsed().as_millis());
+                if let Some(timing)=frame.stages {
+                    let window=if frame.is_new {&mut changed_stages} else {&mut repeat_stages};
+                    window.observe(timing, frame.completed_at, send_started, Instant::now());
+                }
                 frames += 1;
                 #[cfg(test)]
                 if wake_tests::active() { stats = Instant::now() - Duration::from_secs(30); }
@@ -1727,6 +1795,10 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                     if !portal_stream { keep_stream_display_awake(); }
                     log::info!("Desktop latest-frame stats: sent={} skipped={} latest_seq={} window_s={} window_sent={} window_skipped={} max_slot_age_ms={} max_send_ms={}",
                         frames, skipped, frame.sequence, stats.elapsed().as_secs(), frames - window_frames, skipped - window_skipped, max_age_ms, max_send_ms);
+                    changed_stages.report("new");
+                    repeat_stages.report("repeat");
+                    changed_stages=StageWindow::default();
+                    repeat_stages=StageWindow::default();
                     (window_frames, window_skipped) = (frames, skipped);
                     stats = Instant::now();
                     max_age_ms = 0;
@@ -1739,6 +1811,23 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stage_window_tracks_exact_host_durations_and_copied_area() {
+        use super::*;
+        let start=Instant::now();
+        let ms=Duration::from_millis;
+        let mut window=StageWindow::default();
+        let stages=FrameStages {
+            started_at:start, budget_wait:ms(2), capture:ms(3), encode:ms(5),
+            copied_pixels:100,full_pixels:1000,
+        };
+        window.observe(stages,start+ms(8),start+ms(9),start+ms(13));
+        window.observe(FrameStages {copied_pixels:1000,..stages},start+ms(8),start+ms(10),start+ms(18));
+        assert_eq!(window.count,2);
+        assert_eq!(window.sums_us,[4000,6000,10000,3000,12000,31000]);
+        assert_eq!(window.max_us,[2000,3000,5000,2000,8000,18000]);
+        assert_eq!((window.partial,window.full,window.pixels,window.full_pixels),(1,1,1100,2000));
+    }
     #[test]
     fn hot_rate_mailbox_coalesces_only_small_recovery_increases() {
         let initial=super::VideoSettings {quality:crate::capture_setting::QUALITY_GENERAL, fps:30,..Default::default()};
@@ -1969,7 +2058,7 @@ mod tests {
         let mut gate=DependencyGate::default();
         for sequence in 1..=2 {
             let permit=budget.clone().acquire_owned().await.unwrap();
-            gate.submit(&tx,Arc::new(CompleteFrame { source_generation: 0, source_id: 0,codec:VideoCodec::H264,sequence,completed_at:Instant::now(),
+            gate.submit(&tx,Arc::new(CompleteFrame { source_generation: 0, source_id: 0,codec:VideoCodec::H264,sequence,completed_at:Instant::now(), stages: None,
                 data:vec![0,0,1,5,42].into(),is_new:true,_permit:Some(permit)}));
         }
         let sending=rx.recv().await.unwrap();
@@ -2138,7 +2227,7 @@ mod tests {
         let old_tx = tx.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let frame = |sequence, idr| Arc::new(CompleteFrame { source_generation: 0, source_id: 0, _permit: None,
-            sequence, codec: VideoCodec::H264, completed_at: Instant::now(), is_new: true,
+            sequence, codec: VideoCodec::H264, completed_at: Instant::now(), stages: None, is_new: true,
             data: vec![0, 0, 1, 9, 240, 0, 0, 1, if idr { 5 } else { 1 }, 42].into(),
         });
         let mut reader = EncoderTask::spawn(async move {
@@ -2191,7 +2280,7 @@ mod tests {
     async fn bounded_queue_never_sends_broken_prediction_chain_after_overload(){
         let(tx,mut rx)=mpsc::channel(1);
         let mut gate=DependencyGate::default();
-        let frame=|sequence,idr|Arc::new(CompleteFrame{source_generation:0,source_id:0,_permit:None,sequence,codec:VideoCodec::H264,completed_at:Instant::now(),is_new:true,data:vec![0,0,1,9,240,0,0,1,if idr{5}else{1},42].into()});
+        let frame=|sequence,idr|Arc::new(CompleteFrame{source_generation:0,source_id:0,_permit:None,sequence,codec:VideoCodec::H264,completed_at:Instant::now(),stages:None,is_new:true,data:vec![0,0,1,9,240,0,0,1,if idr{5}else{1},42].into()});
         gate.submit(&tx,frame(1,false));assert!(rx.try_recv().is_err()); // no IDR yet
         gate.submit(&tx,frame(2,true));
         gate.submit(&tx,frame(3,false)); // queue full: P3 lost
@@ -2273,7 +2362,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut gate = DependencyGate::default();
         let frame = |sequence, irap| Arc::new(CompleteFrame { source_generation: 0, source_id: 0, _permit: None, codec: VideoCodec::H265,
-            sequence, completed_at: Instant::now(), is_new: true, data: vec![0,0,1,if irap { 38 } else { 2 },1,42].into() });
+            sequence, completed_at: Instant::now(), stages: None, is_new: true, data: vec![0,0,1,if irap { 38 } else { 2 },1,42].into() });
         gate.submit(&tx, frame(1, false));
         assert!(rx.try_recv().is_err());
         gate.submit(&tx, frame(2, true));
@@ -2370,7 +2459,7 @@ mod screen_frame_tests {
     use super::*;
     #[test]
     fn source_restart_rejects_queued_frames_even_with_same_screen_and_codec() {
-        let frame=CompleteFrame {source_id:0,source_generation:7,codec:VideoCodec::H264,sequence:1,completed_at:Instant::now(),data:vec![].into(),is_new:true,_permit:None};
+        let frame=CompleteFrame {source_id:0,source_generation:7,codec:VideoCodec::H264,sequence:1,completed_at:Instant::now(),stages:None,data:vec![].into(),is_new:true,_permit:None};
         let mut settings=VideoSettings {source_id:0,source_generation:7,..Default::default()};
         assert!(frame.matches(&settings));
         settings.source_generation=9;assert!(!frame.matches(&settings));
