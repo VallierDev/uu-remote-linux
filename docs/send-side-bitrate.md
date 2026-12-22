@@ -130,6 +130,56 @@ and `UU_VIDEO_ADAPTIVE_NETWORK=0` disables the additional control.
 Capture-setting fields on the wire are untouched: `net_kbps` is local to the connection, never sent, and the viewer's
 own settings keep their meaning (`requested_kbps()` vs `max_kbps()`).
 
+### Persistent delay growth and delivery-aware recovery
+
+The earlier threshold required two fresh windows with at least 35ms
+relative queue and 5ms growth. This remains the fast-congestion path. As a
+conservative step toward [Google's delay-based congestion control](https://webrtc.googlesource.com/src/+/main/modules/congestion_controller/goog_cc/trendline_estimator.cc)
+and [delivery-aware network controller](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/congestion_controller/goog_cc/goog_cc_network_control.cc),
+an independent robust slope of the same lower-quintile transit series is
+computed on the sender's timeline (not feedback arrival time). Use the
+median of pairwise slopes over 4–7 points (0.75–2s), requiring at least three
+positive increments and >=2/3 of adjacent steps rising by >=1.5ms. Reset on
+feedback gaps, timestamp discontinuities or stale windows. With >=3 busy
+windows (video send >=65% of cap), relative queue >=18ms, latest growth
+>=1.5ms and slope >=8ms/s, reduce cap by 5% through the existing shared gate.
+A route-delay step, reorder spike, or small static-screen traffic cannot
+alone cause a cut.
+
+A qualified video-only timestamped delivery estimate requires >=12 video
+packets, >=200ms send span, >=100ms arrival span and >=80% timestamped video
+statuses. Two busy windows delivering <90% of offered rate corroborate the
+delay signal; the cut then aims for 110% of delivery, bounded to 75–90% of
+the present cap. It never uses delivery alone as a capacity or severe loss
+signal. With fresh reports, recovery waits for low queue, low jitter/missing
+status and actual demand; idle application-limited streams hold their
+existing cap without opportunistic upward probes. A stale/no-TWCC peer uses
+legacy RR recovery. `UU_VIDEO_TWCC_ESTIMATOR=0` disables these new decisions
+while keeping existing TWCC measurement/control. This is not full GCC
+packet-group estimation, active probing or FEC.
+
+A bounded NACK-repair budget mirrors the official retransmission-rate limit
+concept without inventing a new wire format. On a fast TWCC congestion cut
+(relative queue >=35ms) or >=8% RTCP loss, arm a five-second token bucket
+(35% of current video cap, 8–256 KiB/s bounds, 32–64 KiB initial burst).
+Rearming an active bucket does not reset its tokens. Identify repeats using
+the existing responder's original RTP SSRC, sequence and timestamp in a
+bounded recent history. New RTP packets, audio and healthy periods bypass
+the limiter. Skipped repairs never consume a transport sequence; decoder
+PLI/FIR and ordinary NACK retries remain available. This is a safety bound
+on NACK bursts, not a hard total send-rate limit or an implementation of
+RTX/FEC. `UU_VIDEO_REPAIR_BUDGET=0` restores unlimited repairs. The log
+`Video repair budget` gives admitted and limited repeat counts.
+
+
+Intel UHD620's HEVC config exposes EncSlice but not EncSliceLP, so do not
+force LowPower (H.264 LowPower only advertises CQP on this driver). The
+driver also exposes quality range 7; explicit `UU_VAAPI_TARGET_USAGE=7`
+is available for the validated legacy Intel HEVC VBR path. It is **opt-in**:
+on identical synthetic 1080p content, it reduces VPP+encode latency, but
+SSIM is lower than default. Default driver quality, viewer ceiling, GOP
+and format stay unchanged. Other backends retain their previous behavior.
+
 ### Windows-aligned capture and diagnostic refinements
 
 On the native X11 DRI3 VAAPI path, accumulate XDamage until a frame is

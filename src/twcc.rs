@@ -22,6 +22,11 @@ pub(crate) struct Sample {
     pub acked_kbps:u32, // approximate received video bytes over arrival span
     pub missing_percent:f32, // statuses missing in feedback, not final RTP loss
     pub matched:u32,
+    // Robust positive delay slope over the sender timeline, not RTCP arrival time.
+    pub trend_ms_per_s:Option<f64>,
+    // A timed, sufficiently populated video-only delivery sample. Idle/short
+    // bursts and timestamp-less acknowledgments cannot bound path capacity.
+    pub delivery_kbps:Option<u32>,
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -70,18 +75,29 @@ struct Sent {seq:u64,us:i64,bytes:u32,video:bool,valid:bool}
 struct Window {
     start:Option<i64>,end:i64,matched:u32,missing:u32,video_packets:u32,
     sent:u64,acked:u64,transit:Vec<i64>,arrival_min:Option<i64>,arrival_max:Option<i64>,
+    video_timed:u32,video_acked_timed:u64,video_arrival_min:Option<i64>,video_arrival_max:Option<i64>,
+    video_send_min:Option<i64>,video_send_max:Option<i64>,
 }
 impl Window {
     fn add(&mut self,p:Sent,status:Received,reference:i64) {
         self.start.get_or_insert(p.us);self.end=p.us;
         self.matched+=1;
-        if p.video {self.sent+=u64::from(p.bytes);self.video_packets+=1;}
+        if p.video {
+            self.sent+=u64::from(p.bytes);self.video_packets+=1;
+            self.video_send_min.get_or_insert(p.us);self.video_send_max=Some(p.us);
+        }
         match status {
             Received::Missing=>self.missing+=1,
             Received::NoDelta=>if p.video {self.acked+=u64::from(p.bytes);},
             Received::At(offset)=>{
                 if p.video {self.acked+=u64::from(p.bytes);}
                 let arrival=reference+offset;
+                if p.video {
+                    self.video_timed+=1;
+                    self.video_acked_timed+=u64::from(p.bytes);
+                    self.video_arrival_min=Some(self.video_arrival_min.map_or(arrival,|v|v.min(arrival)));
+                    self.video_arrival_max=Some(self.video_arrival_max.map_or(arrival,|v|v.max(arrival)));
+                }
                 self.arrival_min=Some(self.arrival_min.map_or(arrival,|v|v.min(arrival)));
                 self.arrival_max=Some(self.arrival_max.map_or(arrival,|v|v.max(arrival)));
                 self.transit.push(arrival-p.us);
@@ -91,14 +107,45 @@ impl Window {
     fn span(&self)->i64 {self.start.map_or(0,|v|self.end-v)}
 }
 
+// Track the *direction* of the lower-quintile transit series. The median of
+// pairwise slopes resists a delayed feedback burst or an isolated slow
+// packet. Require repeated positive steps so a path-delay step or one large
+// keyframe burst does not look like a growing queue. Time is sender-side us.
+#[derive(Default)]
+struct DelayTrend { points:VecDeque<(i64,i64)> }
+impl DelayTrend {
+    fn update(&mut self,send_us:i64,transit_us:i64)->Option<f64> {
+        if self.points.back().is_some_and(|(last,_)|send_us<=*last || send_us-*last>1_000_000) {
+            self.points.clear();
+        }
+        self.points.push_back((send_us,transit_us));
+        while self.points.len()>7 || self.points.front().is_some_and(|(at,_)|send_us-at>2_000_000) {
+            self.points.pop_front();
+        }
+        if self.points.len()<4 || send_us-self.points.front()?.0<750_000 {return None;}
+        let increasing=self.points.iter().zip(self.points.iter().skip(1))
+            .filter(|(a,b)|b.1-a.1>=1_500).count();
+        if increasing<3 || increasing*3<(self.points.len()-1)*2 {return None;}
+        let mut slopes=Vec::with_capacity(21);
+        for (i,&(t0,d0)) in self.points.iter().enumerate() {
+            for &(t1,d1) in self.points.iter().skip(i+1) {
+                slopes.push((d1-d0) as f64*1000./(t1-t0) as f64);
+            }
+        }
+        slopes.sort_unstable_by(f64::total_cmp);
+        let slope=slopes[slopes.len()/2];
+        (slope.is_finite() && slope>0.).then_some(slope)
+    }
+}
+
 struct Inner {
     epoch:Instant,next:u64,sent:VecDeque<Sent>,last_covered:Option<u64>,last_ref:Option<i64>,
-    window:Window,baseline:VecDeque<(Instant,i64)>,previous:Option<(Instant,i64)>,
+    window:Window,baseline:VecDeque<(Instant,i64)>,previous:Option<(Instant,i64)>,trend:DelayTrend,
 }
 impl Inner {
     fn new(now:Instant)->Self {
         Self{epoch:now,next:0,sent:VecDeque::new(),last_covered:None,last_ref:None,
-            window:Window::default(),baseline:VecDeque::new(),previous:None}
+            window:Window::default(),baseline:VecDeque::new(),previous:None,trend:DelayTrend::default()}
     }
     fn record(&mut self,now:Instant,bytes:u32,video:bool)->u64 {
         let seq=self.next;self.next+=1;
@@ -130,7 +177,7 @@ impl Inner {
         if base<first || end>=self.next || self.last_covered.is_some_and(|v|end<=v) {return None;}
         // Missing feedback is not packet loss. Do not bridge a hole with a delay trend.
         if self.last_covered.is_some_and(|v|base>v+1) || self.previous.is_some_and(|(at,_)|now.saturating_duration_since(at)>Duration::from_secs(2)) {
-            self.window=Window::default();self.previous=None;self.baseline.clear();
+            self.window=Window::default();self.previous=None;self.baseline.clear();self.trend.points.clear();
         }
         let reference=self.unwrap_ref(report.reference_time);
         self.last_ref=Some(reference);
@@ -160,19 +207,91 @@ impl Inner {
         self.previous=Some((now,p20));
         let arrival_span=w.arrival_max.zip(w.arrival_min).map_or(span,|(a,b)|(a-b).max(50_000));
         let rate=|bytes:u64,us:i64|((bytes.saturating_mul(8000))/us.max(1) as u64).min(u64::from(u32::MAX)) as u32;
+        let trend_ms_per_s=self.trend.update(w.end,p20);
+        let delivery_kbps=w.video_send_max.zip(w.video_send_min)
+            .zip(w.video_arrival_max.zip(w.video_arrival_min))
+            .filter(|((s1,s0),(a1,a0))|s1-s0>=200_000 && a1-a0>=100_000
+                && w.video_packets>=12 && w.video_timed*5>=w.video_packets*4)
+            .map(|(_, (a1,a0))|rate(w.video_acked_timed,a1-a0));
         Some(Sample{at:now,queue_ms:(p20-min).max(0) as f64/1000.,growth_ms:growth as f64/1000.,
             sent_kbps:rate(w.sent,span),acked_kbps:rate(w.acked,arrival_span),
-            missing_percent:w.missing as f32*100./w.matched as f32,matched:w.matched})
+            missing_percent:w.missing as f32*100./w.matched as f32,matched:w.matched,
+            trend_ms_per_s,delivery_kbps})
+    }
+}
+
+// The existing NACK responder retries the original RTP packet (same media
+// SSRC/sequence/timestamp). Bound *only* those repairs during confirmed
+// congestion. First sends and all nonvideo streams bypass the budget.
+#[derive(Clone,Copy)]
+struct SeenRtp {ssrc:u32,seq:u16,timestamp:u32,at:Instant}
+#[derive(Default)]
+struct RepairBudget {
+    seen:Vec<Option<SeenRtp>>,
+    until:Option<Instant>,
+    updated:Option<Instant>,
+    rate:f64,
+    burst:f64,
+    tokens:f64,
+    admitted:u64,
+    limited:u64,
+}
+impl RepairBudget {
+    fn refill(&mut self,at:Instant) {
+        if let Some(last)=self.updated {
+            self.tokens=(self.tokens+at.saturating_duration_since(last).as_secs_f64()*self.rate).min(self.burst);
+        }
+        self.updated=Some(at);
+    }
+    fn arm(&mut self,cap_kbps:u32,at:Instant) {
+        let active=self.until.is_some_and(|until|at<until);
+        if active {self.refill(at);}
+        // 35% of media cap; a bounded burst gives the decoder a chance to
+        // recover small gaps even on a low-rate path. No budget for first sends.
+        self.rate=(f64::from(cap_kbps)*1000./8.*0.35).clamp(8192.,262144.);
+        self.burst=(self.rate*0.1).clamp(32768.,65536.);
+        self.tokens=if active {self.tokens.min(self.burst)}else{self.burst};
+        self.updated=Some(at);
+        self.until=Some(at+Duration::from_secs(5));
+    }
+    fn admit(&mut self,ssrc:u32,seq:u16,timestamp:u32,bytes:u32,at:Instant)->bool {
+        if self.seen.is_empty() {self.seen.resize(4096,None);}
+        let index=(usize::from(seq)^(ssrc as usize))%self.seen.len();
+        let repeat=self.seen[index].is_some_and(|p|p.ssrc==ssrc && p.seq==seq && p.timestamp==timestamp
+            && at.saturating_duration_since(p.at)<Duration::from_secs(4));
+        if !repeat {
+            self.seen[index]=Some(SeenRtp{ssrc,seq,timestamp,at});
+            return true;
+        }
+        if self.until.is_some_and(|until|at<until) {
+            self.refill(at);
+            if self.tokens<f64::from(bytes) {self.limited+=1;return false;}
+            self.tokens-=f64::from(bytes);
+        }
+        self.admitted+=1;
+        true
     }
 }
 
 pub(crate) struct Feedback {
     state:Mutex<Inner>,
+    repair:Mutex<RepairBudget>,
     samples:tokio::sync::watch::Sender<Option<Sample>>,
 }
 impl Feedback {
-    pub fn new()->Arc<Self> {Arc::new(Self{state:Mutex::new(Inner::new(Instant::now())),samples:tokio::sync::watch::channel(None).0})}
+    pub fn new()->Arc<Self> {Arc::new(Self{state:Mutex::new(Inner::new(Instant::now())),repair:Mutex::new(RepairBudget::default()),samples:tokio::sync::watch::channel(None).0})}
     pub fn subscribe(&self)->tokio::sync::watch::Receiver<Option<Sample>> {self.samples.subscribe()}
+    pub fn arm_repair_budget(&self,cap_kbps:u32,at:Instant) {
+        self.repair.lock().unwrap_or_else(|e|e.into_inner()).arm(cap_kbps,at);
+    }
+    pub fn repair_counts(&self)->(u64,u64) {
+        let r=self.repair.lock().unwrap_or_else(|e|e.into_inner());
+        (r.admitted,r.limited)
+    }
+    fn admit_video(&self,p:&Packet,bytes:u32)->bool {
+        self.repair.lock().unwrap_or_else(|e|e.into_inner()).admit(
+            p.header.ssrc,p.header.sequence_number,p.header.timestamp,bytes,Instant::now())
+    }
     fn record(&self,bytes:u32,video:bool)->u64 {self.state.lock().unwrap_or_else(|e|e.into_inner()).record(Instant::now(),bytes,video)}
     fn invalidate(&self,seq:u64) {self.state.lock().unwrap_or_else(|e|e.into_inner()).invalidate(seq);}
     fn observe(&self,report:&TransportLayerCc) {
@@ -190,8 +309,11 @@ struct Writer {next:Arc<dyn RTPWriter+Send+Sync>,feedback:Arc<Feedback>,id:u8,vi
 #[async_trait]
 impl RTPWriter for Writer {
     async fn write(&self,p:&Packet,a:&Attributes)->Result<usize,interceptor::Error> {
+        let bytes=(p.marshal_size()+4).min(u32::MAX as usize) as u32;
+        // A refused repair never enters the transport sequence history and
+        // never blocks an original RTP packet or adds artificial TWCC loss.
+        if self.video && !self.feedback.admit_video(p,bytes) {return Ok(0);}
         let mut packet=p.clone();
-        let bytes=(packet.marshal_size()+4).min(u32::MAX as usize) as u32;
         let seq=self.feedback.record(bytes,self.video);
         // Preserve all existing RTP metadata; if an extension cannot be appended,
         // send the original packet instead and do not use it for measurement.
@@ -261,6 +383,21 @@ mod tests {
         assert!(decode(&malformed).is_none());
     }
     #[test]
+    fn persistent_slow_growth_has_trend_but_route_step_and_spike_do_not() {
+        let mut trend=DelayTrend::default();
+        for i in 0..6 {
+            let slope=trend.update(i*250_000, i*3_000);
+            if i>=3 {assert!((slope.unwrap()-12.).abs()<0.01);} else {assert!(slope.is_none());}
+        }
+        assert!(trend.update(4_000_000,100_000).is_none()); // feedback gap
+        for i in 1..7 {assert!(trend.update(4_000_000+i*250_000,100_000).is_none());}
+        let mut spike=DelayTrend::default();
+        for i in 0..7 {
+            let delay=if i==3 {80_000} else if i>=5 {35_000} else {0};
+            assert!(spike.update(i*250_000,delay).is_none());
+        }
+    }
+    #[test]
     fn wrap_and_duplicate_feedback_does_not_fake_growth() {
         let t=Instant::now();let mut h=Inner::new(t);h.next=65520;
         let receiver=(REF_WRAP-2)*64_000;
@@ -268,6 +405,7 @@ mod tests {
         let r=run_report(65520,30,receiver,10_000);
         let first=h.observe(&r,t+Duration::from_millis(350)).unwrap();
         assert_eq!(first.queue_ms,0.);assert_eq!(first.matched,30);
+        assert!(first.delivery_kbps.is_some_and(|v|(800..=830).contains(&v)));
         assert!(h.observe(&r,t+Duration::from_millis(360)).is_none());
         for i in 30..60 {h.record(t+Duration::from_millis(i*10),1000,true);}
         let next=run_report((65520u32+30) as u16,30,receiver+300_000,10_000);
@@ -280,6 +418,23 @@ mod tests {
         assert!(growing.sent_kbps>=800 && growing.sent_kbps<=830);
     }
     #[test]
+    fn delivery_estimate_requires_long_enough_timestamped_video_not_audio_or_bursts() {
+        let t=Instant::now();
+        let mut feedback=Inner::new(t);
+        // Sufficient total feedback, but just four video packets: audio must
+        // not allow a tiny video burst to act as a bandwidth estimate.
+        for i in 0..30 {feedback.record(t+Duration::from_millis(i*10),1000,i<4);}
+        let a=feedback.observe(&run_report(0,30,0,10_000),t+Duration::from_millis(350)).unwrap();
+        assert!(a.delivery_kbps.is_none());
+        // Twelve video packets over 110ms, despite a long mixed send window.
+        for i in 30..60 {feedback.record(t+Duration::from_millis(i*10),1000,i<42);}
+        let b=feedback.observe(&run_report(30,30,300_000,10_000),t+Duration::from_millis(650)).unwrap();
+        assert!(b.delivery_kbps.is_none());
+        for i in 60..90 {feedback.record(t+Duration::from_millis(i*10),1000,true);}
+        let c=feedback.observe(&run_report(60,30,600_000,10_000),t+Duration::from_millis(950)).unwrap();
+        assert!(c.delivery_kbps.is_some_and(|v|(800..=830).contains(&v)));
+    }
+    #[test]
     fn missing_feedback_range_resets_baseline_not_counts_as_loss() {
         let t=Instant::now();let mut h=Inner::new(t);
         for i in 0..90 {h.record(t+Duration::from_millis(i*10),1000,true);}
@@ -289,6 +444,47 @@ mod tests {
         assert_eq!(b.queue_ms,0.);assert_eq!(b.growth_ms,0.);assert_eq!(b.missing_percent,0.);
     }
 
+    #[test]
+    fn repair_budget_never_blocks_first_send_and_expires_without_refilling_on_rearm() {
+        let t=Instant::now();let mut b=RepairBudget::default();
+        for seq in 0..100 {assert!(b.admit(7,seq,5,1000,t));}
+        b.arm(800,t);
+        let allowed=(0..100).filter(|&seq|b.admit(7,seq,5,1000,t)).count();
+        assert_eq!(allowed,32);
+        assert_eq!((b.admitted,b.limited),(32,68));
+        b.arm(800,t);
+        assert!(!b.admit(7,90,5,1000,t));
+        for seq in 100..200 {assert!(b.admit(7,seq,5,1000,t));}
+        // Sequence reuse on a new media timestamp is not a repair.
+        assert!(b.admit(7,0,6,1000,t));
+        assert!(b.admit(9,1,5,1000,t));
+        let later=t+Duration::from_millis(250);
+        assert!((50..57).all(|seq|b.admit(7,seq,5,1000,later)));
+        let expired=t+Duration::from_secs(6);
+        assert!(b.admit(7,50,5,1000,expired));
+    }
+
+    #[tokio::test]
+    async fn limited_repair_does_not_allocate_transport_sequence_but_original_does() {
+        struct Sink;
+        #[async_trait]
+        impl RTPWriter for Sink {
+            async fn write(&self,p:&Packet,_:&Attributes)->Result<usize,interceptor::Error>{Ok(p.marshal_size())}
+        }
+        let f=Feedback::new();
+        let w=Writer{next:Arc::new(Sink),feedback:f.clone(),id:3,video:true};
+        let mut packet=Packet{header:webrtc::rtp::header::Header{version:2,ssrc:3,sequence_number:2,timestamp:15,..Default::default()},
+            payload:vec![0x55;1000].into()};
+        assert!(w.write(&packet,&Attributes::new()).await.unwrap()>0);
+        f.arm_repair_budget(800,Instant::now());
+        for _ in 0..100 {let _=w.write(&packet,&Attributes::new()).await.unwrap();}
+        let (admitted,limited)=f.repair_counts();
+        assert!(limited>0 && admitted>0);
+        assert_eq!(f.state.lock().unwrap().next,1+admitted);
+        packet.header.sequence_number=3;
+        assert!(w.write(&packet,&Attributes::new()).await.unwrap()>0);
+        assert_eq!(f.state.lock().unwrap().next,2+admitted);
+    }
     #[tokio::test]
     async fn repeated_rtp_sequence_uses_fresh_transport_sequence_even_at_wrap() {
         #[derive(Default)]
@@ -363,8 +559,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
         let mut previous=None;
+        let mut media=None;
         for _ in 0..80 {
             let p=tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+            media.get_or_insert((p.header.ssrc,p.header.sequence_number));
             let ext=p.header.get_extension(id).expect("transport sequence on wire");
             assert_eq!(ext.len(),2);
             let seq=u16::from_be_bytes([ext[0],ext[1]]);
@@ -376,6 +574,22 @@ mod tests {
         }).await.expect("received actual TWCC feedback");
         eprintln!("TWCC virtual peer: matched={} sent_kbps={} acked_kbps={} queue_ms={:.1} missing={:.1}%",s.matched,s.sent_kbps,s.acked_kbps,s.queue_ms,s.missing_percent);
         assert!(s.matched>=12 && s.sent_kbps>0 && s.acked_kbps>0);
+        // Real encrypted RTCP NACK burst through the actual responder:
+        // verify the new guard admits repairs and prevents a repair storm.
+        use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{TransportLayerNack,NackPair};
+        let (ssrc,base)=media.unwrap();
+        feedback.arm_repair_budget(800,Instant::now());
+        let pairs=(0..5).map(|i|NackPair{packet_id:base.wrapping_add(i*17),
+            lost_packets:if i==4 {0x07ff}else{0xffff}}).collect();
+        remote.write_rtcp(&[Box::new(TransportLayerNack{sender_ssrc:12345,media_ssrc:ssrc,nacks:pairs})]).await.unwrap();
+        let counts=tokio::time::timeout(Duration::from_secs(3),async {
+            loop {
+                let (admitted,limited)=feedback.repair_counts();
+                if admitted>0 && limited>0 {break (admitted,limited);}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("real RTCP NACK repairs were bounded");
+        eprintln!("TWCC virtual NACK burst: admitted={} limited={}",counts.0,counts.1);
         host.close().await.unwrap();remote.close().await.unwrap();drain.abort();
         router.lock().await.stop().await.unwrap();
     }

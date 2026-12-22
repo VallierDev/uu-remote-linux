@@ -949,12 +949,15 @@ impl WebRtcSession {
         let governor_track = video_track.clone();
         let adaptive_network=std::env::var("UU_VIDEO_ADAPTIVE_NETWORK").as_deref()!=Ok("0");
         let mut twcc_samples=twcc_feedback.subscribe();
+        let repair_budget_enabled=twcc_control && adaptive_network && std::env::var("UU_VIDEO_REPAIR_BUDGET").as_deref()!=Ok("0");
+        let repair_feedback=twcc_feedback.clone();
         tokio::spawn(async move {
             let video_ssrc = sender.get_parameters().await.encodings.first().map_or(0, |e| e.ssrc);
             let mut feedback = [0u8; 1500];
             let mut reports = 0usize;
             let mut feedback_counts = FeedbackCounts::default();
             let mut governor = crate::video_governor::Governor::default();
+            governor.set_twcc_estimator_enabled(std::env::var("UU_VIDEO_TWCC_ESTIMATOR").as_deref()!=Ok("0"));
             let fps_adapt = crate::video_governor::FpsAdapt {
                 enabled: std::env::var("UU_VIDEO_FPS_ADAPT").map(|v| v.trim() == "1").unwrap_or(false),
             };
@@ -979,16 +982,19 @@ impl WebRtcSession {
                         if let Some(sample)=sample {
                             twcc_windows+=1;
                             if twcc_windows==1 || twcc_windows%20==0 {
-                                log::info!("TWCC video feedback: windows={twcc_windows} matched={} queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={} missing_percent={:.1}",
-                                    sample.matched,sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps,sample.missing_percent);
+                                log::info!("TWCC video feedback: windows={twcc_windows} matched={} queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={} missing_percent={:.1} trend_ms_per_s={:?} delivery_kbps={:?}",
+                                    sample.matched,sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps,sample.missing_percent,sample.trend_ms_per_s,sample.delivery_kbps);
                             }
                             if twcc_control && adaptive_network {
                                 let now=std::time::Instant::now();
                                 governor_track.observe_twcc_signal(sample,now);
                                 let ceiling=governor_settings.borrow().ceiling_kbps();
                                 if let Some(cap)=governor.observe_twcc(sample,ceiling,now) {
-                                    log::info!("Video bitrate cap {cap}k: TWCC queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={}",
-                                        sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps);
+                                    log::info!("Video bitrate cap {cap}k: TWCC queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={} trend_ms_per_s={:?} delivery_kbps={:?}",
+                                        sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps,sample.trend_ms_per_s,sample.delivery_kbps);
+                                    if repair_budget_enabled && sample.queue_ms>=35. {
+                                        repair_feedback.arm_repair_budget(cap,now);
+                                    }
                                     governor_track.note_twcc_congestion(now);
                                     governor_settings.send_modify(|s|s.net_kbps=Some(cap));
                                 }
@@ -1029,6 +1035,10 @@ impl WebRtcSession {
                             let pressure=governor_track.take_send_pressure(at);
                             governor_track.observe_latency(at,loss,rtt,pressure);
                             let decision=governor.observe_with_pressure(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,at,pressure.filter(|_|adaptive_network));
+                            if repair_budget_enabled && loss>=8. {
+                                let cap=decision.cap.or_else(||governor_settings.borrow().max_kbps()).unwrap_or(ceiling);
+                                repair_feedback.arm_repair_budget(cap,at);
+                            }
                             if decision.cap.is_some()||decision.fps.is_some() {
                                 if let Some(cap)=decision.cap {
                                     log::info!("Video bitrate cap {}k: loss={:.1}% nack={} rtcp_rtt_ms={:?}",cap,loss,feedback_counts.nack_packets,rtt);
@@ -1048,6 +1058,8 @@ impl WebRtcSession {
                         }
                         if log_now {
                             log::info!("Video feedback totals: nack_packets={} pli={} fir={}",feedback_counts.nack_packets,feedback_counts.pli,feedback_counts.fir);
+                            let (admitted,limited)=repair_feedback.repair_counts();
+                            log::info!("Video repair budget: admitted={admitted} limited={limited}");
                         }
                     }
                 }

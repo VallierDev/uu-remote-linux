@@ -107,6 +107,7 @@ struct VaapiEngine {
     uint32_t rc_mode;
     int rate_pending;
     int content_idle;
+    uint32_t quality_level; // 0 keeps the driver default; explicit speed tradeoff only
 
     // DMA-BUF backing
     int dma_fd;
@@ -277,6 +278,20 @@ VaapiEngine* vaapi_create(const VaapiConfig* config) {
             return NULL;
         }
         engine->rc_mode = VA_RC_CQP;
+    }
+
+    // Legacy UHD620 HEVC EncSlice exposes quality levels 1..7 but the
+    // measured TargetUsage 7 trades noticeable quality for speed. Keep the
+    // stock quality by default. Restrict the opt-in to the tested Intel
+    // VBR path and query the advertised range before requesting it.
+    const char *usage = getenv("UU_VAAPI_TARGET_USAGE");
+    if (usage && !strcmp(usage, "7") && engine->intel_hevc_32 && engine->rc_mode == VA_RC_VBR) {
+        VAConfigAttrib range = {.type=VAConfigAttribEncQualityRange,.value=VA_ATTRIB_NOT_SUPPORTED};
+        if (RT.vaGetConfigAttributes(engine->va_dpy, profile, VAEntrypointEncSlice, &range, 1)==VA_STATUS_SUCCESS
+            && range.value!=VA_ATTRIB_NOT_SUPPORTED && range.value>=7) {
+            engine->quality_level=7;
+            fprintf(stderr,"[vaapi] explicit Intel HEVC TargetUsage 7 (speed priority)\n");
+        }
     }
 
     st = RT.vaCreateContext(engine->va_dpy, engine->enc_cfg, engine->enc_width, engine->enc_height, VA_PROGRESSIVE, engine->recon_surfs, 2, &engine->enc_ctx);
@@ -484,7 +499,7 @@ static VABufferID vaapi_create_misc_buffer(VaapiEngine* engine, VAEncMiscParamet
 
 // Buffers for one encoded picture; every created ID is destroyed after the picture, success or not.
 typedef struct {
-    VABufferID seq, misc[3], pic, slice, packed[6];
+    VABufferID seq, misc[4], pic, slice, packed[6];
     int misc_n, packed_n;
 } EncBuffers;
 
@@ -866,10 +881,22 @@ int vaapi_encode_frame_cached(
             }
         }
     }
+    // The driver quality level is persistent over the coded sequence.
+    // Do not change TargetUsage on the live bitrate reset path.
+    if (engine->frame_count==0 && engine->quality_level) {
+        VAEncMiscParameterBufferQualityLevel q={.quality_level=engine->quality_level};
+        VABufferID id=vaapi_create_misc_buffer(engine,VAEncMiscParameterTypeQualityLevel,&q,sizeof(q));
+        if (id==VA_INVALID_ID) {
+            engine->quality_level=0;
+            fprintf(stderr,"[vaapi] explicit quality buffer unavailable; using default\n");
+        } else {
+            b.misc[b.misc_n++]=id;
+        }
+    }
     if ((engine->is_hevc ? vaapi_hevc_params : vaapi_h264_params)(engine, is_idr, curr_recon, prev_recon, &b) != 0) goto done;
 
     // 3. Render and Encode on AMD VCN hardware
-    VABufferID render_b[12];
+    VABufferID render_b[16];
     int render_n = 0;
     // FFmpeg's order: sequence, rate control misc, picture, packed headers (parameter sets, slice header), slice.
     // With misc first, radeonsi (Mesa 26) ignored the VBR target: the 1M preset ran at 1.6 Mbps, 0.96 after.

@@ -93,6 +93,10 @@ pub struct Governor {
     last_early_at: Option<Instant>,
     last_early_cut_rtt: Option<f64>,
     twcc_over:u8,
+    twcc_busy:u8,
+    twcc_delivery_low:u8,
+    twcc_estimator_disabled:bool,
+    twcc_last_sample:Option<crate::twcc::Sample>,
     twcc_last:Option<Instant>,
     twcc_hold_until:Option<Instant>,
     /// When the cap was last cut, to hold off the recovery that would undo it.
@@ -113,24 +117,63 @@ impl Governor {
     /// offered video load permit a small preemptive cut. Do not estimate
     /// available bandwidth from an idle sender, and never use TWCC missing
     /// statuses alone as a severe-loss trigger.
+    pub(crate) fn set_twcc_estimator_enabled(&mut self,enabled:bool) {self.twcc_estimator_disabled=!enabled;}
+
     pub(crate) fn observe_twcc(&mut self,sample:crate::twcc::Sample,ceiling:u32,now:Instant)->Option<u32> {
         if now.saturating_duration_since(sample.at)>Duration::from_millis(1500)
             || self.twcc_last.is_some_and(|at|sample.at<=at) {return None;}
-        if self.twcc_last.is_none_or(|at|sample.at.saturating_duration_since(at)>Duration::from_secs(2)) {self.twcc_over=0;}
+        if self.twcc_last.is_none_or(|at|sample.at.saturating_duration_since(at)>Duration::from_secs(2)) {
+            self.twcc_over=0;self.twcc_busy=0;self.twcc_delivery_low=0;
+        }
         self.twcc_last=Some(sample.at);
+        self.twcc_last_sample=Some(sample);
         let current=self.effective(ceiling);
-        let demand=u64::from(sample.sent_kbps)*100>=u64::from(current)*65;
-        let growing=sample.matched>=12 && demand && sample.queue_ms>=35. && sample.growth_ms>=5.;
+        let demand=u64::from(sample.sent_kbps)*100>=u64::from(current)*65 && sample.matched>=12;
+        let growing=demand && sample.queue_ms>=35. && sample.growth_ms>=5.;
         self.twcc_over=if growing {self.twcc_over.saturating_add(1)}else{0};
-        if self.twcc_over<2 {return None;}
+        self.twcc_busy=if demand {self.twcc_busy.saturating_add(1)}else{0};
+        // Only populated, busy video windows can corroborate a delay signal.
+        // Do not lower rates merely because a static desktop sends fewer bytes.
+        let weak_delivery=demand && sample.delivery_kbps.is_some_and(|rate|
+            u64::from(rate)*100<u64::from(sample.sent_kbps)*90);
+        self.twcc_delivery_low=if weak_delivery {self.twcc_delivery_low.saturating_add(1)}else{0};
+        // The previous >=35ms/two-window threshold still catches fast growth.
+        // Persistent slower growth is now detected before that knee.
+        let trend=!self.twcc_estimator_disabled && self.twcc_busy>=3 && sample.queue_ms>=18.
+            && sample.growth_ms>=1.5 && sample.trend_ms_per_s.is_some_and(|s|s>=8.);
+        if self.twcc_over<2 && !trend {return None;}
         self.twcc_hold_until=Some(now+Duration::from_secs(3));
         if current<=FLOOR_KBPS {return None;}
-        let target=(current*90/100).max(FLOOR_KBPS);
+        // Slow drift only needs a small adjustment; avoid visibly reducing
+        // quality to remove a few milliseconds of persistent queue.
+        let mut target=current.saturating_mul(if self.twcc_over>=2 {90}else{95})/100;
+        if !self.twcc_estimator_disabled && self.twcc_delivery_low>=2 {
+            if let Some(delivery)=sample.delivery_kbps {
+                // Approximate delivered rate is an aid, not an exact capacity
+                // estimate. Bound one cut to 10-25%; severe RTCP loss retains
+                // its independent emergency half-rate response.
+                target=(delivery.saturating_mul(110)/100).clamp(current.saturating_mul(75)/100,current.saturating_mul(90)/100);
+            }
+        }
+        let target=target.max(FLOOR_KBPS);
         if let Some(cap)=self.apply(target,current,DECREASE_AFTER,now) {
-            self.twcc_over=0;self.decreased_at=Some(now);self.broken_at=Some((current,now));
+            self.twcc_over=0;self.twcc_busy=0;self.twcc_delivery_low=0;
+            self.decreased_at=Some(now);self.broken_at=Some((current,now));
             return Some(cap);
         }
         None
+    }
+
+    // A recent transport report can block recovery even when RTCP's RTT is
+    // low. In application-limited/idle periods the sender does not know how
+    // much spare bandwidth exists, so defer upward probes until demand returns.
+    // Legacy peers (no fresh TWCC) keep the previous RR-based recovery.
+    fn twcc_recovery_ready(&self,current:u32,now:Instant)->bool {
+        if self.twcc_estimator_disabled {return true;}
+        let Some(s)=self.twcc_last_sample.filter(|s|now.saturating_duration_since(s.at)<=Duration::from_millis(1500)) else {return true;};
+        s.matched>=12 && s.queue_ms<=15. && s.growth_ms.abs()<=5. &&
+            s.missing_percent<1. && u64::from(s.sent_kbps)*100>=u64::from(current)*65
+            && s.delivery_kbps.is_none_or(|rate|u64::from(rate)*100>=u64::from(s.sent_kbps)*90)
     }
     /// One RTCP receiver report: `loss_percent` is its fraction lost in percent, `ceiling_kbps`
     /// the viewer's ceiling, `current_fps`/`ceiling_fps` the running and viewer-nominal frame
@@ -186,7 +229,7 @@ impl Governor {
         let clean = self.early_over==0 && !early_signal
             && self.twcc_hold_until.is_none_or(|until|now>=until) && loss_percent < CLEAN_LOSS_PERCENT
             && rtt_ms.is_none_or(|rtt| rtt < clean_rtt)
-            && self.settled(now);
+            && self.settled(now) && self.twcc_recovery_ready(current,now);
         if congested {
             self.rtt_over = 0;
             self.early_over = 0;
@@ -364,7 +407,7 @@ mod tests {
     fn twcc_requires_growing_queue_and_offered_demand_before_small_cut() {
         let t=Instant::now();let mut g=Governor::default();
         let sample=|at,queue,growth,sent|crate::twcc::Sample{at,queue_ms:queue,growth_ms:growth,
-            sent_kbps:sent,acked_kbps:sent,missing_percent:0.,matched:25};
+            sent_kbps:sent,acked_kbps:sent,missing_percent:0.,matched:25,trend_ms_per_s:None,delivery_kbps:None};
         // Low-rate static desktop and a stationary path delay don't imply congestion.
         assert_eq!(g.observe_twcc(sample(t,60.,20.,200),6000,t),None);
         assert_eq!(g.observe_twcc(sample(t+Duration::from_secs(1),80.,0.,4500),6000,t+Duration::from_secs(1)),None);
@@ -375,6 +418,82 @@ mod tests {
         assert_eq!(g.observe_twcc(sample(t3,55.,15.,4500),6000,t3),Some(5400));
         assert_eq!(g.effective(6000),5400);
         assert_eq!(g.observe_twcc(sample(t3,80.,15.,4500),6000,t3+Duration::from_secs(5)),None); // stale
+    }
+    fn trend_sample(at:Instant,queue:f64,growth:f64,sent:u32,delivery:Option<u32>,trend:Option<f64>)->crate::twcc::Sample {
+        crate::twcc::Sample{at,queue_ms:queue,growth_ms:growth,sent_kbps:sent,acked_kbps:delivery.unwrap_or(sent),
+            missing_percent:0.,matched:30,trend_ms_per_s:trend,delivery_kbps:delivery}
+    }
+    #[test]
+    fn slow_queue_growth_cuts_earlier_while_idle_or_flat_route_does_not() {
+        let t=Instant::now();let mut new=Governor::default();let mut legacy=Governor::default();
+        legacy.set_twcc_estimator_enabled(false);
+        for i in 0..8 {
+            let at=t+Duration::from_millis(i*250);
+            let q=i as f64*3.;
+            let sample=trend_sample(at,q,3.,4500,Some(4400),(i>=3).then_some(12.));
+            assert_eq!(legacy.observe_twcc(sample,6000,at),None);
+            let result=new.observe_twcc(sample,6000,at);
+            if i==6 {assert_eq!(result,Some(5700));}else {assert_eq!(result,None);}
+        }
+        let mut idle=Governor::default();
+        for i in 0..8 {
+            let at=t+Duration::from_millis(i*250);
+            assert_eq!(idle.observe_twcc(trend_sample(at,i as f64*10.,10.,300,Some(200),Some(40.)),6000,at),None);
+        }
+        let mut flat=Governor::default();
+        for i in 0..8 {
+            let at=t+Duration::from_millis(i*250);
+            assert_eq!(flat.observe_twcc(trend_sample(at,100.,0.,4500,Some(3000),None),6000,at),None);
+        }
+    }
+    #[test]
+    fn delivery_evidence_bounds_cut_and_recovery_waits_for_busy_clean_windows() {
+        let t=Instant::now();let mut g=Governor::default();
+        for i in 0..3 {
+            let at=t+Duration::from_millis(i*250);
+            let sample=trend_sample(at,18.+i as f64*3.,3.,4500,Some(3000),Some(12.));
+            assert_eq!(g.observe_twcc(sample,6000,at),if i==2 {Some(4500)}else{None});
+        }
+        let at=t+Duration::from_secs(12);
+        g.observe_twcc(trend_sample(at,2.,0.,200,Some(190),None),6000,at);
+        assert_eq!(live(&mut g,at,0.,25.,pressure(200,0,15)),None);
+        let at=at+Duration::from_secs(1);
+        g.observe_twcc(trend_sample(at,45.,0.,3500,Some(3400),None),6000,at);
+        assert_eq!(live(&mut g,at,0.,25.,pressure(3500,0,30)),None);
+        let at=at+Duration::from_secs(1);
+        g.observe_twcc(trend_sample(at,2.,0.,3500,Some(3500),None),6000,at);
+        assert_eq!(live(&mut g,at,0.,25.,pressure(3500,0,30)),Some(4950));
+        // A peer that ceases reporting TWCC falls back to the existing RR behavior.
+        let at=at+Duration::from_secs(4);
+        assert_eq!(live(&mut g,at,0.,25.,pressure(3600,0,30)),Some(5400));
+    }
+    #[test]
+    fn slow_bottleneck_model_reduces_queue_without_large_quality_cut() {
+        // Fluid queue at a mildly undersized link: 4.5M media offered to
+        // 4.44M available, feedback windows 250ms. No real network is used.
+        fn run(estimator:bool)->(f64,u32,f64) {
+            let t=Instant::now();let mut gov=Governor::default();
+            gov.set_twcc_estimator_enabled(estimator);
+            let (mut cap,mut queue,mut peak,mut delivered)=(6000u32,0.0f64,0.0f64,0.0f64);
+            for i in 0..32 {
+                let at=t+Duration::from_millis(i*250);
+                let offered=cap*3/4;
+                let old=queue;
+                queue=(queue+(offered as f64-4440.)/4440.*250.).max(0.);
+                peak=peak.max(queue);
+                let ack=(offered as f64+old*4440./250.).min(4440.) as u32;
+                delivered+=f64::from(ack)*0.25;
+                let trend=(i>=3 && queue>old).then_some((queue-old)*4.);
+                if let Some(next)=gov.observe_twcc(trend_sample(at,queue,queue-old,offered,Some(ack),trend),6000,at) {cap=next;}
+                if i%4==0 {
+                    if let Some(next)=live(&mut gov,at,0.,20.+queue,pressure(offered,0,30)) {cap=next;}
+                }
+            }
+            (peak,cap,delivered)
+        }
+        let old=run(false);let new=run(true);
+        println!("fluid queue legacy={old:?} trend={new:?}");
+        assert!(new.0<old.0*0.4 && new.1>=5700 && new.2>=old.2*0.95);
     }
     #[test]
     fn gradual_bottleneck_simulation_reduces_peak_queue_and_preserves_rate() {
