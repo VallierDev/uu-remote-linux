@@ -273,8 +273,8 @@ fn vaapi_filter(output: Option<(u32, u32)>) -> String {
 }
 fn vaapi_options(settings: &VideoSettings, gop: &str) -> Vec<String> {
     let (maxrate, buffer) = rate_args(settings, Encoder::Vaapi);
-    // QVBR is not uniformly available on Intel/AMD drivers. VBR + qmin sets a quality
-    // floor while retaining the viewer's bitrate cap; unsupported drivers fall back to CPU.
+    // QVBR is not uniformly available on Intel/AMD drivers. VBR + qmin bounds the minimum quantization
+    // parameter while retaining the viewer's bitrate cap; unsupported drivers fall back to CPU.
     let mut options: Vec<String> = ["-c:v", Encoder::Vaapi.name_for(settings.codec), "-profile:v", profile_for(settings.codec, true),
         "-g", gop, "-bf", "0", "-rc_mode", "VBR", "-b:v", &settings.max_kbps().map_or("16M".into(), |k| format!("{}k",k*3/4)),
         "-maxrate", &maxrate, "-bufsize", &buffer, "-qmin", &settings.cq().to_string(), "-async_depth", "1"]
@@ -906,7 +906,8 @@ async fn read_inprocess(
 /// keyframes quantized into a blur that sharpens over the GOP (#8 libx264, #103 NVENC). Half a second of
 /// bitrate still starved repeated 0.5 s-GOP keyframes at 3296x2036/2M; one second did not. The 8000 kbit
 /// cap bounds the keyframe burst: 4K hevc_nvenc CQ18 IDRs measured 0.45 MB (desktop) to 0.76 MB (photo).
-/// VAAPI keeps the small low-latency buffer unless UU_VAAPI_BUFFER_MS asks for more.
+/// Intel iHD also needs room for a full desktop IDR: its former 125 ms buffer
+/// repeatedly blurred text even at 1080p/2M. Leave non-Intel VAAPI defaults unchanged.
 fn buffer_kbits(max_kbps: u32, encoder: Encoder) -> u32 {
     let env = match encoder {
         Encoder::Cpu => return max_kbps.clamp(500, 8000),
@@ -914,12 +915,20 @@ fn buffer_kbits(max_kbps: u32, encoder: Encoder) -> u32 {
         Encoder::Nvenc => "UU_NVENC_BUFFER_MS",
     };
     let requested = std::env::var(env).ok();
-    let default = if encoder == Encoder::Nvenc { max_kbps.clamp(500, 8000) } else { (max_kbps / 8).clamp(100, 500) };
+    let default = hardware_default_buffer(max_kbps, encoder, encoder == Encoder::Vaapi && intel_vaapi_present());
     buffer_ms_kbits(max_kbps, requested.as_deref()).unwrap_or(default)
 }
 
+fn hardware_default_buffer(max_kbps: u32, encoder: Encoder, intel: bool) -> u32 {
+    if encoder == Encoder::Nvenc || (encoder == Encoder::Vaapi && intel) {
+        max_kbps.clamp(500, 8000)
+    } else {
+        (max_kbps / 8).clamp(100, 500)
+    }
+}
+
 /// Hardware VBV buffer override: `码率上限 × 毫秒 / 1000` for `UU_VAAPI_BUFFER_MS` /
-/// `UU_NVENC_BUFFER_MS` in 10-1000 ms. With VAAPI's 100-500 kbit default the encoder quantizes a
+/// `UU_NVENC_BUFFER_MS` in 10-1000 ms. With the old VAAPI 100-500 kbit buffer the encoder quantizes a
 /// whole desktop keyframe, which reads as a blur that sharpens over each GOP (#42); a small NVENC value
 /// brings back the old low-latency buffer. Unset, out of range or unparsable values keep the default buffer.
 fn buffer_ms_kbits(max_kbps: u32, value: Option<&str>) -> Option<u32> {
@@ -1007,11 +1016,11 @@ async fn read_encoder_with(
     let fps = settings.effective_fps().to_string();
     // Keep the process pipeline IDR interval at the configured duration.
     let gop = gop_frames(settings.effective_fps(), false).to_string();
-    let (maxrate, _) = rate_args(&settings, encoder);
+    let (maxrate, vbv_buffer) = rate_args(&settings, encoder);
     let cq = settings.cq().to_string();
     // x11grab delivers bgr0; the Wayland/portal/KMS pipe is bgra.
     let rgb = nvenc_rgb_input(&settings, encoder, if wayland { "bgra" } else { "bgr0" });
-    log::info!("Desktop encoder: display={} source={} output={:?} fps={} cq={} maxrate={} encoder={} source={} pix_fmt={} low_latency=true",display,size,settings.output,settings.effective_fps(),cq,maxrate,encoder.name_for(settings.codec),crate::video_select::encoder_source_label(selection.encoder_source),if encoder == Encoder::Vaapi { "nv12" } else { rgb.unwrap_or(chroma_args(&settings, encoder).1) });
+    log::info!("Desktop encoder: display={} source={} output={:?} fps={} cq={} maxrate={} bufsize={} encoder={} source={} pix_fmt={} low_latency=true",display,size,settings.output,settings.effective_fps(),cq,maxrate,vbv_buffer,encoder.name_for(settings.codec),crate::video_select::encoder_source_label(selection.encoder_source),if encoder == Encoder::Vaapi { "nv12" } else { rgb.unwrap_or(chroma_args(&settings, encoder).1) });
     // A bundled FFmpeg prefix (config ffmpeg_root / UU_FFMPEG_ROOT) or `ffmpeg` on PATH.
     let ffmpeg = ffmpeg_spec();
     let mut command = ffmpeg.command();
@@ -1880,7 +1889,11 @@ mod tests {
         assert_eq!(buffer_kbits(2000, Encoder::Nvenc), 2000);
         assert_eq!(buffer_kbits(300, Encoder::Nvenc), 500);
         assert_eq!(buffer_kbits(30_000, Encoder::Nvenc), 8000);
-        assert_eq!(buffer_kbits(2000, Encoder::Vaapi), 250);
+        assert_eq!(hardware_default_buffer(2000, Encoder::Vaapi, false), 250);
+        assert_eq!(hardware_default_buffer(2000, Encoder::Vaapi, true), 2000);
+        assert_eq!(hardware_default_buffer(300, Encoder::Vaapi, true), 500);
+        assert_eq!(hardware_default_buffer(30_000, Encoder::Vaapi, true), 8000);
+        assert_eq!(buffer_kbits(2000, Encoder::Vaapi), if intel_vaapi_present() { 2000 } else { 250 });
         assert_eq!(buffer_kbits(2000, Encoder::Cpu), 2000);
         assert_eq!(buffer_kbits(300, Encoder::Cpu), 500);
         assert_eq!(buffer_kbits(30_000, Encoder::Cpu), 8000);
@@ -2084,7 +2097,7 @@ mod tests {
             assert!(params.split(':').any(|value| value == option));
         }
         let vaapi = vaapi_options(&settings, "30");
-        for pair in [["-c:v", "hevc_vaapi"], ["-profile:v", "main"], ["-bf", "0"], ["-bufsize", "500k"]] {
+        for pair in [["-c:v", "hevc_vaapi"], ["-profile:v", "main"], ["-bf", "0"], ["-bufsize", if intel_vaapi_present() { "8000k" } else { "500k" }]] {
             assert!(vaapi.windows(2).any(|window| window == pair));
         }
         // hevc_vaapi with -aud drops every non-IRAP picture, so H.265 must not ask for AUDs.

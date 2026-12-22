@@ -681,12 +681,13 @@ in-process VAAPI costs about **1/12** of the per-frame encode CPU of libx264 (FF
 and about **1/5** of in-process NVENC. The FFmpeg process pipeline (what the release packages use) is not
 separately verified on AMD.
 
-The default VAAPI VBV buffer (100-500 kbit) squeezes keyframes hard at high resolution: on a 2560x1440
+The previous small VAAPI VBV buffer (100-500 kbit) squeezes keyframes hard at high resolution: on a 2560x1440
 H.264 VAAPI stream capped at 30 Mbit/s the first IDR measured 59,910 bytes and the picture blurred at
 every GOP before sharpening back. `UU_VAAPI_BUFFER_MS=250` (buffer = bitrate cap x ms/1000) restored that
 first IDR to 142,397 bytes and raised the worst-frame Y-SSIM from 0.9492 to 0.9933 without raising the
-average bitrate. Off by default; unset or out of the 10-1000 ms range keeps the old buffer. Larger
-keyframes can queue briefly on a weak link, so start at 250 ms.
+average bitrate. Intel iHD now defaults to one second of the bitrate cap (bounded to 500–8000 kbit);
+other VAAPI devices retain their original default. The 10–1000 ms override remains available. Larger
+keyframes can queue briefly on a weak link.
 
 ### Virtual audio / 虚拟声卡
 
