@@ -468,7 +468,9 @@ systemctl --user restart uuremote-native.service
 | `UU_NVENC_BUFFER_MS` | NVENC 的 VBV 缓冲（10–1000 ms，仅 NVENC 生效，含进程内引擎）；默认与 libx264 相同，取 1 秒码率上限并限制在 500–8000 kbit，高分辨率关键帧不再被压糊、按 GOP 周期闪烁（#103）。弱网下想要更小的低延迟缓冲可设小值（如 `50`） |
 | `UU_VIDEO_FPS_ADAPT=1` | 弱网自适应帧率（默认关闭）：码率上限已降到 800k 仍持续拥塞时逐级降帧（60→45→30…），恢复后再升回。跨境/丢包链路上升级后仍花屏、发糊时建议开启（#259） |
 | `UU_VIDEO_ADAPTIVE_NETWORK=0` | 默认结合 RTCP 延迟上升、已完成视频发送速率和编码帧排队情况做温和提前降档；设 0 恢复旧版仅 RTCP 的拥塞策略 |
-| `UU_VIDEO_PACING=0` | 默认平滑发送超过普通帧预算的大 RTP 包组，最多增加 80 ms 计划发送跨度，不额外延迟小帧；设 0 关闭 |
+| `UU_VIDEO_PACING=0` | 默认平滑发送超过普通帧预算的大 RTP 包组，健康/一般/弱网络计划跨度上限分别为 20/40/80 ms，小帧不额外等待；设 0 关闭 |
+| `UU_VIDEO_LOW_LATENCY=0` | 默认根据连续 RTCP 报告调整 RTP 平滑发送跨度与协商后的播放延迟目标；设 0 恢复固定 80 ms 上限及不发送播放延迟扩展 |
+| `UU_VIDEO_PLAYOUT_DELAY=0` | 单独禁止协商和发送 WebRTC 播放延迟扩展，保留自适应发送跨度。默认仅在客户端协商支持且反馈稳定后请求 0–30 ms（健康）或 0–80 ms（一般）的播放延迟范围；反馈恶化/过期恢复不限最大延迟的策略，客户端最终行为为尽力而为 |
 | `UU_PORTAL_APP_ID=uu-remote-linux` | 通过 Portal Registry 注册调用方 app_id（默认不注册，app_id 为空）。用于在 KDE 给这个 app_id 永久授权，锁屏冷连接时不再弹授权框；改变后需在本机重新授权一次（#266，实验性） |
 | `UU_FFMPEG_ROOT` | 使用指定目录下的 FFmpeg |
 | `UU_AUDIO=0` | 关闭声音转发；`UU_AUDIO_SOURCE` 指定 PulseAudio 采集源 |

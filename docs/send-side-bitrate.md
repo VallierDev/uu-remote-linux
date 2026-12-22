@@ -65,11 +65,25 @@ RTCP loss and RTT are still required to distinguish local encoder backlog from n
   settle interval. The original loss/RTT emergency cut, floor, viewer ceiling, and optional FPS
   ladder remain. `UU_VIDEO_ADAPTIVE_NETWORK=0` restores legacy decisions.
 - New live video RTP bursts exceeding both 16 KiB and twice the nominal frame budget are sent
-  in groups (at most 16 groups) at approximately twice the encoder cap, bounded by 80 ms
-  scheduled span. Small frames are sent immediately. Absolute deadlines avoid extra debt;
+  in groups (at most 16 groups) at approximately twice the encoder cap, bounded by 20 ms
+  with healthy feedback, 40 ms with moderate feedback, and 80 ms with weak or unknown feedback.
+  Small frames are sent immediately. Absolute deadlines avoid extra debt;
   no RTP sequence number, media timestamp, marker, or UU header-extension semantics change.
   This is burst smoothing, not a strict wire-rate limiter: retransmissions, audio, data channels
   and oversized IDRs can still exceed the cap. `UU_VIDEO_PACING=0` restores immediate sending.
+- Latency mode: three distinct RTCP reports with loss <1%, RTT <=80 ms and no sustained
+  local queue promote to healthy; loss <3% and RTT <=150 ms permit moderate mode.
+  Severe loss, RTT >180 ms, or high local queue with elevated RTT restores safe mode;
+  feedback silence >6 s also restores safe mode. Mild single RTT spikes have hysteresis.
+  The official viewer offered the standard `playout-delay` RTP extension. When negotiated
+  and a measured low-latency mode has been reached, send a 0–30 ms (healthy) or 0–80 ms
+  (moderate) playout-delay request; send min 0/max 40950 ms to relax the maximum on
+  fallback or while sending the synthetic locked-desktop picture. No extension is sent to an
+  unsupported viewer or before sufficient evidence.
+  The [WebRTC playout-delay specification](https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md)
+  describes best-effort receiver behavior, not a guaranteed end-to-end delay.
+  `UU_VIDEO_LOW_LATENCY=0` restores fixed 80 ms pacing and no playout extension;
+  `UU_VIDEO_PLAYOUT_DELAY=0` disables the latter only.
 - A rate-only settings update waits until the current access unit finishes before applying,
   so paced fragments are not cancelled merely because the bitrate changed. Codec/source/geometry
   changes and connection closure still interrupt immediately.

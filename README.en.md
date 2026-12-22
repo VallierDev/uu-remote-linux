@@ -510,7 +510,9 @@ Common environment variables:
 | `UU_NVENC_BUFFER_MS` | NVENC VBV buffer in ms (10-1000, NVENC only, including the in-process engine); the default matches libx264, one second of the bitrate cap within 500-8000 kbit, so high-resolution keyframes no longer blur and flicker once per GOP (#103). Set a small value (e.g. `50`) for a smaller low-latency buffer on a weak link |
 | `UU_VIDEO_FPS_ADAPT=1` | Adaptive frame rate on weak links (default OFF): once the bitrate cap has dropped to 800k and congestion persists, steps the frame rate down (60→45→30…) and back up after recovery. Recommended on lossy / cross-border links that still smear or blur after upgrading (#259) |
 | `UU_VIDEO_ADAPTIVE_NETWORK=0` | Default: use sustained RTCP RTT growth plus completed video send/queue observations for a modest early decrease; set 0 to restore RTCP-only congestion control |
-| `UU_VIDEO_PACING=0` | Default: spread above-budget RTP frame bursts over a bounded 80 ms scheduled send span; small frames bypass pacing. Set 0 to disable |
+| `UU_VIDEO_PACING=0` | Default: spread above-budget RTP frame bursts over a bounded 20/40/80 ms scheduled span for healthy/moderate/weak feedback; small frames bypass pacing. Set 0 to disable |
+| `UU_VIDEO_LOW_LATENCY=0` | Default: adapt the burst span and negotiated playout-delay target to sustained RTCP reports; set 0 for the previous fixed 80 ms limit with no playout-delay extension |
+| `UU_VIDEO_PLAYOUT_DELAY=0` | Disable only negotiation and transmission of the WebRTC playout-delay extension. After stable RTCP feedback and successful negotiation, request 0–30 ms (healthy), 0–80 ms (moderate), or relax the maximum on deteriorated/stale feedback. Receiver compliance is best effort |
 | `UU_PORTAL_APP_ID=uu-remote-linux` | Register the caller app id through the Portal Registry (default: not registered, empty id), so KDE can authorize it permanently and a cold connection while locked no longer waits for a consent dialog. Changing it needs one more local consent (#266, experimental) |
 | `UU_FFMPEG_ROOT` | Use FFmpeg from this prefix |
 | `UU_AUDIO=0` | Disable sound; `UU_AUDIO_SOURCE` picks the PulseAudio source |

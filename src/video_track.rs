@@ -19,7 +19,62 @@ pub fn register_hevc(media: &mut webrtc::api::media_engine::MediaEngine) -> Resu
 
 /// Pace only bursts large enough to queue multiple ordinary frame budgets.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PaceConfig { pub cap_kbps: u32, pub fps: u32, pub enabled: bool }
+pub(crate) struct PaceConfig { pub cap_kbps: u32, pub fps: u32, pub enabled: bool, pub span_ms: u32 }
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum LatencyMode { #[default] Safe, Balanced, Fast }
+impl LatencyMode {
+    fn span_ms(self)->u32 {match self {Self::Safe=>80,Self::Balanced=>40,Self::Fast=>20}}
+    fn playout_max_ms(self)->u16 {match self {Self::Safe=>40_950,Self::Balanced=>80,Self::Fast=>30}}
+}
+#[derive(Debug,Default)]
+struct LatencyControl {
+    mode:LatencyMode,
+    last:Option<Instant>,
+    fast:u8,
+    balanced:u8,
+    ever_limited:bool,
+}
+impl LatencyControl {
+    fn expire(&mut self, now:Instant) {
+        if self.last.is_none_or(|last|now.saturating_duration_since(last)>Duration::from_secs(6)) {
+            self.mode=LatencyMode::Safe;
+            self.fast=0;self.balanced=0;self.last=None;
+        }
+    }
+    fn observe(&mut self, now:Instant, loss:f32, rtt:Option<f64>, pressure:Option<crate::video_governor::SendPressure>) {
+        self.expire(now);
+        // Deterioration must act immediately, even if two RR blocks arrive together.
+        let queue=pressure.is_some_and(|p|p.frames>=3 && p.queued_frames>=2
+            && p.queued_frames.saturating_mul(4)>=p.frames);
+        if loss>=3. || rtt.is_some_and(|rtt|rtt>180.) || (queue && rtt.is_some_and(|rtt|rtt>80.)) {
+            self.mode=LatencyMode::Safe;
+            self.fast=0;self.balanced=0;
+            self.last=Some(now);
+            return;
+        }
+        let Some(rtt)=rtt.filter(|rtt|rtt.is_finite() && *rtt>0.) else {return;};
+        let good=loss<1. && rtt<=80. && !queue;
+        let moderate=loss<3. && rtt<=150. && !queue;
+        // Promotion requires separate, fresh reports. A modest RTT spike
+        // between 80 and 120 ms does not instantly demote a healthy stream.
+        if self.mode==LatencyMode::Fast && (loss>=1. || rtt>120. || queue) {
+            self.mode=if moderate {LatencyMode::Balanced}else{LatencyMode::Safe};
+            self.fast=0;
+        }
+        if self.mode==LatencyMode::Balanced && !moderate {self.mode=LatencyMode::Safe;self.balanced=0;}
+        if self.last.is_some_and(|last|now.saturating_duration_since(last)<Duration::from_millis(250)) {return;}
+        self.last=Some(now);
+        self.fast=if good {self.fast.saturating_add(1)}else{0};
+        self.balanced=if moderate {self.balanced.saturating_add(1)}else{0};
+        if self.fast>=3 {self.mode=LatencyMode::Fast;}
+        else if self.balanced>=3 && self.mode==LatencyMode::Safe {self.mode=LatencyMode::Balanced;}
+        self.ever_limited|=self.mode!=LatencyMode::Safe;
+    }
+}
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct LatencyProfile { pub span_ms:u32, pub playout_max_ms:Option<u16> }
+
 
 #[derive(Debug)]
 struct BurstPlan { group: usize, groups: usize, span: Duration }
@@ -32,7 +87,7 @@ impl BurstPlan {
         // 2x encoder ceiling gives headroom for VBR/IDR while smoothing the
         // initial burst. Bound *added* delay even for a very large keyframe.
         let micros=(bytes as u64).saturating_mul(4_000) / u64::from(config.cap_kbps);
-        let span=Duration::from_micros(micros.min(80_000));
+        let span=Duration::from_micros(micros.min(u64::from(config.span_ms.min(80))*1000));
         let group=packets.div_ceil(16).max(4);
         let groups=packets.div_ceil(group);
         (groups>1 && span>=Duration::from_millis(6)).then_some(Self {group,groups,span})
@@ -70,6 +125,10 @@ pub struct VideoTrack {
     has_h264: AtomicBool, has_h265: AtomicBool, timeline: Mutex<Timeline>,
     progress: tokio::sync::watch::Sender<(u64, VideoCodec)>,
     send_window: std::sync::Mutex<SendWindow>,
+    latency:std::sync::Mutex<LatencyControl>,
+    low_latency_enabled:bool,
+    playout_enabled:bool,
+    negotiated_playout:AtomicBool,
 }
 impl VideoTrack {
     pub fn new() -> Self {
@@ -77,7 +136,11 @@ impl VideoTrack {
             RTCRtpCodecCapability { mime_type: codec.mime().into(), clock_rate: 90_000, ..Default::default() },
             "video_0".into(), "video_0".into());
         let (progress, _) = tokio::sync::watch::channel((0, VideoCodec::H264));
-        Self { progress, send_window: std::sync::Mutex::new(SendWindow::new(Instant::now())), h264: track(VideoCodec::H264), h265: track(VideoCodec::H265), has_h264: AtomicBool::new(false),
+        Self { progress, send_window: std::sync::Mutex::new(SendWindow::new(Instant::now())),
+            latency:std::sync::Mutex::new(LatencyControl::default()),
+            low_latency_enabled:std::env::var("UU_VIDEO_LOW_LATENCY").as_deref()!=Ok("0"),
+            playout_enabled:std::env::var("UU_VIDEO_PLAYOUT_DELAY").as_deref()!=Ok("0"),
+            negotiated_playout:AtomicBool::new(false), h264: track(VideoCodec::H264), h265: track(VideoCodec::H265), has_h264: AtomicBool::new(false),
             has_h265: AtomicBool::new(false), timeline: Mutex::new(Timeline { sequence: rand::random(), timestamp: rand::random(), origin: None, h264: Default::default() }) }
     }
     pub fn supports(&self, codec: VideoCodec) -> bool {
@@ -98,6 +161,36 @@ impl VideoTrack {
     /// Assign this frame's media time before packetization, including idle gaps.
     pub async fn write_sample_at(&self, codec: VideoCodec, sample: &Sample, completed_at: Instant, extensions: &[webrtc::rtp::extension::HeaderExtension]) -> Result<()> {
         self.write_sample_paced(codec,sample,completed_at,extensions,None).await
+    }
+    pub(crate) fn observe_latency(&self, at:Instant, loss:f32, rtt:Option<f64>, pressure:Option<crate::video_governor::SendPressure>) {
+        if !self.low_latency_enabled {return;}
+        let mut control=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        let old=control.mode;
+        control.observe(at,loss,rtt,pressure);
+        if old!=control.mode {
+            log::info!("Video latency profile: {:?} -> {:?}, pace_max_ms={}, playout_max_ms={}, rtt_ms={rtt:?}, loss={loss:.1}%",
+                old,control.mode,control.mode.span_ms(),control.mode.playout_max_ms());
+        }
+    }
+    pub(crate) fn latency_profile(&self,at:Instant)->LatencyProfile {
+        if !self.low_latency_enabled {return LatencyProfile{span_ms:80,playout_max_ms:None};}
+        let mut control=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        let old=control.mode;
+        control.expire(at);
+        if old!=control.mode {log::info!("Video latency profile: feedback stale, restoring safe pacing/playout");}
+        let mode=control.mode;
+        // When good feedback first enables a low playout maximum, advertise it
+        // on all subsequent frames, including an unconstrained reset on fallback.
+        let playout_max_ms=(control.ever_limited && self.playout_enabled
+            && self.negotiated_playout.load(Ordering::Acquire)).then_some(mode.playout_max_ms());
+        LatencyProfile{span_ms:mode.span_ms(),playout_max_ms}
+    }
+    // Synthetic lock pictures must not inherit a previously requested tight
+    // rendering deadline. They are independent, sparse, high-priority pictures.
+    pub(crate) fn locked_playout_reset(&self)->Option<webrtc::rtp::extension::HeaderExtension> {
+        if !self.low_latency_enabled || !self.playout_enabled || !self.negotiated_playout.load(Ordering::Acquire) {return None;}
+        self.latency.lock().unwrap_or_else(|e|e.into_inner()).ever_limited
+            .then(||crate::rtp_metadata::playout_delay(LatencyMode::Safe.playout_max_ms()))
     }
     pub(crate) fn take_send_pressure(&self, now: Instant) -> Option<crate::video_governor::SendPressure> {
         self.send_window.lock().unwrap_or_else(|e|e.into_inner()).sample(now)
@@ -160,10 +253,14 @@ impl TrackLocal for VideoTrack {
         let h265 = self.h265.bind(context).await.ok();
         self.has_h264.store(h264.is_some(), Ordering::Release);
         self.has_h265.store(h265.is_some(), Ordering::Release);
-        log::info!("Video track negotiated: h264={} h265={}", h264.is_some(), h265.is_some());
+        let playout=context.header_extensions().iter().any(|v|v.uri==crate::rtp_metadata::PLAYOUT_DELAY_URI);
+        self.negotiated_playout.store(playout,Ordering::Release);
+        log::info!("Video track negotiated: h264={} h265={} playout-delay={playout}", h264.is_some(), h265.is_some());
         h264.or(h265).ok_or(Error::ErrUnsupportedCodec)
     }
     async fn unbind(&self, context: &TrackLocalContext) -> Result<()> {
+        self.negotiated_playout.store(false,Ordering::Release);
+        *self.latency.lock().unwrap_or_else(|e|e.into_inner())=LatencyControl::default();
         if self.has_h264.swap(false, Ordering::AcqRel) { self.h264.unbind(context).await?; }
         if self.has_h265.swap(false, Ordering::AcqRel) { self.h265.unbind(context).await?; }
         Ok(())
@@ -194,11 +291,13 @@ mod tests {
         }, payload_type: 102, ..Default::default() }, RTPCodecType::Video).unwrap(); }
         if hevc { register_hevc(&mut remote_media).unwrap(); }
         register_new_frame(&mut remote_media);
+        if hevc {crate::rtp_metadata::register_playout_delay(&mut remote_media).unwrap();}
         let (remote_setting, host_setting, router) = crate::test_network::virtual_network().await;
         let remote = APIBuilder::new().with_setting_engine(remote_setting).with_media_engine(remote_media).build().new_peer_connection(RTCConfiguration::default()).await.unwrap();
         remote.add_transceiver_from_kind(RTPCodecType::Video, None).await.unwrap();
         let mut media = MediaEngine::default(); media.register_default_codecs().unwrap(); register_hevc(&mut media).unwrap();
         register_new_frame(&mut media);
+        crate::rtp_metadata::register_playout_delay(&mut media).unwrap();
         let host = APIBuilder::new().with_setting_engine(host_setting).with_media_engine(media).build().new_peer_connection(RTCConfiguration::default()).await.unwrap();
         let (packets_tx, mut packets_rx) = tokio::sync::mpsc::unbounded_channel();
         remote.on_track(Box::new(move |remote_track, _, _| {
@@ -226,6 +325,11 @@ mod tests {
             (uri == crate::rtp_metadata::NEW_FRAME_URI)
                 .then(|| id.split('/').next().unwrap().parse().unwrap())
         }).expect("fresh-frame extension negotiated");
+        let playout_id:Option<u8>=answer.sdp.lines().find_map(|line| {
+            let (id,uri)=line.strip_prefix("a=extmap:")?.split_once(' ')?;
+            (uri==crate::rtp_metadata::PLAYOUT_DELAY_URI).then(||id.split('/').next().unwrap().parse().unwrap())
+        });
+        assert_eq!(playout_id.is_some(),hevc);
         let mut gathered = host.gathering_complete_promise().await;
         host.set_local_description(answer).await.unwrap();
         gathered.recv().await;
@@ -279,43 +383,102 @@ mod tests {
             }
             previous = Some(packet);
         }
+        let t=Instant::now()-Duration::from_secs(3);
+        for i in 0..3 {track.observe_latency(t+Duration::from_secs(i),0.,Some(15.),None);}
+        let profile=track.latency_profile(Instant::now());
+        assert_eq!(profile.span_ms,20);
+        assert_eq!(profile.playout_max_ms,if hevc{Some(30)}else{None});
         if hevc {
             let mut nal=vec![0,0,1,38,1];
             nal.extend(std::iter::repeat_n(0x55,64*1024));
             let data=bytes::Bytes::from(nal);
-            let extensions=[crate::rtp_metadata::is_new_frame(true)];
+            let extensions=[crate::rtp_metadata::is_new_frame(true),crate::rtp_metadata::playout_delay(profile.playout_max_ms.unwrap())];
             let mut last_seq=previous.as_ref().unwrap().header.sequence_number;
-            // Same encoded burst over the same virtual connection, once before
-            // and once after pacing. Compare arrival groups as well as RTP continuity.
-            for enabled in [false,true] {
-                let config=PaceConfig {cap_kbps:2000,fps:30,enabled};
+            // Same burst: unpaced, old safe pacing, then short healthy pacing.
+            // Verify negotiated playout-delay on every packet, without changing RTP continuity.
+            for (enabled,span_ms) in [(false,80),(true,80),(true,profile.span_ms)] {
+                let config=PaceConfig {cap_kbps:2000,fps:30,enabled,span_ms};
                 let start=Instant::now();
                 track.write_sample_paced(VideoCodec::H265,&Sample{data:data.clone(),..Default::default()},start,
                     &extensions,Some(config)).await.unwrap();
+                let send_ms=start.elapsed().as_millis();
                 let mut arrivals=Vec::new();let mut stamp=None;
                 loop {
                     let (packet,at)=tokio::time::timeout(Duration::from_secs(3),packets_rx.recv()).await.unwrap().unwrap();
                     assert_eq!(packet.header.sequence_number,last_seq.wrapping_add(1));
                     last_seq=packet.header.sequence_number;
                     assert_eq!(packet.header.timestamp,*stamp.get_or_insert(packet.header.timestamp));
+                    assert_eq!(packet.header.get_extension(playout_id.unwrap()).as_deref(),Some(&[0,0,3][..]));
                     arrivals.push(at);
                     if packet.header.marker {break;}
                 }
                 assert!(arrivals.len()>40);
                 let span=arrivals.last().unwrap().duration_since(arrivals[0]);
-                if enabled { assert!(span>=Duration::from_millis(50) && span<Duration::from_secs(2)); }
+                if enabled {
+                    assert!(send_ms>=u128::from(span_ms.saturating_sub(3)));
+                    assert!(span<Duration::from_secs(2));
+                }
                 let mut bins=std::collections::HashMap::<u128,usize>::new();
                 for t in &arrivals { *bins.entry(t.duration_since(arrivals[0]).as_millis()/10).or_default()+=1; }
-                eprintln!("RTP burst pacing={enabled}: packets={} arrival_span_ms={} peak_packets_per_10ms={}",
+                eprintln!("RTP burst pacing={enabled} cap_ms={span_ms}: packets={} send_ms={send_ms} arrival_span_ms={} peak_packets_per_10ms={}",
                     arrivals.len(),span.as_millis(),bins.values().max().unwrap());
             }
+            // The lock stream uses an independent picture and explicitly clears the old tight deadline.
+            let reset_extension=track.locked_playout_reset().unwrap();
+            track.write_sample_at(VideoCodec::H265,&Sample{data:bytes::Bytes::from_static(&[0,0,1,38,1,0x55]),..Default::default()},
+                Instant::now(),&[reset_extension]).await.unwrap();
+            let (packet,_)=tokio::time::timeout(Duration::from_secs(3),packets_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(packet.header.get_extension(playout_id.unwrap()).as_deref(),Some(&[0,0x0f,0xff][..]));
+            // Severe loss restores unconstrained playout rather than stranding
+            // a receiver at the previous low maximum.
+            track.observe_latency(Instant::now(),5.,Some(100.),None);
+            let reset=track.latency_profile(Instant::now());
+            assert_eq!((reset.span_ms,reset.playout_max_ms),(80,Some(40_950)));
+            track.write_sample_paced(VideoCodec::H265,&Sample{data:bytes::Bytes::from_static(&[0,0,1,38,1,0x55]),..Default::default()},
+                Instant::now(),&[crate::rtp_metadata::playout_delay(reset.playout_max_ms.unwrap())],None).await.unwrap();
+            let (packet,_)=tokio::time::timeout(Duration::from_secs(3),packets_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(packet.header.get_extension(playout_id.unwrap()).as_deref(),Some(&[0,0x0f,0xff][..]));
         }
         host.close().await.unwrap(); remote.close().await.unwrap();
         router.lock().await.stop().await.unwrap();
     }
     #[test]
+    fn latency_policy_requires_fresh_good_reports_and_relaxes_on_loss() {
+        let t=Instant::now();let mut c=LatencyControl::default();
+        assert_eq!(c.mode,LatencyMode::Safe);
+        c.observe(t,0.,Some(15.),None);
+        c.observe(t+Duration::from_millis(10),0.,Some(15.),None);
+        assert_eq!(c.mode,LatencyMode::Safe);
+        c.observe(t+Duration::from_secs(1),0.,Some(15.),None);
+        c.observe(t+Duration::from_secs(2),0.,Some(15.),None);
+        assert_eq!(c.mode,LatencyMode::Fast);
+        assert!(c.ever_limited);
+        c.observe(t+Duration::from_secs(3),0.,Some(100.),None);
+        assert_eq!(c.mode,LatencyMode::Fast); // single mild jitter
+        c.observe(t+Duration::from_secs(4),1.5,Some(100.),None);
+        assert_eq!(c.mode,LatencyMode::Balanced);
+        c.observe(t+Duration::from_secs(5),5.,Some(100.),None);
+        assert_eq!(c.mode,LatencyMode::Safe);
+        for i in 6..9 {c.observe(t+Duration::from_secs(i),0.,Some(15.),None);}
+        assert_eq!(c.mode,LatencyMode::Fast);
+        c.expire(t+Duration::from_secs(15));
+        assert_eq!(c.mode,LatencyMode::Safe);
+        assert!(c.ever_limited);
+    }
+    #[test]
+    fn latency_policy_does_not_force_low_playout_on_long_or_queued_paths() {
+        let t=Instant::now();let mut c=LatencyControl::default();
+        for i in 0..3 {c.observe(t+Duration::from_secs(i),0.,Some(145.),None);}
+        assert_eq!(c.mode,LatencyMode::Balanced);
+        let p=crate::video_governor::SendPressure{sent_kbps:1400,queued_frames:5,frames:10};
+        c.observe(t+Duration::from_secs(3),0.,Some(100.),Some(p));
+        assert_eq!(c.mode,LatencyMode::Safe);
+        for i in 4..8 {c.observe(t+Duration::from_secs(i),0.,Some(15.),Some(p));}
+        assert_eq!(c.mode,LatencyMode::Safe);
+    }
+    #[test]
     fn packet_burst_plan_is_bounded_and_does_not_delay_small_frames() {
-        let config=PaceConfig {cap_kbps:2000,fps:30,enabled:true};
+        let config=PaceConfig {cap_kbps:2000,fps:30,enabled:true,span_ms:80};
         assert!(BurstPlan::new(6,7200,Some(config)).is_none());
         assert!(BurstPlan::new(100,120000,Some(PaceConfig{enabled:false,..config})).is_none());
         let p=BurstPlan::new(100,120000,Some(config)).unwrap();
@@ -324,6 +487,9 @@ mod tests {
         assert!(deadlines.len()>1 && deadlines.len()<=15);
         assert!(deadlines.windows(2).all(|w|w[1]>w[0]));
         assert_eq!(*deadlines.last().unwrap(),Duration::from_millis(80));
+        let fast=BurstPlan::new(100,120000,Some(PaceConfig{span_ms:20,..config})).unwrap();
+        let deadlines=(0..100).filter_map(|i|fast.delay(i)).collect::<Vec<_>>();
+        assert_eq!(*deadlines.last().unwrap(),Duration::from_millis(20));
     }
     #[test]
     fn sender_window_ignores_short_stale_and_sparse_reports() {

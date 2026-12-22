@@ -79,7 +79,8 @@ where F: FnMut(VideoCodec) -> Fut, Fut: std::future::Future<Output = Result<Byte
                     || pc.connection_state() != RTCPeerConnectionState::Connected { continue; }
                 let (codec, data) = frame.as_ref().unwrap();
                 let sample = Sample { data: data.clone(), ..Default::default() };
-                let extensions = [crate::rtp_metadata::capture_index(0), crate::rtp_metadata::new_frame()];
+                let mut extensions = vec![crate::rtp_metadata::capture_index(0), crate::rtp_metadata::new_frame()];
+                if let Some(reset)=track.locked_playout_reset() {extensions.push(reset);}
                 let revision = track.revision();
                 // No monitor inventory or permission claims: 1280x720 is only this synthetic bitstream.
                 tokio::select! {

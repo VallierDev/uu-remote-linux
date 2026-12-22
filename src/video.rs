@@ -1656,10 +1656,14 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 // both `frames` and `newFrames`/`newFramesPerSecond`. Static repeat/keepalive frames are
                 // sent with is_new=false (video-frame-is-new-frame=0) so viewer stats and jitter buffer
                 // recognize idle repetitions without registering spurious new frame updates or watchdog stalls.
-                let extensions = [crate::rtp_metadata::capture_index(0), crate::rtp_metadata::is_new_frame(frame.is_new)];
+                let latency=track.latency_profile(Instant::now());
+                let mut extensions = vec![crate::rtp_metadata::capture_index(0), crate::rtp_metadata::is_new_frame(frame.is_new)];
+                if let Some(max_ms)=latency.playout_max_ms {
+                    extensions.push(crate::rtp_metadata::playout_delay(max_ms));
+                }
                 let sent_before=track.revision();
                 let pace=crate::video_track::PaceConfig {cap_kbps:current.max_kbps().unwrap_or(30_000),
-                    fps:current.effective_fps(),enabled:pace_enabled};
+                    fps:current.effective_fps(),enabled:pace_enabled,span_ms:latency.span_ms};
                 let send = track.write_sample_paced(frame.codec, &sample, frame.completed_at, &extensions,Some(pace));
                 let send_started=Instant::now();
                 tokio::pin!(send);

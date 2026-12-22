@@ -773,6 +773,11 @@ impl WebRtcSession {
             webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability { uri: crate::rtp_metadata::NEW_FRAME_URI.into() },
             webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video, None,
         ).map_err(|e| format!("Register UU fresh-frame metadata failed: {}", e))?;
+        if desktop && std::env::var("UU_VIDEO_LOW_LATENCY").as_deref()!=Ok("0")
+            && std::env::var("UU_VIDEO_PLAYOUT_DELAY").as_deref()!=Ok("0") {
+            crate::rtp_metadata::register_playout_delay(&mut m)
+                .map_err(|e|format!("Register video playout-delay failed: {e}"))?;
+        }
         let registry = webrtc::api::interceptor_registry::register_default_interceptors(
             webrtc::interceptor::registry::Registry::new(), &mut m,
         ).map_err(|e| format!("Register RTP/RTCP interceptors failed: {}", e))?;
@@ -971,8 +976,9 @@ impl WebRtcSession {
                             let (ceiling,fps,nominal_fps)={let s=governor_settings.borrow();(s.ceiling_kbps(),s.effective_fps(),s.fps)};
                             let loss=f32::from(r.fraction_lost)*100./256.;
                             let at=std::time::Instant::now();
-                            let pressure=governor_track.take_send_pressure(at).filter(|_|adaptive_network);
-                            let decision=governor.observe_with_pressure(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,at,pressure);
+                            let pressure=governor_track.take_send_pressure(at);
+                            governor_track.observe_latency(at,loss,rtt,pressure);
+                            let decision=governor.observe_with_pressure(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,at,pressure.filter(|_|adaptive_network));
                             if decision.cap.is_some()||decision.fps.is_some() {
                                 if let Some(cap)=decision.cap {
                                     log::info!("Video bitrate cap {}k: loss={:.1}% nack={} rtcp_rtt_ms={:?}",cap,loss,feedback_counts.nack_packets,rtt);
