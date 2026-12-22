@@ -1314,9 +1314,13 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let (tx,mut rx)=mpsc::channel(4);
     let sequence=Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (selection, settings)=probe_plan()?;
-    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,Arc::new(AtomicBool::new(false)),Arc::new(Semaphore::new(4)),selection));
+    let idr=Arc::new(AtomicBool::new(false));
+    let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,idr.clone(),Arc::new(Semaphore::new(4)),selection));
     let mut count=0;
     let mut bytes=0;
+    let mut new_frames=0u64;
+    let mut keyframes=0u64;
+    let force_at=std::env::var("UU_PROBE_FORCE_IDR_AT").ok().and_then(|v|v.parse::<u64>().ok()).filter(|n|*n>0);
     // UU_PROBE_FRAMES lengthens the sample for baseline measurements; default is 5 frames.
     let wanted:u64=std::env::var("UU_PROBE_FRAMES").ok().and_then(|v|v.parse().ok()).unwrap_or(5);
     tokio::time::timeout(Duration::from_secs(15+wanted/30),async {
@@ -1325,10 +1329,14 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
             if count==0 && !is_independent_frame_for(&frame.data, settings.codec) { return Err("Video probe did not begin with IDR".to_owned()); }
             if let Some(file)=file.as_mut() { file.write_all(&frame.data).map_err(|e|e.to_string())?; }
             bytes+=frame.data.len(); count+=1;
+            if frame.is_new { new_frames+=1; }
+            if is_independent_frame_for(&frame.data, frame.codec) { keyframes+=1; }
+            if force_at==Some(count) { idr.store(true, std::sync::atomic::Ordering::Release); }
         }
         Ok::<(),String>(())
     }).await.map_err(|_|"Video probe timed out".to_owned())??;
     println!("Encoded capture probe: frames={count} h264_bytes={bytes} first_frame_idr=true");
+    println!("Capture probe details: new_frames={new_frames} keyframes={keyframes} requested_idr_at={force_at:?}");
     Ok(())
 }
 

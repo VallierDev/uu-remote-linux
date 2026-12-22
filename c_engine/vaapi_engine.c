@@ -20,6 +20,8 @@ static struct {
     __typeof__(vaInitialize) *vaInitialize;
     __typeof__(vaTerminate) *vaTerminate;
     __typeof__(vaErrorStr) *vaErrorStr;
+    __typeof__(vaQueryVendorString) *vaQueryVendorString;
+    __typeof__(vaGetConfigAttributes) *vaGetConfigAttributes;
     __typeof__(vaCreateSurfaces) *vaCreateSurfaces;
     __typeof__(vaDestroySurfaces) *vaDestroySurfaces;
     __typeof__(vaCreateConfig) *vaCreateConfig;
@@ -56,6 +58,8 @@ static int vaapi_load_runtime(void) {
     VA_LOAD(vaInitialize);
     VA_LOAD(vaTerminate);
     VA_LOAD(vaErrorStr);
+    VA_LOAD(vaQueryVendorString);
+    VA_LOAD(vaGetConfigAttributes);
     VA_LOAD(vaCreateSurfaces);
     VA_LOAD(vaDestroySurfaces);
     VA_LOAD(vaCreateConfig);
@@ -82,6 +86,7 @@ struct VaapiEngine {
     VADisplay va_dpy;
     uint32_t cap_width;   // capture (RGB input) size
     uint32_t cap_height;
+    uint32_t enc_width, enc_height; // allocated surface size, may exceed visible output
     uint32_t width;       // encode (output) size
     uint32_t height;
     uint32_t fps;
@@ -90,6 +95,7 @@ struct VaapiEngine {
     int64_t max_bps;
     int64_t buffer_bits;
     int is_hevc;
+    int intel_hevc_32;
     uint32_t frame_count;
     // frames since the last IDR (periodic GOP), the alternating idr_pic_id, and an IDR owed after a lost frame
     uint32_t since_idr;
@@ -193,14 +199,31 @@ VaapiEngine* vaapi_create(const VaapiConfig* config) {
         return NULL;
     }
 
+    // Older iHD (UHD 620/Gen9.5) does not expose the HEVC block-size attribute
+    // and rejects the radeonsi 64x64 CTB configuration. FFmpeg's working
+    // profile uses 32x32 CTBs and 16-aligned surfaces, cropped by the SPS.
+    const char *vendor = RT.vaQueryVendorString(engine->va_dpy);
+    if (engine->is_hevc && vendor && strstr(vendor, "Intel iHD")) {
+        VAConfigAttrib blocks = { .type = VAConfigAttribEncHEVCBlockSizes, .value = VA_ATTRIB_NOT_SUPPORTED };
+        VAStatus caps = RT.vaGetConfigAttributes(engine->va_dpy, VAProfileHEVCMain, VAEntrypointEncSlice, &blocks, 1);
+        VAConfigAttribValEncHEVCBlockSizes sizes = { .value = blocks.value };
+        engine->intel_hevc_32 = caps != VA_STATUS_SUCCESS || blocks.value == VA_ATTRIB_NOT_SUPPORTED ||
+            sizes.bits.log2_max_coding_tree_block_size_minus3 == 2;
+    }
+    engine->enc_width = engine->intel_hevc_32 ? (engine->width + 15) & ~15u : engine->width;
+    engine->enc_height = engine->intel_hevc_32 ? (engine->height + 15) & ~15u : engine->height;
+    if (engine->intel_hevc_32)
+        fprintf(stderr, "[vaapi] Intel HEVC: 32x32 CTB, coded %ux%u, visible %ux%u\n",
+                engine->enc_width, engine->enc_height, engine->width, engine->height);
+
     // 1. NV12 intermediate + two Recon surfaces at the encode size (ping-pong: a P frame must
     // not reference the surface its own reconstruction is being written into)
-    st = RT.vaCreateSurfaces(engine->va_dpy, VA_RT_FORMAT_YUV420, engine->width, engine->height, &engine->nv12_surf, 1, NULL, 0);
+    st = RT.vaCreateSurfaces(engine->va_dpy, VA_RT_FORMAT_YUV420, engine->enc_width, engine->enc_height, &engine->nv12_surf, 1, NULL, 0);
     if (st != VA_STATUS_SUCCESS) {
         vaapi_destroy(engine);
         return NULL;
     }
-    st = RT.vaCreateSurfaces(engine->va_dpy, VA_RT_FORMAT_YUV420, engine->width, engine->height, engine->recon_surfs, 2, NULL, 0);
+    st = RT.vaCreateSurfaces(engine->va_dpy, VA_RT_FORMAT_YUV420, engine->enc_width, engine->enc_height, engine->recon_surfs, 2, NULL, 0);
     if (st != VA_STATUS_SUCCESS) {
         vaapi_destroy(engine);
         return NULL;
@@ -250,7 +273,7 @@ VaapiEngine* vaapi_create(const VaapiConfig* config) {
         engine->rc_mode = VA_RC_CQP;
     }
 
-    st = RT.vaCreateContext(engine->va_dpy, engine->enc_cfg, engine->width, engine->height, VA_PROGRESSIVE, engine->recon_surfs, 2, &engine->enc_ctx);
+    st = RT.vaCreateContext(engine->va_dpy, engine->enc_cfg, engine->enc_width, engine->enc_height, VA_PROGRESSIVE, engine->recon_surfs, 2, &engine->enc_ctx);
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[vaapi] vaCreateContext EncSlice failed: %s\n", RT.vaErrorStr(st));
         vaapi_destroy(engine);
@@ -589,7 +612,10 @@ static void bw_hevc_ptl(BitWriter* w, uint32_t level) {
 // say 4 / 0; both copies are kept as FFmpeg has them, since that is what decodes on this driver.
 static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_recon, VASurfaceID prev_recon, EncBuffers* b) {
     // pic size must be a multiple of the 8x8 min CB; the conformance window (in chroma units) crops the rest
-    uint32_t w = (engine->width + 7) & ~7u, h = (engine->height + 7) & ~7u;
+    int intel = engine->intel_hevc_32;
+    uint32_t w = intel ? engine->enc_width : (engine->width + 7) & ~7u;
+    uint32_t h = intel ? engine->enc_height : (engine->height + 7) & ~7u;
+    uint32_t ctb = intel ? 32 : 64;
     uint32_t crop_right = (w - engine->width) / 2, crop_bottom = (h - engine->height) / 2;
     uint32_t poc = is_idr ? 0 : engine->since_idr;
     // Level from luma picture size and sample rate (Table A.8): 4.1, 5.0, 5.1, 5.2
@@ -608,8 +634,10 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
         seq_p.pic_height_in_luma_samples = h;
         seq_p.seq_fields.bits.chroma_format_idc = 1;
         seq_p.seq_fields.bits.amp_enabled_flag = 1;
-        seq_p.seq_fields.bits.sample_adaptive_offset_enabled_flag = 1;
-        seq_p.log2_diff_max_min_luma_coding_block_size = 3;
+        seq_p.seq_fields.bits.sample_adaptive_offset_enabled_flag = !intel;
+        seq_p.log2_diff_max_min_luma_coding_block_size = intel ? 2 : 3;
+        seq_p.max_transform_hierarchy_depth_inter = intel ? 3 : 0;
+        seq_p.max_transform_hierarchy_depth_intra = intel ? 3 : 0;
         seq_p.log2_diff_max_min_transform_block_size = 3;
         if (RT.vaCreateBuffer(engine->va_dpy, engine->enc_ctx, VAEncSequenceParameterBufferType, sizeof(seq_p), 1, &seq_p, &b->seq) != VA_STATUS_SUCCESS)
             return -1;
@@ -634,9 +662,9 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
         if (crop_right || crop_bottom) { bw_ue(&sps, 0); bw_ue(&sps, crop_right); bw_ue(&sps, 0); bw_ue(&sps, crop_bottom); }
         bw_ue(&sps, 0); bw_ue(&sps, 0); bw_ue(&sps, 8);                  // 8-bit luma/chroma, log2_max_poc_lsb-4
         bw_put(&sps, 0, 1); bw_ue(&sps, 1); bw_ue(&sps, 0); bw_ue(&sps, 0);
-        bw_ue(&sps, 0); bw_ue(&sps, 3); bw_ue(&sps, 0); bw_ue(&sps, 3);  // CB 8..64, TB 4..32
-        bw_ue(&sps, 4); bw_ue(&sps, 4);                                  // max transform hierarchy depth inter/intra
-        bw_put(&sps, 0, 1); bw_put(&sps, 1, 1); bw_put(&sps, 1, 1); bw_put(&sps, 0, 1); // scaling list, AMP, SAO, PCM
+        bw_ue(&sps, 0); bw_ue(&sps, intel ? 2 : 3); bw_ue(&sps, 0); bw_ue(&sps, 3);  // CB 8..32/64, TB 4..32
+        bw_ue(&sps, intel ? 3 : 4); bw_ue(&sps, intel ? 3 : 4);                                  // max transform hierarchy depth inter/intra
+        bw_put(&sps, 0, 1); bw_put(&sps, 1, 1); bw_put(&sps, !intel, 1); bw_put(&sps, 0, 1); // scaling list, AMP, SAO, PCM
         bw_ue(&sps, 0); bw_put(&sps, 0, 1);                              // RPS in slice headers, no long-term refs
         bw_put(&sps, 0, 1); bw_put(&sps, 0, 1);                          // temporal MVP, strong intra smoothing
         bw_put(&sps, 0, 1); bw_put(&sps, 0, 1);                          // no VUI, no extension
@@ -647,8 +675,8 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
         bw_ue(&pps, 0); bw_ue(&pps, 0);
         bw_put(&pps, 0, 1); bw_put(&pps, 0, 1); bw_put(&pps, 0, 3);      // dependent slices, output flag, extra bits
         bw_put(&pps, 0, 1); bw_put(&pps, 0, 1);                          // sign data hiding, cabac init present
-        bw_ue(&pps, 0); bw_ue(&pps, 0); bw_se(&pps, 0);                  // num_ref_idx l0/l1 default-1, init_qp-26
-        bw_put(&pps, 0, 1); bw_put(&pps, 1, 1); bw_put(&pps, 1, 1);      // constrained intra, transform skip, cu_qp_delta
+        bw_ue(&pps, 0); bw_ue(&pps, 0); bw_se(&pps, intel ? 4 : 0);      // Intel PPS must match pic_init_qp=30 l0/l1 default-1, init_qp-26
+        bw_put(&pps, 0, 1); bw_put(&pps, !intel, 1); bw_put(&pps, 1, 1);   // constrained intra, transform skip, cu_qp_delta
         bw_ue(&pps, 0); bw_se(&pps, 0); bw_se(&pps, 0);                  // diff_cu_qp_delta_depth, cb/cr offsets
         bw_put(&pps, 0, 1); bw_put(&pps, 0, 1); bw_put(&pps, 0, 1);      // slice chroma offsets, weighted pred/bipred
         bw_put(&pps, 0, 1); bw_put(&pps, 0, 1); bw_put(&pps, 0, 1);      // transquant bypass, tiles, entropy sync
@@ -676,12 +704,12 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
     pic_p.coded_buf = engine->coded_buf;
     pic_p.collocated_ref_pic_index = 0xff;
     pic_p.pic_init_qp = 30;
-    pic_p.diff_cu_qp_delta_depth = 3;
+    pic_p.diff_cu_qp_delta_depth = intel ? 0 : 3;
     pic_p.nal_unit_type = is_idr ? 19 : 1;                            // IDR_W_RADL / TRAIL_R
     pic_p.pic_fields.bits.idr_pic_flag = is_idr;
     pic_p.pic_fields.bits.coding_type = is_idr ? 1 : 2;
     pic_p.pic_fields.bits.reference_pic_flag = 1;
-    pic_p.pic_fields.bits.transform_skip_enabled_flag = 1;
+    pic_p.pic_fields.bits.transform_skip_enabled_flag = !intel;
     pic_p.pic_fields.bits.cu_qp_delta_enabled_flag = 1;
     pic_p.pic_fields.bits.pps_loop_filter_across_slices_enabled_flag = 1;
     if (RT.vaCreateBuffer(engine->va_dpy, engine->enc_ctx, VAEncPictureParameterBufferType, sizeof(pic_p), 1, &pic_p, &b->pic) != VA_STATUS_SUCCESS)
@@ -689,7 +717,7 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
 
     VAEncSliceParameterBufferHEVC slice_p;
     memset(&slice_p, 0, sizeof(slice_p));
-    slice_p.num_ctu_in_slice = ((w + 63) / 64) * ((h + 63) / 64);
+    slice_p.num_ctu_in_slice = ((w + ctb - 1) / ctb) * ((h + ctb - 1) / ctb);
     slice_p.slice_type = is_idr ? 2 : 1;                              // I / P
     for (int i = 0; i < 15; i++) {
         slice_p.ref_pic_list0[i].picture_id = slice_p.ref_pic_list1[i].picture_id = VA_INVALID_ID;
@@ -698,8 +726,8 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
     if (!is_idr) slice_p.ref_pic_list0[0] = pic_p.reference_frames[0];
     slice_p.max_num_merge_cand = 5;
     slice_p.slice_fields.bits.last_slice_of_pic_flag = 1;
-    slice_p.slice_fields.bits.slice_sao_luma_flag = 1;
-    slice_p.slice_fields.bits.slice_sao_chroma_flag = 1;
+    slice_p.slice_fields.bits.slice_sao_luma_flag = !intel;
+    slice_p.slice_fields.bits.slice_sao_chroma_flag = !intel;
     slice_p.slice_fields.bits.collocated_from_l0_flag = !is_idr;
     if (RT.vaCreateBuffer(engine->va_dpy, engine->enc_ctx, VAEncSliceParameterBufferType, sizeof(slice_p), 1, &slice_p, &b->slice) != VA_STATUS_SUCCESS)
         return -1;
@@ -714,7 +742,7 @@ static int vaapi_hevc_params(VaapiEngine* engine, int is_idr, VASurfaceID curr_r
         bw_put(&sh, 0, 1);                                              // RPS coded here: one previous picture
         bw_ue(&sh, 1); bw_ue(&sh, 0); bw_ue(&sh, 0); bw_put(&sh, 1, 1); // negative 1, positive 0, delta-1 0, used
     }
-    bw_put(&sh, 1, 1); bw_put(&sh, 1, 1);                               // SAO luma, chroma
+    if (!intel) { bw_put(&sh, 1, 1); bw_put(&sh, 1, 1); }                 // SAO luma, chroma
     if (!is_idr) { bw_put(&sh, 0, 1); bw_ue(&sh, 0); }                  // num_ref_idx override, five_minus_max_merge
     bw_se(&sh, 0);                                                      // slice_qp_delta (the driver writes the real one)
     bw_put(&sh, 0, 1);                                                  // loop filter across slices
@@ -794,7 +822,10 @@ int vaapi_encode_frame(
     st = RT.vaRenderPicture(engine->va_dpy, engine->enc_ctx, render_b, render_n);
     if (st != VA_STATUS_SUCCESS) goto done;
     st = RT.vaEndPicture(engine->va_dpy, engine->enc_ctx);
-    if (st != VA_STATUS_SUCCESS) goto done;
+    if (st != VA_STATUS_SUCCESS) {
+        fprintf(stderr, "[vaapi] encode EndPicture: %s\n", RT.vaErrorStr(st));
+        goto done;
+    }
     st = RT.vaSyncSurface(engine->va_dpy, curr_recon);
     if (st != VA_STATUS_SUCCESS) goto done;
 
