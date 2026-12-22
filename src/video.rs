@@ -1504,6 +1504,7 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // sent/skipped are cumulative; window_* and max_* cover the interval since the last stats line.
     let (mut window_frames, mut window_skipped) = (0u64, 0u64);
     let mut send_interrupted=false;
+    let pace_enabled=std::env::var("UU_VIDEO_PACING").as_deref()!=Ok("0");
     'stream: loop {
         if reload.has_changed().unwrap_or(false) || reload_pending {
             reload_pending = false;
@@ -1657,7 +1658,9 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 // recognize idle repetitions without registering spurious new frame updates or watchdog stalls.
                 let extensions = [crate::rtp_metadata::capture_index(0), crate::rtp_metadata::is_new_frame(frame.is_new)];
                 let sent_before=track.revision();
-                let send = track.write_sample_at(frame.codec, &sample, frame.completed_at, &extensions);
+                let pace=crate::video_track::PaceConfig {cap_kbps:current.max_kbps().unwrap_or(30_000),
+                    fps:current.effective_fps(),enabled:pace_enabled};
+                let send = track.write_sample_paced(frame.codec, &sample, frame.completed_at, &extensions,Some(pace));
                 let send_started=Instant::now();
                 tokio::pin!(send);
                 loop {
@@ -1666,7 +1669,15 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                         _ = health.tick() => { if transport_closed(&pc) { return Ok(()); } },
                         changed = settings.changed(), if settings_open => {
                             if changed.is_err() { settings_open=false; }
-                            else if *settings.borrow()!=current { send_interrupted=true; continue 'stream; }
+                            else if *settings.borrow()!=current {
+                                // A rate-only change may arrive while a large frame is paced.
+                                // Finish this access unit before applying it; otherwise cancelling
+                                // the in-flight FU fragments would force another IDR/restart.
+                                // Source/codec/geometry changes must still interrupt immediately.
+                                if !rate_only_change(current,*settings.borrow()) {
+                                    send_interrupted=true; continue 'stream;
+                                }
+                            }
                         },
                     }
                 }

@@ -933,6 +933,8 @@ impl WebRtcSession {
             .map_err(|e| format!("Add video track failed: {}", e))?;
         let idr_on_feedback = idr_request.clone();
         let governor_settings = video_settings.clone();
+        let governor_track = video_track.clone();
+        let adaptive_network=std::env::var("UU_VIDEO_ADAPTIVE_NETWORK").as_deref()!=Ok("0");
         tokio::spawn(async move {
             let video_ssrc = sender.get_parameters().await.encodings.first().map_or(0, |e| e.ssrc);
             let mut feedback = [0u8; 1500];
@@ -964,11 +966,13 @@ impl WebRtcSession {
                             if log_now {
                                 log::info!("Video receiver report: ssrc={} last_sequence={} lost={} fraction_lost={} rtcp_rtt_ms={:?}",r.ssrc,r.last_sequence_number,r.total_lost,r.fraction_lost,rtt);
                             }
-                            // The viewer's own 自动清晰度 preset stays the ceiling; a real loss burst
-                            // or a swollen round trip is the only thing that lowers it.
+                            // The viewer preset stays the ceiling. RTCP plus live sender demand
+                            // can identify queue growth before severe loss; local pressure alone cannot.
                             let (ceiling,fps,nominal_fps)={let s=governor_settings.borrow();(s.ceiling_kbps(),s.effective_fps(),s.fps)};
                             let loss=f32::from(r.fraction_lost)*100./256.;
-                            let decision=governor.observe(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,std::time::Instant::now());
+                            let at=std::time::Instant::now();
+                            let pressure=governor_track.take_send_pressure(at).filter(|_|adaptive_network);
+                            let decision=governor.observe_with_pressure(loss,rtt,ceiling,fps,nominal_fps,&fps_adapt,at,pressure);
                             if decision.cap.is_some()||decision.fps.is_some() {
                                 if let Some(cap)=decision.cap {
                                     log::info!("Video bitrate cap {}k: loss={:.1}% nack={} rtcp_rtt_ms={:?}",cap,loss,feedback_counts.nack_packets,rtt);
@@ -978,8 +982,8 @@ impl WebRtcSession {
                                     Some(None)=>log::info!("Video frame rate released back to the viewer's setting"),
                                     None=>{},
                                 }
-                                // Restarts the encoder at the new values through the settings watch;
-                                // one write so a bitrate+frame step reopens the pipeline exactly once.
+                                // One update for bitrate+frame step; native Intel hot-applies rate-only
+                                // changes, other pipelines reopen once.
                                 governor_settings.send_modify(|value| {
                                     if let Some(cap)=decision.cap { value.net_kbps=Some(cap); }
                                     if let Some(fps)=decision.fps { value.net_fps=fps; }

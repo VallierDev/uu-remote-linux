@@ -29,23 +29,50 @@ point the RTT is seconds and the picture is already dead.
 
 `src/video_governor.rs` keeps the encoder's bitrate cap at or below what RTCP says the path carries.
 It reads the receiver reports the feedback task already parses and, when the cap changes, writes
-`VideoSettings.net_kbps`; the existing settings watch restarts the encoder through its normal
-`reader.restart` path (RTP timeline preserved, first frame is an IDR).
+`VideoSettings.net_kbps`; the existing settings watch applies the new values. The validated Intel
+native HEVC VBR path hot-updates rate-only changes; other encoders reopen (RTP timeline preserved,
+first frame is an IDR).
 
-- Signals: `fraction_lost >= 8%` or `rtcp_rtt_ms >= 300`. NACK counts are deliberately **not** a
+- Emergency signals: `fraction_lost >= 8%` or two RTT reports at or above max(300 ms, session minimum RTT + 250 ms). NACK counts are deliberately **not** a
   trigger: they arrive in bursts (hundreds within 100 ms on a clean path), so an instantaneous rate
   reads as congestion on a perfect link and makes the cap sawtooth (measured 0% loss, 18 ms RTT being
   halved).
 - Decrease: halve, floor 800 kbit/s, at most every 3 s. The rate that broke the path is remembered and
   recovery aims at 90% of it, so a path whose capacity is 3 Mbit/s does not retry 3.1 Mbit/s every
   twenty seconds.
-- Increase: +25% (at least 500 kbit/s) every 4 s, never above the aim. After 60 s without loss the aim
+- Legacy increase: +25% (at least 500 kbit/s) every 4 s, never above the aim. After 60 s without loss the aim
   is ignored once, which is the only way to discover that the path improved.
 - Ceiling: the viewer's own choice (`max_kbps`) stays the ceiling; when it is absent or unlimited, the
   ceiling is `AUTO_CEILING_KBPS` (8 Mbit/s) instead of the encoder default. The viewer therefore stays
-  in charge of 画质, and this only lowers it when the path actually loses packets.
-- Between the knee and the cliff (1-8% loss, 150-300 ms RTT) nothing changes, so a marginal path does
-  not flap the encoder.
+  in charge of 画质. The legacy safety net responds to clear loss or severe sustained RTT growth.
+- Modest loss alone does not cause a bitrate reduction; the additional evidence-based early
+  control below can intervene before the emergency threshold.
+
+### Early response and bounded RTP pacing
+
+Desktop sender telemetry measures completed video RTP payload plus approximate header bytes and
+the number of frames whose pre-send age is at least 80 ms. It excludes locked-desktop synthetic
+pictures and intentional sleep of the current frame. Only fresh windows of at least 250 ms and
+three completed frames qualify. This is **offered traffic**, not acknowledged receiver goodput:
+RTCP loss and RTT are still required to distinguish local encoder backlog from network trouble.
+
+- A rise of at least 80 ms above the session's minimum RTT, in three distinct fresh busy-sender
+  windows (sent rate >=65% of current cap, or >=2 aged frames and >=25% of the window),
+  permits a 15% reduction, no faster than the existing 3 s decrease gate. A further early cut
+  requires at least 25 ms of new RTT movement after the previous cut (or a return to the clean
+  RTT range). A flat propagation-delay step cannot repeatedly ratchet the cap down.
+- Recovery with live observations uses +10% (minimum 100 kbit/s) every 4 s after the existing
+  settle interval. The original loss/RTT emergency cut, floor, viewer ceiling, and optional FPS
+  ladder remain. `UU_VIDEO_ADAPTIVE_NETWORK=0` restores legacy decisions.
+- New live video RTP bursts exceeding both 16 KiB and twice the nominal frame budget are sent
+  in groups (at most 16 groups) at approximately twice the encoder cap, bounded by 80 ms
+  scheduled span. Small frames are sent immediately. Absolute deadlines avoid extra debt;
+  no RTP sequence number, media timestamp, marker, or UU header-extension semantics change.
+  This is burst smoothing, not a strict wire-rate limiter: retransmissions, audio, data channels
+  and oversized IDRs can still exceed the cap. `UU_VIDEO_PACING=0` restores immediate sending.
+- A rate-only settings update waits until the current access unit finishes before applying,
+  so paced fragments are not cancelled merely because the bitrate changed. Codec/source/geometry
+  changes and connection closure still interrupt immediately.
 
 Fields on the wire are untouched: `net_kbps` is local to the connection, never sent, and the viewer's
 own settings keep their meaning (`requested_kbps()` vs `max_kbps()`).
@@ -68,5 +95,6 @@ transport.
 The thresholds are constants at the top of `src/video_governor.rs`
 (`CONGESTION_LOSS_PERCENT`, `CLEAN_LOSS_PERCENT`, `DECREASE_AFTER`, `INCREASE_AFTER`, `PROBE_AFTER`,
 `FLOOR_KBPS`, `AUTO_CEILING_KBPS`). Raising the loss threshold means fewer encoder restarts and
-longer tolerance of jitter; lowering it reacts earlier at the cost of a visible hiccup (each change
-restarts the encoder, because the encoder cannot change its bitrate while running).
+longer tolerance of jitter; lowering it reacts earlier at the cost of more changes. Native Intel
+rate-only updates avoid restarting. Early-response thresholds additionally live in
+`video_governor.rs`; the bounded burst planner is in `video_track.rs`.

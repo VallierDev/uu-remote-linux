@@ -57,6 +57,25 @@ const RTT_CONFIRMATIONS: u8 = 2;
 /// A halved rate needs more than one clean report before climbing back, otherwise a decrease is
 /// followed straight by an increase and the cap seesaws across the point where the path broke.
 const RECOVERY_AFTER_DECREASE: Duration = Duration::from_secs(10);
+// A moderate RTT rise alone is not enough: require multiple reports and
+// demand/queue evidence measured in the live video sender, not raw NACK bursts.
+const EARLY_QUEUE_MS: f64 = 80.0;
+const EARLY_CONFIRMATIONS: u8 = 3;
+const EARLY_CUT_PERCENT: u32 = 15;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SendPressure {
+    pub sent_kbps: u32,
+    pub queued_frames: u32,
+    pub frames: u32,
+}
+impl SendPressure {
+    fn busy(self, cap: u32) -> bool {
+        self.frames >= 3 && (u64::from(self.sent_kbps)*100 >= u64::from(cap)*65
+            || (self.queued_frames>=2 && self.queued_frames.saturating_mul(4)>=self.frames))
+    }
+}
+
 
 #[derive(Default)]
 pub struct Governor {
@@ -70,6 +89,9 @@ pub struct Governor {
     applied: Option<Instant>,
     /// Reports in a row that asked for the knee.
     rtt_over: u8,
+    early_over: u8,
+    last_early_at: Option<Instant>,
+    last_early_cut_rtt: Option<f64>,
     /// When the cap was last cut, to hold off the recovery that would undo it.
     decreased_at: Option<Instant>,
     /// Rate that last broke the path and when: recovery aims below it, so a path whose capacity is
@@ -89,6 +111,13 @@ impl Governor {
     /// rates, `adapt` the frame-drop opt-in. Returns what the encoder must restart at.
     pub fn observe(&mut self, loss_percent: f32, rtt_ms: Option<f64>, ceiling_kbps: u32,
         current_fps: u32, ceiling_fps: u32, adapt: &FpsAdapt, now: Instant) -> Decision {
+        self.observe_with_pressure(loss_percent,rtt_ms,ceiling_kbps,current_fps,ceiling_fps,adapt,now,None)
+    }
+
+    /// Locally completed send rate is not receiver goodput. Treat it as evidence
+    /// of offered demand only and never lower the cap from local age/bytes alone.
+    pub(crate) fn observe_with_pressure(&mut self, loss_percent: f32, rtt_ms: Option<f64>, ceiling_kbps: u32,
+        current_fps: u32, ceiling_fps: u32, adapt: &FpsAdapt, now: Instant, pressure: Option<SendPressure>) -> Decision {
         // The current rate is measured against the viewer's ceiling itself: clamping the
         // ceiling up to the floor would leave the governor aiming at a rate the encoder never
         // had (a 500k custom stream capped below the floor looked like an applied 800k cap,
@@ -106,11 +135,35 @@ impl Governor {
         // round trip spike looks the same for a single report, so it has to hold across reports.
         let congested = loss_percent >= CONGESTION_LOSS_PERCENT
             || self.note_rtt(rtt_ms, CONGESTION_RTT_MS.max(base + CONGESTION_QUEUE_MS)) >= RTT_CONFIRMATIONS;
-        let clean = loss_percent < CLEAN_LOSS_PERCENT
+        let moderate_rtt=rtt_ms.is_some_and(|rtt|rtt.is_finite() && rtt>=base+EARLY_QUEUE_MS);
+        let early_signal=pressure.is_some_and(|p|p.busy(current)) && moderate_rtt;
+        if rtt_ms.is_some_and(|rtt|rtt.is_finite() && rtt<base+EARLY_QUEUE_MS) {
+            self.last_early_cut_rtt=None;
+        }
+        // A different propagation path can raise the session's minimum-based
+        // RTT without adding congestion. One cautious cut is acceptable; do
+        // not ratchet down on an unchanged plateau that did not respond.
+        let early_candidate=early_signal && rtt_ms.is_some_and(|rtt|
+            self.last_early_cut_rtt.is_none_or(|last|(rtt-last).abs()>=25.));
+        if early_candidate {
+            if self.last_early_at.is_none_or(|last|now.saturating_duration_since(last)>Duration::from_secs(4)) {
+                self.early_over=0;
+            }
+            self.early_over=self.early_over.saturating_add(1);
+            self.last_early_at=Some(now);
+        } else if pressure.is_some() || !moderate_rtt
+            || self.last_early_at.is_none_or(|last|now.saturating_duration_since(last)>Duration::from_secs(4)) {
+            self.early_over=0;
+        }
+        // Rapid RR packets may arrive between complete 250ms sender windows;
+        // missing windows never count as a new evidence point.
+        let clean = self.early_over==0 && !early_signal && loss_percent < CLEAN_LOSS_PERCENT
             && rtt_ms.is_none_or(|rtt| rtt < clean_rtt)
             && self.settled(now);
         if congested {
             self.rtt_over = 0;
+            self.early_over = 0;
+            self.last_early_cut_rtt=None;
             // Any congestion re-arms the bitrate probe: recovery must aim below the rate that
             // caused the queue, RTT-only bufferbloat included. Only an actual loss burst,
             // however, re-arms the frame-rate window: on a 0%-loss relay whose RTT oscillates
@@ -131,8 +184,23 @@ impl Governor {
             }
             return Decision::default();
         }
+        if early_candidate && self.early_over>=EARLY_CONFIRMATIONS && current>FLOOR_KBPS {
+            let target=(current*(100-EARLY_CUT_PERCENT)/100).max(FLOOR_KBPS);
+            if let Some(cap)=self.apply(target,current,DECREASE_AFTER,now) {
+                self.early_over=0;
+                self.last_early_cut_rtt=rtt_ms;
+                self.decreased_at=Some(now);
+                self.broken_at=Some((current,now));
+                log::info!("Video preemptive congestion reduction: {current}k -> {cap}k, rtt_ms={rtt_ms:?}, pressure={pressure:?}");
+                return Decision {cap:Some(cap),..Default::default()};
+            }
+        }
         if clean {
-            if let Some(cap) = self.apply((current + (current / 4).max(MIN_STEP_KBPS)).min(aim.max(current)),
+            // With live observations we can probe in smaller steps: hot-rate
+            // encoders avoid the old restart penalty, but the network still
+            // needs time to settle. Legacy/no-feedback behavior is preserved.
+            let step=if pressure.is_some() {(current/10).max(100)} else {(current/4).max(MIN_STEP_KBPS)};
+            if let Some(cap) = self.apply((current + step).min(aim.max(current)),
                 current, INCREASE_AFTER, now) {
                 return Decision { cap: Some(cap), ..Default::default() };
             }
@@ -206,6 +274,88 @@ mod tests {
 
     fn report(governor: &mut Governor, at: Instant, loss: f32, rtt: Option<f64>) -> Option<u32> {
         governor.observe(loss, rtt, 6_000, 60, 60, &FpsAdapt::default(), at).cap
+    }
+
+    fn pressure(kbps:u32,queued:u32,frames:u32)->Option<SendPressure> {
+        Some(SendPressure {sent_kbps:kbps,queued_frames:queued,frames})
+    }
+    fn live(g:&mut Governor,t:Instant,loss:f32,rtt:f64,p:Option<SendPressure>)->Option<u32> {
+        g.observe_with_pressure(loss,Some(rtt),6000,60,60,&FpsAdapt::default(),t,p).cap
+    }
+    #[test]
+    fn moderate_queue_is_cut_before_severe_loss_and_recovers_gently() {
+        let t=Instant::now(); let mut g=Governor::default();
+        assert_eq!(live(&mut g,t,0.,25.,pressure(4500,0,30)),None);
+        for i in 1..3 {
+            assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,135.,pressure(4500,4,30)),None);
+        }
+        assert_eq!(live(&mut g,t+Duration::from_secs(3),0.,135.,pressure(4500,4,30)),Some(5100));
+        assert_eq!(live(&mut g,t+Duration::from_secs(8),0.,28.,pressure(3900,0,30)),None);
+        assert_eq!(live(&mut g,t+Duration::from_secs(13),0.,28.,pressure(3900,0,30)),Some(5400));
+    }
+    #[test]
+    fn idle_long_rtt_and_local_queue_alone_do_not_trigger_early_cut() {
+        let t=Instant::now(); let mut g=Governor::default();
+        live(&mut g,t,0.,180.,pressure(4000,0,30));
+        for i in 1..6 {
+            assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,280.,pressure(200,0,15)),None);
+        }
+        for i in 6..10 {
+            assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,185.,pressure(5500,20,30)),None);
+        }
+        // A single spike with demand must not cut.
+        assert_eq!(live(&mut g,t+Duration::from_secs(10),0.,280.,pressure(5500,20,30)),None);
+        assert_eq!(live(&mut g,t+Duration::from_secs(11),0.,185.,pressure(5500,20,30)),None);
+        // Severe loss retains the original emergency behavior, independent of pressure.
+        assert_eq!(live(&mut g,t+Duration::from_secs(12),15.,185.,None),Some(3000));
+    }
+    #[test]
+    fn early_evidence_requires_distinct_fresh_windows_and_works_across_fast_rr() {
+        let t=Instant::now();let mut g=Governor::default();
+        live(&mut g,t,0.,25.,pressure(4500,0,30));
+        for i in 1..3 {
+            assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,115.,pressure(1000,12,30)),None);
+            assert_eq!(live(&mut g,t+Duration::from_millis(i*1000+100),0.,115.,None),None);
+        }
+        assert_eq!(live(&mut g,t+Duration::from_secs(3),0.,115.,None),None);
+        assert_eq!(live(&mut g,t+Duration::from_millis(3200),0.,115.,pressure(1000,12,30)),Some(5100));
+    }
+
+    #[test]
+    fn stable_route_rtt_step_does_not_ratchet_down_to_floor() {
+        let t=Instant::now();let mut g=Governor::default();
+        live(&mut g,t,0.,25.,pressure(4400,0,30));
+        for i in 1..3 { assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,130.,pressure(4400,0,30)),None); }
+        assert_eq!(live(&mut g,t+Duration::from_secs(3),0.,130.,pressure(4400,0,30)),Some(5100));
+        for i in 4..35 { assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,132.,pressure(4000,0,30)),None); }
+        // Fresh growth gets its own three evidence windows, not the old count.
+        for i in 35..37 { assert_eq!(live(&mut g,t+Duration::from_secs(i),0.,165.,pressure(4000,5,30)),None); }
+        assert_eq!(live(&mut g,t+Duration::from_secs(37),0.,165.,pressure(4000,5,30)),Some(4335));
+    }
+
+    #[test]
+    fn gradual_bottleneck_simulation_reduces_peak_queue_and_preserves_rate() {
+        // Synthetic fluid queue: 6M offered traffic, 5.7M bottleneck, 300ms
+        // finite queue, report once per second. Not a real link measurement.
+        fn trial(early:bool)->(u32,u32,u32) {
+            let t=Instant::now();let mut g=Governor::default();
+            let (mut cap,mut queue,mut peak,mut lost)=(6000u32,0u32,0u32,0u32);
+            live(&mut g,t,0.,25.,None);
+            for i in 1..=7 {
+                queue=queue.saturating_add(cap).saturating_sub(5700);
+                let overflow=queue.saturating_sub(1710);
+                lost+=overflow;queue=queue.min(1710);peak=peak.max(queue);
+                let loss=overflow as f32*100./cap as f32;
+                let p=if early {pressure(cap,0,30)} else {None};
+                if let Some(next)=live(&mut g,t+Duration::from_secs(i),loss,25.+f64::from(queue)*1000./5700.,p) {
+                    cap=next;
+                }
+            }
+            (cap,peak,lost)
+        }
+        let legacy=trial(false);let improved=trial(true);
+        eprintln!("simulated bottleneck: legacy cap/peak_queue/lost={legacy:?}, preemptive={improved:?}");
+        assert!(improved.0>legacy.0 && improved.1<legacy.1 && improved.2<legacy.2);
     }
 
     #[test]
