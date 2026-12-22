@@ -22,10 +22,10 @@ pub fn register_hevc(media: &mut webrtc::api::media_engine::MediaEngine) -> Resu
 pub(crate) struct PaceConfig { pub cap_kbps: u32, pub fps: u32, pub enabled: bool, pub span_ms: u32 }
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum LatencyMode { #[default] Safe, Balanced, Fast }
+enum LatencyMode { #[default] Safe, Balanced, Fast, Ultra }
 impl LatencyMode {
-    fn span_ms(self)->u32 {match self {Self::Safe=>80,Self::Balanced=>40,Self::Fast=>20}}
-    fn playout_max_ms(self)->u16 {match self {Self::Safe=>40_950,Self::Balanced=>80,Self::Fast=>30}}
+    fn span_ms(self)->u32 {match self {Self::Safe=>80,Self::Balanced=>40,Self::Fast|Self::Ultra=>20}}
+    fn playout_max_ms(self)->u16 {match self {Self::Safe=>40_950,Self::Balanced=>80,Self::Fast=>30,Self::Ultra=>10}}
 }
 #[derive(Debug,Default)]
 struct LatencyControl {
@@ -34,12 +34,32 @@ struct LatencyControl {
     fast:u8,
     balanced:u8,
     ever_limited:bool,
+    ultra_since:Option<Instant>,
+    ultra_reports:u8,
+    ultra_blocked_until:Option<Instant>,
+    poor_render:u8,
 }
 impl LatencyControl {
     fn expire(&mut self, now:Instant) {
         if self.last.is_none_or(|last|now.saturating_duration_since(last)>Duration::from_secs(6)) {
             self.mode=LatencyMode::Safe;
             self.fast=0;self.balanced=0;self.last=None;
+            self.ultra_since=None;self.ultra_reports=0;self.poor_render=0;
+        }
+    }
+    fn leave_ultra(&mut self, now:Instant, hold:Duration) {
+        if self.mode==LatencyMode::Ultra {self.mode=LatencyMode::Fast;}
+        self.ultra_since=None;self.ultra_reports=0;self.poor_render=0;
+        self.ultra_blocked_until=Some(now+hold);
+    }
+    fn observe_render(&mut self, now:Instant, received:f64, rendered:f64) {
+        if self.mode!=LatencyMode::Ultra || !received.is_finite() || !rendered.is_finite() || received<8. || rendered<0. {
+            self.poor_render=0;return;
+        }
+        let poor=rendered<received*0.75 && received-rendered>=3.;
+        self.poor_render=if poor {self.poor_render.saturating_add(1)}else{0};
+        if self.poor_render>=2 || (poor && rendered<received*0.5) {
+            self.leave_ultra(now,Duration::from_secs(120));
         }
     }
     fn observe(&mut self, now:Instant, loss:f32, rtt:Option<f64>, pressure:Option<crate::video_governor::SendPressure>) {
@@ -47,7 +67,11 @@ impl LatencyControl {
         // Deterioration must act immediately, even if two RR blocks arrive together.
         let queue=pressure.is_some_and(|p|p.frames>=3 && p.queued_frames>=2
             && p.queued_frames.saturating_mul(4)>=p.frames);
+        if self.mode==LatencyMode::Ultra && (loss>=0.5 || rtt.is_some_and(|rtt|rtt>60.) || queue) {
+            self.leave_ultra(now,Duration::from_secs(10));
+        }
         if loss>=3. || rtt.is_some_and(|rtt|rtt>180.) || (queue && rtt.is_some_and(|rtt|rtt>80.)) {
+            self.leave_ultra(now,Duration::from_secs(10));
             self.mode=LatencyMode::Safe;
             self.fast=0;self.balanced=0;
             self.last=Some(now);
@@ -67,8 +91,20 @@ impl LatencyControl {
         self.last=Some(now);
         self.fast=if good {self.fast.saturating_add(1)}else{0};
         self.balanced=if moderate {self.balanced.saturating_add(1)}else{0};
-        if self.fast>=3 {self.mode=LatencyMode::Fast;}
+        if self.fast>=3 && self.mode!=LatencyMode::Ultra {self.mode=LatencyMode::Fast;}
         else if self.balanced>=3 && self.mode==LatencyMode::Safe {self.mode=LatencyMode::Balanced;}
+        // Keep the verified 30ms Fast mode as fallback. Only try a 10ms
+        // maximum after a stricter sustained zero-loss, very-low-RTT period.
+        let ultra_good=loss==0. && rtt<=35. && !queue
+            && self.ultra_blocked_until.is_none_or(|until|now>=until);
+        if ultra_good {
+            let since=*self.ultra_since.get_or_insert(now);
+            self.ultra_reports=self.ultra_reports.saturating_add(1);
+            if self.mode==LatencyMode::Fast && self.ultra_reports>=5
+                && now.saturating_duration_since(since)>=Duration::from_secs(2) {
+                self.mode=LatencyMode::Ultra;
+            }
+        } else {self.ultra_since=None;self.ultra_reports=0;}
         self.ever_limited|=self.mode!=LatencyMode::Safe;
     }
 }
@@ -129,6 +165,8 @@ pub struct VideoTrack {
     low_latency_enabled:bool,
     playout_enabled:bool,
     negotiated_playout:AtomicBool,
+    last_interaction:std::sync::Mutex<Option<Instant>>,
+    interactive_enabled:bool,
 }
 impl VideoTrack {
     pub fn new() -> Self {
@@ -140,7 +178,8 @@ impl VideoTrack {
             latency:std::sync::Mutex::new(LatencyControl::default()),
             low_latency_enabled:std::env::var("UU_VIDEO_LOW_LATENCY").as_deref()!=Ok("0"),
             playout_enabled:std::env::var("UU_VIDEO_PLAYOUT_DELAY").as_deref()!=Ok("0"),
-            negotiated_playout:AtomicBool::new(false), h264: track(VideoCodec::H264), h265: track(VideoCodec::H265), has_h264: AtomicBool::new(false),
+            negotiated_playout:AtomicBool::new(false), last_interaction:std::sync::Mutex::new(None),
+            interactive_enabled:std::env::var("UU_VIDEO_INTERACTIVE_FPS").as_deref()!=Ok("0"), h264: track(VideoCodec::H264), h265: track(VideoCodec::H265), has_h264: AtomicBool::new(false),
             has_h265: AtomicBool::new(false), timeline: Mutex::new(Timeline { sequence: rand::random(), timestamp: rand::random(), origin: None, h264: Default::default() }) }
     }
     pub fn supports(&self, codec: VideoCodec) -> bool {
@@ -171,6 +210,30 @@ impl VideoTrack {
             log::info!("Video latency profile: {:?} -> {:?}, pace_max_ms={}, playout_max_ms={}, rtt_ms={rtt:?}, loss={loss:.1}%",
                 old,control.mode,control.mode.span_ms(),control.mode.playout_max_ms());
         }
+    }
+    pub(crate) fn note_interaction(&self,at:Instant) {
+        // Only the timestamp of authorized input is kept; never its contents.
+        if self.interactive_enabled {
+            *self.last_interaction.lock().unwrap_or_else(|e|e.into_inner())=Some(at);
+        }
+    }
+    pub(crate) fn interactive_fast(&self,at:Instant)->bool {
+        if !self.interactive_enabled || !self.low_latency_enabled {return false;}
+        let recent=self.last_interaction.lock().unwrap_or_else(|e|e.into_inner())
+            .is_some_and(|last|at.saturating_duration_since(last)<=Duration::from_millis(650));
+        if !recent {return false;}
+        let mut state=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        state.expire(at);
+        matches!(state.mode,LatencyMode::Fast|LatencyMode::Ultra)
+    }
+    pub(crate) fn observe_viewer_render(&self,nums:&[(String,f64)],at:Instant) {
+        if !self.low_latency_enabled || !self.playout_enabled || !self.negotiated_playout.load(Ordering::Acquire) {return;}
+        let get=|key:&str| nums.iter().find(|(k,_)|k==key).map(|(_,v)|*v);
+        let (Some(received),Some(rendered))=(get("stats.avg_received_fps"),get("stats.avg_render_fps")) else {return;};
+        let mut control=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        let old=control.mode;
+        control.observe_render(at,received,rendered);
+        if old!=control.mode {log::info!("Video latency profile: {:?} -> {:?} (viewer render guard received_fps={received} render_fps={rendered})",old,control.mode);}
     }
     pub(crate) fn latency_profile(&self,at:Instant)->LatencyProfile {
         if !self.low_latency_enabled {return LatencyProfile{span_ms:80,playout_max_ms:None};}
@@ -261,6 +324,7 @@ impl TrackLocal for VideoTrack {
     async fn unbind(&self, context: &TrackLocalContext) -> Result<()> {
         self.negotiated_playout.store(false,Ordering::Release);
         *self.latency.lock().unwrap_or_else(|e|e.into_inner())=LatencyControl::default();
+        *self.last_interaction.lock().unwrap_or_else(|e|e.into_inner())=None;
         if self.has_h264.swap(false, Ordering::AcqRel) { self.h264.unbind(context).await?; }
         if self.has_h265.swap(false, Ordering::AcqRel) { self.h265.unbind(context).await?; }
         Ok(())
@@ -388,6 +452,9 @@ mod tests {
         let profile=track.latency_profile(Instant::now());
         assert_eq!(profile.span_ms,20);
         assert_eq!(profile.playout_max_ms,if hevc{Some(30)}else{None});
+        for i in 3..5 {track.observe_latency(t+Duration::from_secs(i),0.,Some(15.),None);}
+        let ultra=track.latency_profile(t+Duration::from_secs(4));
+        assert_eq!(ultra.playout_max_ms,if hevc{Some(10)}else{None});
         if hevc {
             let mut nal=vec![0,0,1,38,1];
             nal.extend(std::iter::repeat_n(0x55,64*1024));
@@ -423,6 +490,11 @@ mod tests {
                 eprintln!("RTP burst pacing={enabled} cap_ms={span_ms}: packets={} send_ms={send_ms} arrival_span_ms={} peak_packets_per_10ms={}",
                     arrivals.len(),span.as_millis(),bins.values().max().unwrap());
             }
+            // Ultra request is carried in the same negotiated extension with max=1 (10ms).
+            track.write_sample_paced(VideoCodec::H265,&Sample{data:bytes::Bytes::from_static(&[0,0,1,38,1,0x55]),..Default::default()},
+                Instant::now(),&[crate::rtp_metadata::playout_delay(ultra.playout_max_ms.unwrap())],None).await.unwrap();
+            let (packet,_)=tokio::time::timeout(Duration::from_secs(3),packets_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(packet.header.get_extension(playout_id.unwrap()).as_deref(),Some(&[0,0,1][..]));
             // The lock stream uses an independent picture and explicitly clears the old tight deadline.
             let reset_extension=track.locked_playout_reset().unwrap();
             track.write_sample_at(VideoCodec::H265,&Sample{data:bytes::Bytes::from_static(&[0,0,1,38,1,0x55]),..Default::default()},
@@ -464,6 +536,25 @@ mod tests {
         c.expire(t+Duration::from_secs(15));
         assert_eq!(c.mode,LatencyMode::Safe);
         assert!(c.ever_limited);
+    }
+    #[test]
+    fn ultra_needs_sustained_zero_loss_and_render_guard_can_relax_it() {
+        let t=Instant::now();let mut c=LatencyControl::default();
+        for i in 0..4 {c.observe(t+Duration::from_secs(i),0.,Some(20.),None);}
+        assert_eq!(c.mode,LatencyMode::Fast);
+        c.observe(t+Duration::from_secs(4),0.,Some(20.),None);
+        assert_eq!(c.mode,LatencyMode::Ultra);
+        assert_eq!(c.mode.playout_max_ms(),10);
+        c.observe_render(t+Duration::from_secs(5),20.,12.);
+        assert_eq!(c.mode,LatencyMode::Ultra);
+        c.observe_render(t+Duration::from_secs(6),20.,12.);
+        assert_eq!(c.mode,LatencyMode::Fast);
+        for i in 7..20 {c.observe(t+Duration::from_secs(i),0.,Some(20.),None);}
+        assert_eq!(c.mode,LatencyMode::Fast);
+        for i in 127..133 {c.observe(t+Duration::from_secs(i),0.,Some(20.),None);}
+        assert_eq!(c.mode,LatencyMode::Ultra);
+        c.observe(t+Duration::from_secs(133),0.,Some(70.),None);
+        assert_eq!(c.mode,LatencyMode::Fast);
     }
     #[test]
     fn latency_policy_does_not_force_low_playout_on_long_or_queued_paths() {

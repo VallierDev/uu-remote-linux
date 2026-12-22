@@ -710,7 +710,7 @@ fn rate_only_change(before: VideoSettings, after: VideoSettings) -> bool {
 
 /// Each reader has its own mailbox. A failed native reader deactivates it before
 /// FFmpeg fallback, and the fallback starts with the newest accepted settings.
-pub(crate) struct HotRateControl(std::sync::Mutex<HotRateState>);
+pub(crate) struct HotRateControl(std::sync::Mutex<HotRateState>,Option<std::sync::Weak<crate::video_track::VideoTrack>>);
 struct HotRateState {
     active: bool,
     latest: VideoSettings,
@@ -719,7 +719,25 @@ struct HotRateState {
 }
 impl HotRateControl {
     fn new(settings: VideoSettings) -> Self {
-        Self(std::sync::Mutex::new(HotRateState {active:false, latest:settings, target:settings, pending:None}))
+        Self(std::sync::Mutex::new(HotRateState {active:false, latest:settings, target:settings, pending:None}),None)
+    }
+    fn with_track(settings:VideoSettings,track:&Arc<crate::video_track::VideoTrack>)->Self {
+        let mut control=Self::new(settings);
+        control.1=Some(Arc::downgrade(track));control
+    }
+    pub(crate) fn interaction_fps(&self, nominal:u32, at:Instant)->u32 {
+        let state=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        let settings=state.latest;
+        if !state.active || !(30..60).contains(&nominal)
+            || settings.effective_fps()!=nominal
+            || settings.net_fps.is_some_and(|fps|fps<settings.fps)
+            || settings.net_kbps.is_some_and(|cap|cap<settings.ceiling_kbps())
+            || settings.max_kbps().unwrap_or(0)<2000 {
+            return nominal;
+        }
+        drop(state);
+        if self.1.as_ref().and_then(|track|track.upgrade()).is_some_and(|track|track.interactive_fast(at)) {60}
+        else {nominal}
     }
     pub(crate) fn activate(&self) { self.0.lock().unwrap_or_else(|e|e.into_inner()).active=true; }
     pub(crate) fn deactivate(&self) { self.0.lock().unwrap_or_else(|e|e.into_inner()).active=false; }
@@ -1372,7 +1390,10 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
     let sequence=Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (selection, settings)=probe_plan()?;
     let idr=Arc::new(AtomicBool::new(false));
-    let hot=Arc::new(HotRateControl::new(settings));
+    // Synthetic probe only: no real input event is sent to the desktop.
+    let interaction_at=std::env::var("UU_PROBE_INTERACTION_AT").ok().and_then(|v|v.parse::<u64>().ok()).filter(|n|*n>0);
+    let probe_track=interaction_at.map(|_|Arc::new(crate::video_track::VideoTrack::new()));
+    let hot=Arc::new(if let Some(track)=&probe_track {HotRateControl::with_track(settings,track)} else {HotRateControl::new(settings)});
     let _reader=EncoderTask::spawn(read_encoder(size,display,portal,tx,settings,sequence,idr.clone(),Arc::new(Semaphore::new(4)),selection,Some(hot.clone())));
     let mut count=0;
     let mut bytes=0;
@@ -1397,6 +1418,14 @@ pub async fn probe(size:(u32,u32),display:String,portal:Option<Arc<crate::portal
             if frame.is_new { new_frames+=1; }
             if is_independent_frame_for(&frame.data, frame.codec) { keyframes+=1; }
             if force_at==Some(count) { idr.store(true, std::sync::atomic::Ordering::Release); }
+            if interaction_at==Some(count) {
+                if let Some(track)=&probe_track {
+                    let now=Instant::now();let start=now-Duration::from_secs(2);
+                    for i in 0..3 {track.observe_latency(start+Duration::from_secs(i),0.,Some(15.),None);}
+                    track.note_interaction(now);
+                    println!("Requested synthetic interaction burst at frame {count}");
+                }
+            }
             if let Some((at,kbps,fps))=hot_at.filter(|(at,_,_)|*at==count) {
                 let mut next=settings; next.net_kbps=Some(kbps); next.net_fps=Some(fps);
                 if !hot.submit(next) { return Err("Native hot rate update not available".into()); }
@@ -1483,8 +1512,9 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
         let sequence = sequence.clone();
         let idr = idr.clone();
         let budget = budget.clone();
+        let interactive_track=track.clone();
         move |size: (u32, u32), selection: crate::video_select::Selection, settings: VideoSettings| {
-            let control=Arc::new(HotRateControl::new(settings));
+            let control=Arc::new(HotRateControl::with_track(settings,&interactive_track));
             *hot_slot.lock().unwrap_or_else(|e|e.into_inner())=Some(control.clone());
             read_encoder(size, display.clone(), portal.clone(), latest.clone(), settings, sequence.clone(), idr.clone(), budget.clone(), selection,Some(control))
         }
@@ -1740,6 +1770,30 @@ mod tests {
         assert!(!control.submit(next));
     }
 
+    #[test]
+    fn interaction_boost_is_short_scoped_and_never_overrides_congestion() {
+        let t=Instant::now();
+        let track=std::sync::Arc::new(crate::video_track::VideoTrack::new());
+        let base=VideoSettings {fps:30,quality:crate::capture_setting::QUALITY_GENERAL,..Default::default()};
+        let control=super::HotRateControl::with_track(base,&track);
+        control.activate();
+        for i in 0..3 {track.observe_latency(t+Duration::from_secs(i),0.,Some(15.),None);}
+        let now=t+Duration::from_secs(2);
+        assert_eq!(control.interaction_fps(30,now),30);
+        track.note_interaction(now);
+        assert_eq!(control.interaction_fps(30,now),60);
+        assert_eq!(control.interaction_fps(30,now+Duration::from_millis(651)),30);
+        track.note_interaction(now+Duration::from_secs(1));
+        let low=VideoSettings {net_kbps:Some(1500),..base};
+        assert!(control.submit(low));
+        assert_eq!(control.interaction_fps(30,now+Duration::from_secs(1)),30);
+        let low_fps=VideoSettings {net_fps:Some(15),..base};
+        assert!(control.submit(low_fps));
+        assert_eq!(control.interaction_fps(15,now+Duration::from_secs(1)),15);
+        assert!(control.submit(base));
+        track.observe_latency(now+Duration::from_secs(1),5.,Some(15.),None);
+        assert_eq!(control.interaction_fps(30,now+Duration::from_secs(1)),30);
+    }
     #[test]
     fn hot_rate_mailbox_keeps_latest_for_fallback() {
         let initial=super::VideoSettings {quality:crate::capture_setting::QUALITY_GENERAL, fps:30,..Default::default()};

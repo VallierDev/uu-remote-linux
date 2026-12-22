@@ -1875,6 +1875,7 @@ impl WebRtcSession {
                 }
 
 
+                let latency_track=peer_video_track.clone();
                 d.on_message(Box::new(move |msg: DataChannelMessage| {
                     // Keep the whole state: a cached screen waiting for a closed Portal is not ready for input.
                     let (screen, desktop_ready) = portal_desktop.as_ref().map_or_else(|| (channel_role.screen_or(&screen), true), |desktop| {
@@ -1885,6 +1886,7 @@ impl WebRtcSession {
                     let channel_name = lbl.clone();
                     let input_worker = inp.clone();
                     let message_input_session=channel_role.input();
+                    let message_latency_track=latency_track.clone();
                     let message_role=channel_role.clone();
                     let message_microphone = channel_microphone.clone();
                     let terminal_worker = terminal_conn.clone();
@@ -2268,14 +2270,21 @@ impl WebRtcSession {
                                                     ControlInput::TextInput {text} => (session.clone(), input_worker.clone(), text.clone()),
                                                     _ => unreachable!(),
                                                 };
+                                                let interactive_track=message_latency_track.clone();
                                                 let _ = tokio::task::spawn_blocking(move || {
                                                     session.with_input(|| {
-                                                        if crate::wayland::input_ready() { input.text_input(&text); }
+                                                        if crate::wayland::input_ready() {
+                                                            interactive_track.note_interaction(std::time::Instant::now());
+                                                            input.text_input(&text);
+                                                        }
                                                     });
                                                 }).await;
                                             } else {
                                                 session.with_input(|| {
                                                     if !crate::wayland::input_ready() {return;}
+                                                    if !matches!(&event,ControlInput::GamepadConnect{..}|ControlInput::GamepadDisconnect{..}|ControlInput::GamepadUpdate{..}) {
+                                                        message_latency_track.note_interaction(std::time::Instant::now());
+                                                    }
                                                     match &event {
                                                         ControlInput::MouseAbsolute {x,y} => input_worker.mouse_absolute_normalized(*x,*y,crate::wayland::input_size(if live_x11 {crate::capture::x11_last_size().unwrap_or(input_size)} else {input_size})),
                                                         ControlInput::MouseRelative {dx,dy} => input_worker.mouse_relative(*dx,*dy),
@@ -2339,6 +2348,7 @@ impl WebRtcSession {
                                     log::debug!("STREAMER channel JSON received");
                                     if let Some(event)=val.get("connection_period_stats_event") {
                                         let nums=crate::viewer_metrics::collect(event);
+                                        message_latency_track.observe_viewer_render(&nums,std::time::Instant::now());
                                         if nums.is_empty(){
                                             static SHAPE:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
                                             if SHAPE.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<3 {

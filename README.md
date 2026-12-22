@@ -470,7 +470,8 @@ systemctl --user restart uuremote-native.service
 | `UU_VIDEO_ADAPTIVE_NETWORK=0` | 默认结合 RTCP 延迟上升、已完成视频发送速率和编码帧排队情况做温和提前降档；设 0 恢复旧版仅 RTCP 的拥塞策略 |
 | `UU_VIDEO_PACING=0` | 默认平滑发送超过普通帧预算的大 RTP 包组，健康/一般/弱网络计划跨度上限分别为 20/40/80 ms，小帧不额外等待；设 0 关闭 |
 | `UU_VIDEO_LOW_LATENCY=0` | 默认根据连续 RTCP 报告调整 RTP 平滑发送跨度与协商后的播放延迟目标；设 0 恢复固定 80 ms 上限及不发送播放延迟扩展 |
-| `UU_VIDEO_PLAYOUT_DELAY=0` | 单独禁止协商和发送 WebRTC 播放延迟扩展，保留自适应发送跨度。默认仅在客户端协商支持且反馈稳定后请求 0–30 ms（健康）或 0–80 ms（一般）的播放延迟范围；反馈恶化/过期恢复不限最大延迟的策略，客户端最终行为为尽力而为 |
+| `UU_VIDEO_PLAYOUT_DELAY=0` | 单独禁止协商和发送 WebRTC 播放延迟扩展，保留自适应发送跨度。稳定的健康/一般网络请求 0–30/0–80 ms；持续零丢包且低 RTT 可进一步试探 0–10 ms，网络恶化或客户端渲染帧率下降则回退。客户端最终行为为尽力而为 |
+| `UU_VIDEO_INTERACTIVE_FPS=0` | 禁止交互加速。默认仅在已验证的 Intel 旧款 iHD 原生 X11 HEVC/VBR 1080p 级以内路径、健康网络、未被拥塞降档且码率上限至少 2 Mbps、标称帧率为 30–59 时，在授权输入后约 650 ms 内有屏幕更新时临时提高采集编码至 60 fps；保持原码率上限、不主动插入关键帧，不增加静止重复帧，之后自动恢复。 |
 | `UU_PORTAL_APP_ID=uu-remote-linux` | 通过 Portal Registry 注册调用方 app_id（默认不注册，app_id 为空）。用于在 KDE 给这个 app_id 永久授权，锁屏冷连接时不再弹授权框；改变后需在本机重新授权一次（#266，实验性） |
 | `UU_FFMPEG_ROOT` | 使用指定目录下的 FFmpeg |
 | `UU_AUDIO=0` | 关闭声音转发；`UU_AUDIO_SOURCE` 指定 PulseAudio 采集源 |

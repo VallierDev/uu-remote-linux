@@ -271,6 +271,13 @@ fn random_keepalive(seed: &mut u32) -> Duration {
     Duration::from_millis(50 + u64::from(*seed % 16))
 }
 
+// Advance from the actual capture start, not from encode completion plus
+// another interval. A slow capture can consume an entire frame budget; do not
+// add a second budget or catch up with a burst of queued frames.
+fn next_capture_tick(start:Instant, interval:Duration, completed:Instant)->Instant {
+    (start+interval).max(completed)
+}
+
 // X11 native Intel HEVC: use actual output cadence for idle RC while preserving
 // the viewer's nominal FPS/cap. Bound GOP by wall time rather than frame count.
 struct DesktopActivity {
@@ -324,6 +331,13 @@ impl DesktopActivity {
 #[cfg(test)]
 mod desktop_activity_tests {
     use super::*;
+    #[test]
+    fn capture_budget_does_not_wait_twice_after_slow_encode() {
+        let t=Instant::now();
+        let interval=Duration::from_millis(16);
+        assert_eq!(next_capture_tick(t,interval,t+Duration::from_millis(8)),t+interval);
+        assert_eq!(next_capture_tick(t,interval,t+Duration::from_millis(20)),t+Duration::from_millis(20));
+    }
     #[test]
     fn idle_observed_cadence_and_bounded_keyframes() {
         let start = Instant::now();
@@ -913,6 +927,16 @@ fn run_vaapi(
     let _withdraw=hot.map(Withdraw);
     let mut hot_active=false;
     let mut frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(config.fps));
+    // Keep the 30fps and 60fps sequences in the same negotiated HEVC level
+    // on this legacy Intel path; larger sources need an explicit codec negotiation.
+    let interactive_eligible=intel_adaptive
+        && u64::from(width.div_ceil(16)*16)*u64::from(height.div_ceil(16)*16)<=1920*1088;
+    let mut nominal=(config.fps,config.gop,config.target_bps,config.max_bps,config.buffer_bits);
+    let mut active_fps=config.fps;
+    let desired_fps=|nominal:u32,now:Instant,has_damage:bool| {
+        if interactive_eligible && has_damage {hot.map_or(nominal,|control|control.interaction_fps(nominal,now))}
+        else {nominal}
+    };
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.subsec_nanos())
@@ -932,17 +956,25 @@ fn run_vaapi(
             return Ok(());
         }
 
-        if let Some(next)=hot.and_then(|control| control.take()) {
-            let (fps,gop,target,max,buffer)=crate::video::native_vaapi_rate(&next);
+        let pending=hot.and_then(|control|control.take());
+        if let Some(next)=pending {nominal=crate::video::native_vaapi_rate(&next);}
+        let now=Instant::now();
+        let fps=desired_fps(nominal.0,now,dirty || active_fps>nominal.0);
+        if pending.is_some() || fps!=active_fps {
+            let (base_fps,base_gop,target,max,buffer)=nominal;
             frame_interval=Duration::from_nanos(1_000_000_000/u64::from(fps));
             keepalive=random_keepalive(&mut seed).max(frame_interval);
-            next_tick=Instant::now();
-            let gop = if let Some(activity) = activity.as_mut() {
-                activity.set_nominal(fps, Instant::now());
-                gop * 3
-            } else { gop };
-            let ret=unsafe { vaapi_update_rate(engine.0,fps,gop,target,max,buffer) };
-            if ret!=0 { return Err(format!("Native VAAPI hot rate update failed ({ret})")); }
+            next_tick=now;
+            let gop=if let Some(activity)=activity.as_mut() {
+                activity.set_nominal(fps,now);
+                (u64::from(base_gop)*3*u64::from(fps)/u64::from(base_fps)) as u32
+            } else {base_gop};
+            let ret=unsafe {vaapi_update_rate(engine.0,fps,gop,target,max,buffer)};
+            if ret!=0 {return Err(format!("Native VAAPI hot rate update failed ({ret})"));}
+            if fps!=active_fps && (fps>base_fps || active_fps>base_fps) {
+                log::info!("Native VAAPI interactive cadence: {active_fps} -> {fps} fps, nominal={base_fps}, cap={}k",max/1000);
+            }
+            active_fps=fps;
             log::info!("Native VAAPI hot rate update: target={}k max={}k buffer={}k fps={} GOP={gop}",
                 target/1000,max/1000,buffer/1000,fps);
         }
@@ -959,6 +991,9 @@ fn run_vaapi(
         }
 
         let now = Instant::now();
+        // Damage can wake this wait just as input arrives; apply the fast
+        // cadence before checking the previous 30fps deadline.
+        if desired_fps(nominal.0,now,dirty || active_fps>nominal.0)!=active_fps {continue;}
         if dirty && now < next_tick {
             continue;
         }
@@ -973,6 +1008,7 @@ fn run_vaapi(
             return Ok(());
         }
 
+        let capture_started=Instant::now();
         dirty |= vaapi_wait(&dri3, &mut capture, Duration::ZERO)?;
         let state = *locked.borrow();
         if state != last_locked {
@@ -1048,12 +1084,7 @@ fn run_vaapi(
 
         let now = Instant::now();
         if dirty {
-            let next = next_tick + frame_interval;
-            next_tick = if next > now {
-                next
-            } else {
-                now + frame_interval
-            };
+            next_tick=next_capture_tick(capture_started,frame_interval,now);
             dirty = false;
         }
         last_send = now;

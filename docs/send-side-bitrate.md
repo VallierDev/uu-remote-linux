@@ -76,14 +76,26 @@ RTCP loss and RTT are still required to distinguish local encoder backlog from n
   Severe loss, RTT >180 ms, or high local queue with elevated RTT restores safe mode;
   feedback silence >6 s also restores safe mode. Mild single RTT spikes have hysteresis.
   The official viewer offered the standard `playout-delay` RTP extension. When negotiated
-  and a measured low-latency mode has been reached, send a 0–30 ms (healthy) or 0–80 ms
-  (moderate) playout-delay request; send min 0/max 40950 ms to relax the maximum on
+  and a measured low-latency mode has been reached, send a 0–30 ms (healthy), 0–80 ms
+  (moderate), or a guarded trial of 0–10 ms after five distinct zero-loss, RTT <=35 ms,
+  uncongested reports over at least two seconds. A rise above 60 ms, loss >=0.5%, or
+  persistent local queue exits the 10 ms trial; retry is held off for 10 s. If numeric
+  viewer telemetry shows substantial render-versus-received FPS loss, the trial is
+  held off for two minutes. Send min 0/max 40950 ms to relax the maximum on
   fallback or while sending the synthetic locked-desktop picture. No extension is sent to an
   unsupported viewer or before sufficient evidence.
   The [WebRTC playout-delay specification](https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md)
   describes best-effort receiver behavior, not a guaranteed end-to-end delay.
   `UU_VIDEO_LOW_LATENCY=0` restores fixed 80 ms pacing and no playout extension;
   `UU_VIDEO_PLAYOUT_DELAY=0` disables the latter only.
+- On validated legacy Intel native X11 HEVC up to 1080p-class, input already authorized
+  for the desktop refreshes a timestamp (no input values are retained). Healthy 30–59 fps
+  sessions with cap >=2 Mbps and no congestion cap/FPS reduction may encode new damage
+  at up to 60 fps for 650 ms after input, then restore nominal cadence. Rate changes
+  use the native hot update, not a new encoder, and leave the bitrate ceiling unchanged.
+  The on-wire viewer settings remain nominal; actual output is variable-rate. No extra
+  unchanged frames are generated. Capture pacing now counts from the actual capture start rather
+  than waiting another frame budget after a slow encode. `UU_VIDEO_INTERACTIVE_FPS=0` disables interaction boosting.
 - A rate-only settings update waits until the current access unit finishes before applying,
   so paced fragments are not cancelled merely because the bitrate changed. Codec/source/geometry
   changes and connection closure still interrupt immediately.
