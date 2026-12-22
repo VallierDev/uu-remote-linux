@@ -778,8 +778,16 @@ impl WebRtcSession {
             crate::rtp_metadata::register_playout_delay(&mut m)
                 .map_err(|e|format!("Register video playout-delay failed: {e}"))?;
         }
+        let twcc_enabled=desktop && std::env::var("UU_VIDEO_TWCC").as_deref()!=Ok("0");
+        let twcc_control=twcc_enabled && std::env::var("UU_VIDEO_TWCC_CONTROL").as_deref()!=Ok("0");
+        let twcc_feedback=crate::twcc::Feedback::new();
+        let mut registry=webrtc::interceptor::registry::Registry::new();
+        if twcc_enabled {
+            // Bind before the NACK responder so retransmissions also get a new transport sequence.
+            registry.add(Box::new(crate::twcc::SenderBuilder(twcc_feedback.clone())));
+        }
         let registry = webrtc::api::interceptor_registry::register_default_interceptors(
-            webrtc::interceptor::registry::Registry::new(), &mut m,
+            registry, &mut m,
         ).map_err(|e| format!("Register RTP/RTCP interceptors failed: {}", e))?;
         let mut se = webrtc::api::setting_engine::SettingEngine::default();
         #[cfg(test)]
@@ -940,6 +948,7 @@ impl WebRtcSession {
         let governor_settings = video_settings.clone();
         let governor_track = video_track.clone();
         let adaptive_network=std::env::var("UU_VIDEO_ADAPTIVE_NETWORK").as_deref()!=Ok("0");
+        let mut twcc_samples=twcc_feedback.subscribe();
         tokio::spawn(async move {
             let video_ssrc = sender.get_parameters().await.encodings.first().map_or(0, |e| e.ssrc);
             let mut feedback = [0u8; 1500];
@@ -949,7 +958,34 @@ impl WebRtcSession {
             let fps_adapt = crate::video_governor::FpsAdapt {
                 enabled: std::env::var("UU_VIDEO_FPS_ADAPT").map(|v| v.trim() == "1").unwrap_or(false),
             };
-            while let Ok((packets, _)) = sender.read(&mut feedback).await {
+            let mut twcc_windows=0u64;
+            loop {
+                let packets=tokio::select! {
+                    read=sender.read(&mut feedback)=>match read {Ok((packets,_))=>packets,Err(_)=>break},
+                    changed=twcc_samples.changed(),if twcc_enabled=>{
+                        if changed.is_err() {break;}
+                        let sample=*twcc_samples.borrow_and_update();
+                        if let Some(sample)=sample {
+                            twcc_windows+=1;
+                            if twcc_windows==1 || twcc_windows%20==0 {
+                                log::info!("TWCC video feedback: windows={twcc_windows} matched={} queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={} missing_percent={:.1}",
+                                    sample.matched,sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps,sample.missing_percent);
+                            }
+                            if twcc_control && adaptive_network {
+                                let now=std::time::Instant::now();
+                                governor_track.observe_twcc_signal(sample,now);
+                                let ceiling=governor_settings.borrow().ceiling_kbps();
+                                if let Some(cap)=governor.observe_twcc(sample,ceiling,now) {
+                                    log::info!("Video bitrate cap {cap}k: TWCC queue_ms={:.1} growth_ms={:.1} sent_kbps={} acked_kbps={}",
+                                        sample.queue_ms,sample.growth_ms,sample.sent_kbps,sample.acked_kbps);
+                                    governor_track.note_twcc_congestion(now);
+                                    governor_settings.send_modify(|s|s.net_kbps=Some(cap));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
                 for packet in packets {
                     feedback_counts.observe(packet.as_any());
                     if packet.as_any().is::<webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()

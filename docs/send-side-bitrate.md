@@ -100,7 +100,34 @@ RTCP loss and RTT are still required to distinguish local encoder backlog from n
   so paced fragments are not cancelled merely because the bitrate changed. Codec/source/geometry
   changes and connection closure still interrupt immediately.
 
-Fields on the wire are untouched: `net_kbps` is local to the connection, never sent, and the viewer's
+### Transport-wide feedback supplement
+
+The official viewer offers the transport-wide congestion-control extension. Add a per-peer
+sender interceptor before the NACK responder, with one shared transport sequence across
+negotiated audio/video, including retransmissions. The existing receiver interceptor is
+unchanged. We retain a bounded history (16,384 short records, at most eight seconds) of
+transport sequence, local send time, size and video/audio kind only, not media contents.
+Peers without a usable negotiated one-byte extension ID keep the original RTP path.
+
+Decode the [TWCC feedback format](https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01)
+with wrapped transport sequences and reference timestamps, status chunks, negative receive
+deltas, missing/overlapping feedback ranges and duplicate reports. Compare lower-quintile
+arrival-minus-send time over >=250ms matched windows with a rolling 30s low baseline.
+This reports **relative queue growth** and approximate delivered video rate, not absolute
+one-way latency, final packet loss, or a full Google congestion-control algorithm.
+
+Two consecutive windows carrying >=65% of the current video cap and a relative queue >=35ms
+growing >=5ms permit a 10% early reduction through the same bounded governor. Existing emergency
+RTCP loss/RTT response and viewer ceiling remain authoritative. No lower rate is inferred from
+an idle sender or missing packets alone. Recovery waits for the queue to settle. The latency
+controller holds a conservative mode briefly after a TWCC-driven reduction. Fresh TWCC with
+small queue/delay variation and <1% missing statuses can ignore **one** moderate isolated
+RTT spike (<151ms); repeated elevated RTT, severe RTT, local backlog, loss and stale feedback
+still revert immediately according to the existing policy. Toggle `UU_VIDEO_TWCC=0`
+to disable outgoing marking and analysis; `UU_VIDEO_TWCC_CONTROL=0` retains observation only,
+and `UU_VIDEO_ADAPTIVE_NETWORK=0` disables the additional control.
+
+Capture-setting fields on the wire are untouched: `net_kbps` is local to the connection, never sent, and the viewer's
 own settings keep their meaning (`requested_kbps()` vs `max_kbps()`).
 
 ## Verification

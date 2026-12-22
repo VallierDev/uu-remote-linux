@@ -92,6 +92,9 @@ pub struct Governor {
     early_over: u8,
     last_early_at: Option<Instant>,
     last_early_cut_rtt: Option<f64>,
+    twcc_over:u8,
+    twcc_last:Option<Instant>,
+    twcc_hold_until:Option<Instant>,
     /// When the cap was last cut, to hold off the recovery that would undo it.
     decreased_at: Option<Instant>,
     /// Rate that last broke the path and when: recovery aims below it, so a path whose capacity is
@@ -106,6 +109,29 @@ pub struct Governor {
 }
 
 impl Governor {
+    /// Two fresh, growing transport-feedback queue windows under meaningful
+    /// offered video load permit a small preemptive cut. Do not estimate
+    /// available bandwidth from an idle sender, and never use TWCC missing
+    /// statuses alone as a severe-loss trigger.
+    pub(crate) fn observe_twcc(&mut self,sample:crate::twcc::Sample,ceiling:u32,now:Instant)->Option<u32> {
+        if now.saturating_duration_since(sample.at)>Duration::from_millis(1500)
+            || self.twcc_last.is_some_and(|at|sample.at<=at) {return None;}
+        if self.twcc_last.is_none_or(|at|sample.at.saturating_duration_since(at)>Duration::from_secs(2)) {self.twcc_over=0;}
+        self.twcc_last=Some(sample.at);
+        let current=self.effective(ceiling);
+        let demand=u64::from(sample.sent_kbps)*100>=u64::from(current)*65;
+        let growing=sample.matched>=12 && demand && sample.queue_ms>=35. && sample.growth_ms>=5.;
+        self.twcc_over=if growing {self.twcc_over.saturating_add(1)}else{0};
+        if self.twcc_over<2 {return None;}
+        self.twcc_hold_until=Some(now+Duration::from_secs(3));
+        if current<=FLOOR_KBPS {return None;}
+        let target=(current*90/100).max(FLOOR_KBPS);
+        if let Some(cap)=self.apply(target,current,DECREASE_AFTER,now) {
+            self.twcc_over=0;self.decreased_at=Some(now);self.broken_at=Some((current,now));
+            return Some(cap);
+        }
+        None
+    }
     /// One RTCP receiver report: `loss_percent` is its fraction lost in percent, `ceiling_kbps`
     /// the viewer's ceiling, `current_fps`/`ceiling_fps` the running and viewer-nominal frame
     /// rates, `adapt` the frame-drop opt-in. Returns what the encoder must restart at.
@@ -157,7 +183,8 @@ impl Governor {
         }
         // Rapid RR packets may arrive between complete 250ms sender windows;
         // missing windows never count as a new evidence point.
-        let clean = self.early_over==0 && !early_signal && loss_percent < CLEAN_LOSS_PERCENT
+        let clean = self.early_over==0 && !early_signal
+            && self.twcc_hold_until.is_none_or(|until|now>=until) && loss_percent < CLEAN_LOSS_PERCENT
             && rtt_ms.is_none_or(|rtt| rtt < clean_rtt)
             && self.settled(now);
         if congested {
@@ -333,6 +360,22 @@ mod tests {
         assert_eq!(live(&mut g,t+Duration::from_secs(37),0.,165.,pressure(4000,5,30)),Some(4335));
     }
 
+    #[test]
+    fn twcc_requires_growing_queue_and_offered_demand_before_small_cut() {
+        let t=Instant::now();let mut g=Governor::default();
+        let sample=|at,queue,growth,sent|crate::twcc::Sample{at,queue_ms:queue,growth_ms:growth,
+            sent_kbps:sent,acked_kbps:sent,missing_percent:0.,matched:25};
+        // Low-rate static desktop and a stationary path delay don't imply congestion.
+        assert_eq!(g.observe_twcc(sample(t,60.,20.,200),6000,t),None);
+        assert_eq!(g.observe_twcc(sample(t+Duration::from_secs(1),80.,0.,4500),6000,t+Duration::from_secs(1)),None);
+        let t2=t+Duration::from_secs(2);
+        assert_eq!(g.observe_twcc(sample(t2,40.,10.,4500),6000,t2),None);
+        assert_eq!(g.observe_twcc(sample(t2,40.,10.,4500),6000,t2),None); // duplicate
+        let t3=t+Duration::from_secs(3);
+        assert_eq!(g.observe_twcc(sample(t3,55.,15.,4500),6000,t3),Some(5400));
+        assert_eq!(g.effective(6000),5400);
+        assert_eq!(g.observe_twcc(sample(t3,80.,15.,4500),6000,t3+Duration::from_secs(5)),None); // stale
+    }
     #[test]
     fn gradual_bottleneck_simulation_reduces_peak_queue_and_preserves_rate() {
         // Synthetic fluid queue: 6M offered traffic, 5.7M bottleneck, 300ms

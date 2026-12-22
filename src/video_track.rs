@@ -38,6 +38,9 @@ struct LatencyControl {
     ultra_reports:u8,
     ultra_blocked_until:Option<Instant>,
     poor_render:u8,
+    twcc_hold_until:Option<Instant>,
+    twcc_clean_until:Option<Instant>,
+    twcc_rtt_spikes:u8,
 }
 impl LatencyControl {
     fn expire(&mut self, now:Instant) {
@@ -45,6 +48,7 @@ impl LatencyControl {
             self.mode=LatencyMode::Safe;
             self.fast=0;self.balanced=0;self.last=None;
             self.ultra_since=None;self.ultra_reports=0;self.poor_render=0;
+            self.twcc_clean_until=None;self.twcc_rtt_spikes=0;
         }
     }
     fn leave_ultra(&mut self, now:Instant, hold:Duration) {
@@ -67,7 +71,15 @@ impl LatencyControl {
         // Deterioration must act immediately, even if two RR blocks arrive together.
         let queue=pressure.is_some_and(|p|p.frames>=3 && p.queued_frames>=2
             && p.queued_frames.saturating_mul(4)>=p.frames);
-        if self.mode==LatencyMode::Ultra && (loss>=0.5 || rtt.is_some_and(|rtt|rtt>60.) || queue) {
+        // A fresh, clean *video arrival* window can reject one isolated
+        // RTT spike on a relay. Never override loss, sender backlog, severe
+        // RTT, or a second elevated report; stale feedback restores old behavior.
+        let elevated=rtt.is_some_and(|v|v>60. && v<=150.) && loss<0.5 && !queue;
+        if elevated {self.twcc_rtt_spikes=self.twcc_rtt_spikes.saturating_add(1);}
+        else {self.twcc_rtt_spikes=0;}
+        let isolated_spike=elevated && self.twcc_rtt_spikes==1
+            && self.twcc_clean_until.is_some_and(|until|now<=until);
+        if self.mode==LatencyMode::Ultra && (loss>=0.5 || (rtt.is_some_and(|rtt|rtt>60.) && !isolated_spike) || queue) {
             self.leave_ultra(now,Duration::from_secs(10));
         }
         if loss>=3. || rtt.is_some_and(|rtt|rtt>180.) || (queue && rtt.is_some_and(|rtt|rtt>80.)) {
@@ -82,13 +94,17 @@ impl LatencyControl {
         let moderate=loss<3. && rtt<=150. && !queue;
         // Promotion requires separate, fresh reports. A modest RTT spike
         // between 80 and 120 ms does not instantly demote a healthy stream.
-        if self.mode==LatencyMode::Fast && (loss>=1. || rtt>120. || queue) {
+        if self.mode==LatencyMode::Fast && (loss>=1. || (rtt>120. && !isolated_spike) || queue) {
             self.mode=if moderate {LatencyMode::Balanced}else{LatencyMode::Safe};
             self.fast=0;
         }
         if self.mode==LatencyMode::Balanced && !moderate {self.mode=LatencyMode::Safe;self.balanced=0;}
         if self.last.is_some_and(|last|now.saturating_duration_since(last)<Duration::from_millis(250)) {return;}
         self.last=Some(now);
+        if self.twcc_hold_until.is_some_and(|until|now<until) {
+            self.fast=0;self.balanced=0;
+            return;
+        }
         self.fast=if good {self.fast.saturating_add(1)}else{0};
         self.balanced=if moderate {self.balanced.saturating_add(1)}else{0};
         if self.fast>=3 && self.mode!=LatencyMode::Ultra {self.mode=LatencyMode::Fast;}
@@ -210,6 +226,24 @@ impl VideoTrack {
             log::info!("Video latency profile: {:?} -> {:?}, pace_max_ms={}, playout_max_ms={}, rtt_ms={rtt:?}, loss={loss:.1}%",
                 old,control.mode,control.mode.span_ms(),control.mode.playout_max_ms());
         }
+    }
+    pub(crate) fn observe_twcc_signal(&self,sample:crate::twcc::Sample,at:Instant) {
+        if !self.low_latency_enabled {return;}
+        let mut control=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        let clean=sample.matched>=12 && sample.queue_ms<=15. && sample.growth_ms.abs()<=5.
+            && sample.missing_percent<1. && at.saturating_duration_since(sample.at)<=Duration::from_millis(500);
+        control.twcc_clean_until=clean.then_some(sample.at+Duration::from_millis(800));
+    }
+    pub(crate) fn note_twcc_congestion(&self,at:Instant) {
+        if !self.low_latency_enabled {return;}
+        let mut control=self.latency.lock().unwrap_or_else(|e|e.into_inner());
+        let old=control.mode;
+        control.leave_ultra(at,Duration::from_secs(10));
+        if control.mode==LatencyMode::Fast {control.mode=LatencyMode::Balanced;}
+        control.fast=0;control.balanced=0;
+        control.twcc_hold_until=Some(at+Duration::from_secs(3));
+        control.twcc_clean_until=None;
+        if old!=control.mode {log::info!("Video latency profile: {:?} -> {:?} (TWCC queue growth)",old,control.mode);}
     }
     pub(crate) fn note_interaction(&self,at:Instant) {
         // Only the timestamp of authorized input is kept; never its contents.
@@ -555,6 +589,22 @@ mod tests {
         assert_eq!(c.mode,LatencyMode::Ultra);
         c.observe(t+Duration::from_secs(133),0.,Some(70.),None);
         assert_eq!(c.mode,LatencyMode::Fast);
+    }
+    #[test]
+    fn twcc_clean_window_holds_one_transient_rtt_spike_not_two() {
+        let t=Instant::now();let mut c=LatencyControl::default();
+        for i in 0..5 {c.observe(t+Duration::from_secs(i),0.,Some(20.),None);}
+        assert_eq!(c.mode,LatencyMode::Ultra);
+        let at=t+Duration::from_millis(4500);
+        c.twcc_clean_until=Some(at+Duration::from_millis(800));
+        c.observe(at,0.,Some(135.),None);
+        assert_eq!(c.mode,LatencyMode::Ultra);
+        c.observe(at+Duration::from_millis(200),0.,Some(135.),None);
+        assert_eq!(c.mode,LatencyMode::Balanced);
+        // A fresh TWCC signal must never mask actual reported loss or severe RTT.
+        c.mode=LatencyMode::Ultra;c.twcc_clean_until=Some(at+Duration::from_secs(2));
+        c.observe(at+Duration::from_secs(1),3.,Some(20.),None);
+        assert_eq!(c.mode,LatencyMode::Safe);
     }
     #[test]
     fn latency_policy_does_not_force_low_playout_on_long_or_queued_paths() {
