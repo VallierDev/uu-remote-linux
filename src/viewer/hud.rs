@@ -166,7 +166,7 @@ pub fn stats_layer(font: Option<&FontVec>, lines: &[String], scale: f32) -> Laye
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Command {
-    Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), OneToOne(bool), Volume(u8),
+    Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), FollowLocalResize, OneToOne(bool), Volume(u8),
     AutoLock(bool), HostMute(bool), GrabKeys(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
 }
 /// What the menu shows as selected. The host does not report remote settings back; quality, frame

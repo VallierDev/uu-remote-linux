@@ -1,7 +1,7 @@
 use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
-pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool,
+pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
@@ -36,10 +36,19 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
-    pub fn set_mac(&mut self,mac:bool){self.mac=mac;}
+    pub fn set_mac(&mut self,mac:bool){
+        self.mac=mac;
+        if mac && self.follow_quality_pending {
+            self.follow_quality_pending=false;
+            if !self.chrome.state.follow_remote && self.chrome.state.quality!=4 {
+                self.chrome.state.quality=4;
+                hud::save_prefs(&self.chrome.state);
+            }
+        } else if !mac { self.follow_quality_pending=false; }
+    }
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
         let tab=hud::tab_rect(self.chrome.font.as_ref(),self.canvas.window().size(),self.chrome.scale);
@@ -86,6 +95,19 @@ impl Window {
             if !consumed {forward.push(event);}
         }
         let result=translate_actions(forward,input,viewport,&mut self.focused,&mut self.files);
+        let size=self.canvas.window().size();
+        if size.0>0 && size.1>0 {
+            if size!=self.last_window_size {
+                self.last_window_size=size;
+                // While the remote resolution follows this window, wait for the resize to settle
+                // (interactive drags change the window size every few frames) and send the final
+                // size once; `run` also deduplicates the resulting field list.
+                self.resize_pending_at=if self.chrome.state.follow_remote { None } else { Some(std::time::Instant::now()) };
+            } else if self.resize_pending_at.is_some_and(|t| t.elapsed()>=std::time::Duration::from_millis(150)) {
+                self.resize_pending_at=None;
+                self.chrome.commands.push(hud::Command::FollowLocalResize);
+            }
+        }
         // A compositor resize (tiling, maximize) leaves the surface without a buffer of the new size
         // until the next frame; a static remote desktop sends none, so repaint the last frame now.
         if redraw {if let Some(frame)=self.last_frame.take(){
@@ -160,9 +182,20 @@ impl Window {
     fn command(&mut self,command:hud::Command){
         let st=&mut self.chrome.state;
         match command {
-            hud::Command::Quality(q)=>{st.quality=q;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
+            hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
             hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
-            hud::Command::FollowRemote(b)=>st.follow_remote=b, hud::Command::Volume(v)=>st.volume=v,
+            hud::Command::FollowRemote(b)=>{
+                st.follow_remote=b;
+                self.resize_pending_at=None;
+                // Official Mac hosts require 原画 to keep the requested resolution; reflect the
+                // effective quality in the HUD and saved prefs instead of overriding only on wire.
+                // Before platform detection, defer the override so a later explicit quality choice
+                // made while loading is not overwritten; `set_mac` applies it in command order.
+                if b { self.follow_quality_pending=false; }
+                else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
+                else { self.follow_quality_pending=true; }
+            }, hud::Command::FollowLocalResize=>{},
+            hud::Command::Volume(v)=>st.volume=v,
             hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
             hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
             hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
@@ -412,6 +445,40 @@ impl FrameSink for Window {
         self.draw(frame)
     }
 }
+fn log_follow_local_request(ww:u32, hh:u32, fields:&[(u32,u64)]) {
+    // Field numbers only: field 4 carries the remote screen id.
+    let numbers:Vec<u32>=fields.iter().map(|(field,_)| *field).collect();
+    log::info!("Viewer follow-local request: window={}x{} fields={:?}", ww, hh, numbers);
+}
+fn follow_local_fields(mac:bool, quality:u64, screens:Option<&super::rtc::ScreenSources>, ww:u32, hh:u32)->Vec<(u32,u64)> {
+    let (w,h)=(u64::from(ww&!1),u64::from(hh&!1));
+    let mut fields=if mac {
+        // Official Mac hosts require a screen id and a size they advertise (logical + pixel):
+        if let Some((screen_id,r))=screens.and_then(|s|super::rtc::select_resolution(s,w,h)) {
+            let (pw,ph)=if r.pixel_width>0 && r.pixel_height>0 {(r.pixel_width,r.pixel_height)} else {(r.width,r.height)};
+            let mut f=vec![(5,u64::from(r.width)),(6,u64::from(r.height)),(10,4),(16,u64::from(pw)),(17,u64::from(ph))];
+            if screen_id!=0 { f.push((4,u64::from(screen_id))); }
+            f
+        } else { vec![(5,w),(6,h),(10,2),(16,w),(17,h)] }
+    } else {
+        // Other hosts keep accepting the window size directly. In particular the project's X11
+        // host advertises only the resized desktop after a mode change, so selecting from that
+        // shrinking inventory would prevent the window from ever growing back. Still name the
+        // advertised current screen: without field 4 a live Wayland host interprets screen 0
+        // and a plain resize would switch back to a replugged connector 0.
+        let mut f=vec![(5,w),(6,h),(10,2),(16,w),(17,h)];
+        if let Some(id)=screens.and_then(|src|u32::try_from(src.current_id).ok()
+            .filter(|id|src.screens.iter().any(|s|s.id==*id))) {
+            f.push((4,u64::from(id)));
+        }
+        f
+    };
+    if mac {
+        // 原画 keeps the requested resolution; 自动/HD caps the Mac stream back to 1080p/1440p.
+        fields.push((2,quality));
+    }
+    fields
+}
 pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super::desktop::Decoder,view_only:bool,device:&str)->Result<(),String>{
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
@@ -443,6 +510,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
         Some(super::native_gamepad::NativeGamepad::new(&window._sdl,session.peer.rumble.clone())?)
     }else{None};
     let mut command_open=true;let mut requested=false;let mut type_requested=false;let mut restored=false;
+    let mut last_follow_local:Option<Vec<(u32,u64)>>=None;
     let mut type_job:Option<TypeJob>=None;
     let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
     let mut audio=super::audio::Playback::new(&window._sdl,session.peer.audio.clone());
@@ -530,13 +598,35 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if !restored && session.peer.ready(super::rtc::ReadyPolicy::EchoOnly,false) {restored=true;window.restore_remote_settings();}
                 for command in window.take_commands() {
                     seq+=1;
+                    let mut follow_local_to_cache:Option<Vec<(u32,u64)>>=None;
                     let control=match command {
-                        hud::Command::Quality(q)=>Some(super::wire::capture_setting(seq,&[(2,q)])),
+                        // A quality change can override (or be overridden by) the Mac follow-local
+                        // quality preset; do not suppress a later Match-this-window resend.
+                        hud::Command::Quality(q)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(2,q)]))},
                         hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&[(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))])),
                         hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&[(7,u64::from(c))])),
-                        hud::Command::FollowRemote(true)=>Some(super::wire::capture_setting(seq,&[(10,3)])),
-                        hud::Command::FollowRemote(false)=>{let (w,h)=window.window_size();let (w,h)=(u64::from(w&!1),u64::from(h&!1));
-                            Some(super::wire::capture_setting(seq,&[(5,w),(6,h),(16,w),(17,h)]))},
+                        hud::Command::FollowRemote(true)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(10,3)]))},
+                        // An explicit click always resends: the host might have rejected the
+                        // previous RPC (e.g. no active output) or the user changed quality since.
+                        hud::Command::FollowRemote(false)=>{
+                            let (ww,hh)=window.window_size();
+                            let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
+                            log_follow_local_request(ww,hh,&fields);
+                            follow_local_to_cache=Some(fields.clone());
+                            Some(super::wire::capture_setting(seq,&fields))
+                        },
+                        // Resize-triggered updates are debounced and deduplicated.
+                        hud::Command::FollowLocalResize=>{
+                            let (ww,hh)=window.window_size();
+                            let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
+                            if last_follow_local.as_ref()==Some(&fields) { None } else {
+                                log_follow_local_request(ww,hh,&fields);
+                                follow_local_to_cache=Some(fields.clone());
+                                Some(super::wire::capture_setting(seq,&fields))
+                            }
+                        },
                         // 远程结束后自动锁屏: SimpleAction 19, value 2 = on, 1 = off.
                         hud::Command::AutoLock(on)=>Some(super::wire::simple_action(seq,19,Some(if on {2} else {1}))),
                         // 静音运行: on = SimpleAction 14 then 18, off = 16 (src/system_actions.rs).
@@ -548,7 +638,14 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Disconnect=>return Ok(()),
                         _=>None,
                     };
-                    if let Some(data)=control { if let Err(e)=session.peer.send_control(data).await {log::warn!("Viewer control command not sent: {e}");} }
+                    if let Some(data)=control {
+                        match session.peer.send_control(data).await {
+                            // Cache only a sent request: a CONTROL-not-open failure before setup
+                            // must not suppress a later Match-this-window click.
+                            Ok(())=>{ if let Some(fields)=follow_local_to_cache { last_follow_local=Some(fields); } },
+                            Err(e)=>{ log::warn!("Viewer control command not sent: {e}"); }
+                        }
+                    }
                 }
                 window.poll_clipboard();
                 requested|=std::mem::take(&mut window.files);
@@ -1081,5 +1178,37 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             let _=std::fs::remove_dir_all(&dir);
             std::env::remove_var("UU_CONFIG");
         }
+    }
+}
+
+
+#[cfg(test)] mod follow_local_tests {
+    use super::*;
+    fn screen_sources()->super::super::rtc::ScreenSources {
+        use super::super::rtc::{RectInfo,ScreenInfo,ScreenSources};
+        let rect=RectInfo{left:0,top:0,width:1600,height:900,pixel_width:0,pixel_height:0};
+        let other=RectInfo{left:0,top:0,width:1280,height:720,pixel_width:2560,pixel_height:1440};
+        ScreenSources{current_id:7,screens:vec![ScreenInfo{id:7,fps:60,video_track_index:0,resolutions:vec![rect,other],..Default::default()}]}
+    }
+    #[test]
+    fn mac_uses_advertised_logical_and_pixel_size_and_requested_quality() {
+        let src=screen_sources();
+        // Window 1280x720 selects the exact advertised size; missing pixel fields fall back to logical.
+        let mac=follow_local_fields(true,4,Some(&src),1280,720);
+        assert_eq!(mac,vec![(5,1280),(6,720),(10,4),(16,2560),(17,1440),(4,7),(2,4)]);
+        // A selected entry without pixel width/height uses its logical size for fields 16/17.
+        let fallback=follow_local_fields(true,4,Some(&src),1696,1200);
+        assert_eq!(fallback,vec![(5,1600),(6,900),(10,4),(16,1600),(17,900),(4,7),(2,4)]);
+        // No inventory: keep the old raw request plus the effective Mac quality.
+        let none=follow_local_fields(true,4,None,1696,1200);
+        assert_eq!(none,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(2,4)]);
+    }
+    #[test]
+    fn non_mac_hosts_keep_direct_window_size_requests() {
+        let src=screen_sources();
+        let f=follow_local_fields(false,5,Some(&src),1696,1200);
+        assert_eq!(f,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(4,7)]);
+        let none=follow_local_fields(false,5,None,1696,1200);
+        assert_eq!(none,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200)]);
     }
 }
