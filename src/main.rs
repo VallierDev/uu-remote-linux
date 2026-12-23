@@ -40,6 +40,7 @@ mod video_governor;
 mod video_select;
 mod video_track;
 mod twcc;
+mod media_probe;
 mod locked_video;
 #[cfg(test)]
 mod test_network;

@@ -1336,7 +1336,11 @@ pub(crate) fn probe_plan() -> Result<(crate::video_select::Selection, VideoSetti
         None=>crate::capture_setting::QUALITY_AUTO,
         Some(v)=>v.parse::<u64>().ok().filter(|q|(1..=5).contains(q)).ok_or("UU_PROBE_QUALITY must be 1-5")?,
     };
-    let mut settings=VideoSettings {fps,quality,..VideoSettings::default()};
+    // Explicit profile for synthetic hardware tests; never changes a live peer.
+    let quality_profile=if std::env::var("UU_PROBE_QUALITY_PROFILE").as_deref()==Ok("windows") {
+        crate::capture_setting::QualityProfile::Windows
+    } else { crate::capture_setting::QualityProfile::Legacy };
+    let mut settings=VideoSettings {fps,quality,quality_profile,..VideoSettings::default()};
     let selection = crate::video_select::selection();
     let chroma = if std::env::var("UU_PROBE_CHROMA").as_deref()==Ok("444") { crate::capture_setting::CHROMA_444 } else { crate::capture_setting::CHROMA_420 };
     settings.codec = match crate::video_select::codec_force(selection.codec_pref) {

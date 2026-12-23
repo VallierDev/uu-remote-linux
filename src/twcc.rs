@@ -140,12 +140,12 @@ impl DelayTrend {
 
 struct Inner {
     epoch:Instant,next:u64,sent:VecDeque<Sent>,last_covered:Option<u64>,last_ref:Option<i64>,
-    window:Window,baseline:VecDeque<(Instant,i64)>,previous:Option<(Instant,i64)>,trend:DelayTrend,
+    window:Window,baseline:VecDeque<(Instant,i64)>,previous:Option<(Instant,i64)>,trend:DelayTrend,probe:crate::media_probe::Tracker,
 }
 impl Inner {
     fn new(now:Instant)->Self {
         Self{epoch:now,next:0,sent:VecDeque::new(),last_covered:None,last_ref:None,
-            window:Window::default(),baseline:VecDeque::new(),previous:None,trend:DelayTrend::default()}
+            window:Window::default(),baseline:VecDeque::new(),previous:None,trend:DelayTrend::default(),probe:Default::default()}
     }
     fn record(&mut self,now:Instant,bytes:u32,video:bool)->u64 {
         let seq=self.next;self.next+=1;
@@ -186,6 +186,7 @@ impl Inner {
             if self.last_covered.is_some_and(|v|seq<=v) {continue;}
             if let Some(p)=self.sent.get((seq-first) as usize).copied().filter(|p|p.seq==seq && p.valid) {
                 self.window.add(p,status,reference*64_000);
+                self.probe.status(seq,match status {Received::At(offset)=>Some(reference*64_000+offset),_=>None});
             }
         }
         self.last_covered=Some(end);
@@ -278,9 +279,22 @@ pub(crate) struct Feedback {
     repair:Mutex<RepairBudget>,
     samples:tokio::sync::watch::Sender<Option<Sample>>,
 }
+impl std::fmt::Debug for Feedback {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("TwccFeedback")}
+}
 impl Feedback {
     pub fn new()->Arc<Self> {Arc::new(Self{state:Mutex::new(Inner::new(Instant::now())),repair:Mutex::new(RepairBudget::default()),samples:tokio::sync::watch::channel(None).0})}
     pub fn subscribe(&self)->tokio::sync::watch::Receiver<Option<Sample>> {self.samples.subscribe()}
+    pub(crate) fn request_probe(&self,r:crate::media_probe::Request)->bool {
+        self.state.lock().unwrap_or_else(|e|e.into_inner()).probe.request(r)
+    }
+    pub(crate) fn begin_probe(&self,at:Instant,cap:u32,sequence:u16,timestamp:u32,sizes:&[usize],span_ms:u32)->Option<crate::media_probe::Pacing> {
+        self.state.lock().unwrap_or_else(|e|e.into_inner()).probe.begin(at,cap,sequence,timestamp,sizes,span_ms)
+    }
+    pub(crate) fn seal_probe(&self) {self.state.lock().unwrap_or_else(|e|e.into_inner()).probe.seal();}
+    pub(crate) fn take_probe_result(&self,at:Instant)->Option<crate::media_probe::Result> {
+        self.state.lock().unwrap_or_else(|e|e.into_inner()).probe.take(at)
+    }
     pub fn arm_repair_budget(&self,cap_kbps:u32,at:Instant) {
         self.repair.lock().unwrap_or_else(|e|e.into_inner()).arm(cap_kbps,at);
     }
@@ -292,7 +306,16 @@ impl Feedback {
         self.repair.lock().unwrap_or_else(|e|e.into_inner()).admit(
             p.header.ssrc,p.header.sequence_number,p.header.timestamp,bytes,Instant::now())
     }
-    fn record(&self,bytes:u32,video:bool)->u64 {self.state.lock().unwrap_or_else(|e|e.into_inner()).record(Instant::now(),bytes,video)}
+    fn record(&self,bytes:u32,video:bool,p:&Packet)->u64 {
+        let mut inner=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let at=Instant::now();
+        let seq=inner.record(at,bytes,video);
+        if video {
+            let us=at.saturating_duration_since(inner.epoch).as_micros().min(i64::MAX as u128) as i64;
+            inner.probe.record(p.header.sequence_number,p.header.timestamp,seq,us,bytes);
+        }
+        seq
+    }
     fn invalidate(&self,seq:u64) {self.state.lock().unwrap_or_else(|e|e.into_inner()).invalidate(seq);}
     fn observe(&self,report:&TransportLayerCc) {
         let sample=self.state.lock().unwrap_or_else(|e|e.into_inner()).observe(report,Instant::now());
@@ -314,7 +337,7 @@ impl RTPWriter for Writer {
         // never blocks an original RTP packet or adds artificial TWCC loss.
         if self.video && !self.feedback.admit_video(p,bytes) {return Ok(0);}
         let mut packet=p.clone();
-        let seq=self.feedback.record(bytes,self.video);
+        let seq=self.feedback.record(bytes,self.video,p);
         // Preserve all existing RTP metadata; if an extension cannot be appended,
         // send the original packet instead and do not use it for measurement.
         if packet.header.set_extension(self.id,bytes::Bytes::copy_from_slice(&(seq as u16).to_be_bytes())).is_err() {
@@ -506,6 +529,88 @@ mod tests {
         writer.write(&packet,&Attributes::new()).await.unwrap();
         assert_eq!(*sink.0.lock().unwrap(),vec![(77,65535),(77,0)]);
         assert!(packet.header.get_extension(3).is_none()); // retransmit original RTP unchanged
+    }
+
+    #[tokio::test]
+    async fn media_probe_uses_existing_video_packets_and_actual_twcc_feedback() {
+        probe_virtual_codec(crate::capture_setting::VideoCodec::H264).await;
+        probe_virtual_codec(crate::capture_setting::VideoCodec::H265).await;
+    }
+    async fn probe_virtual_codec(codec:crate::capture_setting::VideoCodec) {
+        use webrtc::{api::{APIBuilder,media_engine::MediaEngine,interceptor_registry::register_default_interceptors},
+            peer_connection::{configuration::RTCConfiguration,peer_connection_state::RTCPeerConnectionState},
+            rtp_transceiver::rtp_codec::RTPCodecType,interceptor::registry::Registry,
+            media::Sample,rtp::packetizer::Payloader};
+        use crate::{video_track::{VideoTrack,PaceConfig},capture_setting::VideoCodec,media_probe::{Request,Outcome}};
+        let (rs,hs,router)=crate::test_network::virtual_network().await;
+        let mut rm=MediaEngine::default();rm.register_default_codecs().unwrap();crate::video_track::register_hevc(&mut rm).unwrap();
+        let rr=register_default_interceptors(Registry::new(),&mut rm).unwrap();
+        let remote=APIBuilder::new().with_setting_engine(rs).with_media_engine(rm).with_interceptor_registry(rr).build()
+            .new_peer_connection(RTCConfiguration::default()).await.unwrap();
+        remote.add_transceiver_from_kind(RTPCodecType::Video,None).await.unwrap();
+        let feedback=Feedback::new();
+        let mut hm=MediaEngine::default();hm.register_default_codecs().unwrap();crate::video_track::register_hevc(&mut hm).unwrap();
+        let mut reg=Registry::new();reg.add(Box::new(SenderBuilder(feedback.clone())));
+        let hr=register_default_interceptors(reg,&mut hm).unwrap();
+        let host=APIBuilder::new().with_setting_engine(hs).with_media_engine(hm).with_interceptor_registry(hr).build()
+            .new_peer_connection(RTCConfiguration::default()).await.unwrap();
+        let track=Arc::new(VideoTrack::new());track.enable_media_probe(feedback.clone());
+        let sender=host.add_track(track.clone()).await.unwrap();
+        let drain=tokio::spawn(async move{let mut b=[0;1500];while sender.read(&mut b).await.is_ok(){}});
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        remote.on_track(Box::new(move|track,_,_| {let tx=tx.clone();Box::pin(async move{
+            tokio::spawn(async move{while let Ok((p,_))=track.read_rtp().await {if tx.send(p).is_err(){break;}}});
+        })}));
+        let offer=remote.create_offer(None).await.unwrap();
+        let mut g=remote.gathering_complete_promise().await;remote.set_local_description(offer).await.unwrap();g.recv().await;
+        host.set_remote_description(remote.local_description().await.unwrap()).await.unwrap();
+        let answer=host.create_answer(None).await.unwrap();
+        let mut g=host.gathering_complete_promise().await;host.set_local_description(answer).await.unwrap();g.recv().await;
+        remote.set_remote_description(host.local_description().await.unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15),async {
+            while host.connection_state()!=RTCPeerConnectionState::Connected || !track.supports(codec) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        // Synthetic FU payloads: transport framing test, not encoded image data.
+        let mut data=if codec==VideoCodec::H264 {vec![0,0,0,1,0x65]}else{vec![0,0,0,1,0x26,0x01]};
+        data.extend(std::iter::repeat_n(0x55,22000));
+        let sample=Sample{data:data.into(),..Default::default()};
+        let expected=if codec==VideoCodec::H264 {
+            webrtc::rtp::codecs::h264::H264Payloader::default().payload(1160,&sample.data).unwrap().len()
+        }else{crate::hevc::payload_bytes(1160,&sample.data).unwrap().len()};
+        let t=Instant::now();
+        assert!(feedback.request_probe(Request{id:7,base_kbps:2000,target_kbps:2100,deadline:t+Duration::from_secs(3)}));
+        track.write_sample_paced(codec,&sample,t,&[],Some(PaceConfig{cap_kbps:2000,fps:30,enabled:true,span_ms:20})).await.unwrap();
+        let mut prev=None;
+        for _ in 0..expected {
+            let p=tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+            assert!(!p.header.padding && !p.payload.is_empty());
+            if let Some(last)=prev {assert_eq!(p.header.sequence_number,last);}
+            prev=Some(p.header.sequence_number.wrapping_add(1));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100),rx.recv()).await.is_err());
+        let result=tokio::time::timeout(Duration::from_secs(4),async{
+            loop {
+                if let Some(r)=feedback.take_probe_result(Instant::now()){break r;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        eprintln!("Actual {codec:?} media probe result: {result:?}, media_packets={expected}");
+        assert!(result.sent>=4 && result.sent==result.received);
+        // Real scheduling/virtual network jitter may legitimately produce a
+        // lower capacity measurement. The safety invariant is that no such
+        // measurement can authorize an increase (success tested deterministically
+        // against exact packet arrival times in media_probe unit tests).
+        match result.outcome {
+            Outcome::Success(estimate)=>assert!(u64::from(estimate)*100>=u64::from(result.request.target_kbps)*105),
+            Outcome::Failed=>assert!(result.send_kbps==0 || result.receive_kbps==0 ||
+                result.receive_kbps>2*result.send_kbps ||
+                u64::from(result.send_kbps.min(result.receive_kbps))*100<u64::from(result.request.target_kbps)*105),
+            Outcome::Unavailable=>assert!(result.send_kbps<result.request.target_kbps),
+        }
+        assert_eq!(result.request.id,7);
+        host.close().await.unwrap();remote.close().await.unwrap();drain.abort();router.lock().await.stop().await.unwrap();
     }
 
     // Actual SRTP/TWCC negotiation and received per-packet feedback on virtual

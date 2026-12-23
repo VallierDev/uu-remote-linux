@@ -38,6 +38,19 @@ impl VideoCodec {
     pub fn mime(self) -> &'static str { match self { Self::H264 => "video/H264", Self::H265 => "video/H265" } }
 }
 
+// Windows 4.52-era viewer menu labels: General 8M, HD 14M, Bluray 30M.
+// General (2) was confirmed on the wire; HD/Bluray use the existing enum.
+// Keep protocol enums intact and interpret rates by controller profile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum QualityProfile { #[default] Legacy, Windows }
+impl QualityProfile {
+    pub fn for_controller(controller:crate::input::Controller)->Self {
+        if controller==crate::input::Controller::Windows && std::env::var("UU_WINDOWS_LEGACY_QUALITY").as_deref()!=Ok("1") {
+            Self::Windows
+        } else {Self::Legacy}
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoSettings {
     pub source_id: usize,
@@ -45,6 +58,7 @@ pub struct VideoSettings {
     pub fps: u32,
     pub codec: VideoCodec,
     pub quality: u64,
+    pub quality_profile: QualityProfile,
     /// Viewer max_custom_bitrate in bits/s (only used for QUALITY_CUSTOM).
     pub custom_bps: u32,
     /// Scaled stream size (其他分辨率); None streams the native desktop size.
@@ -61,7 +75,7 @@ pub struct VideoSettings {
 }
 
 impl Default for VideoSettings {
-    fn default() -> Self { let (source_id,source_generation)=crate::wayland::selection(); Self { source_id,source_generation, codec: VideoCodec::H264, fps: 60, quality: QUALITY_AUTO, custom_bps: 0, output: None, chroma: CHROMA_420, net_kbps: None, net_fps: None } }
+    fn default() -> Self { let (source_id,source_generation)=crate::wayland::selection(); Self { source_id,source_generation, codec: VideoCodec::H264, fps: 60, quality: QUALITY_AUTO, quality_profile: QualityProfile::Legacy, custom_bps: 0, output: None, chroma: CHROMA_420, net_kbps: None, net_fps: None } }
 }
 
 /// Selectable smaller stream sizes with the desktop's aspect ratio (even dimensions).
@@ -82,16 +96,20 @@ impl VideoSettings {
     /// Constant-quality level: presets must look different even on a mostly static desktop,
     /// where a bitrate cap alone never binds (measured ~2.7 Mbit/s at CQ18).
     pub fn cq(&self) -> u32 {
-        match self.quality { QUALITY_BLURAY => 17, QUALITY_HD => 21, QUALITY_GENERAL => 26, QUALITY_FAST => 30, _ => 18 }
+        match self.quality { QUALITY_BLURAY => 17, QUALITY_HD => 21, QUALITY_GENERAL if self.quality_profile==QualityProfile::Windows => 21, QUALITY_GENERAL => 26, QUALITY_FAST => 30, _ => 18 }
     }
 
     /// Encoder bitrate cap requested by the viewer in kbit/s; None for 自动清晰度 and the
-    /// "unlimited" custom rate. Preset caps follow the menu labels: 高清 2M, 超清 8M, 原画 20M.
+    /// "unlimited" custom rate. Legacy menu labels were 高清 2M, 超清 8M,
+    /// 原画 20M; the current Windows menu shows 8M/14M/30M.
     pub fn requested_kbps(&self) -> Option<u32> {
         match self.quality {
             QUALITY_FAST => Some(1_000),
+            QUALITY_GENERAL if self.quality_profile==QualityProfile::Windows => Some(8_000),
             QUALITY_GENERAL => Some(2_000),
+            QUALITY_HD if self.quality_profile==QualityProfile::Windows => Some(14_000),
             QUALITY_HD => Some(8_000),
+            QUALITY_BLURAY if self.quality_profile==QualityProfile::Windows => Some(30_000),
             QUALITY_BLURAY => Some(20_000),
             QUALITY_CUSTOM if self.custom_bps > 0 =>
                 Some((self.custom_bps / 1_000).clamp(1, 100_000)),
@@ -252,7 +270,7 @@ fn apply_rpc(rpc: &[WireField], settings: &watch::Sender<VideoSettings>, native:
         next.net_kbps = current.net_kbps;
         next.net_fps = current.net_fps;
         if *current == next { return false; }
-        log::info!("Desktop video settings: fps={} quality={} max_kbps={:?} output={:?} chroma={}", next.fps, next.quality, next.max_kbps(), next.output, next.chroma);
+        log::info!("Desktop video settings: fps={} quality={} max_kbps={:?} output={:?} chroma={} quality_profile={:?}", next.fps, next.quality, next.max_kbps(), next.output, next.chroma,next.quality_profile);
         *current = next; true
     });
     let mut out = Vec::new();
@@ -366,7 +384,7 @@ mod tests {
         put_varint(18, 30, &mut body);
         let request = rpc(77, 2, &body);
         let response = handle_rpc(&decode_wire(&request).unwrap(), &tx, (1920, 1080)).unwrap();
-        assert_eq!(*rx.borrow(), VideoSettings { source_id:0,source_generation:0, codec: VideoCodec::H264, fps: 30, quality: QUALITY_GENERAL, custom_bps: 0, output: None, chroma: CHROMA_420, net_kbps: None, net_fps: None });
+        assert_eq!(*rx.borrow(), VideoSettings { source_id:0,source_generation:0, codec: VideoCodec::H264, fps: 30, quality: QUALITY_GENERAL, quality_profile: QualityProfile::Legacy, custom_bps: 0, output: None, chroma: CHROMA_420, net_kbps: None, net_fps: None });
         assert_eq!(rx.borrow().max_kbps(), Some(2_000));
         let fields = decode_wire(&response).unwrap();
         assert_eq!(message(&fields, 1), Some(&[8u8, 77][..]));
@@ -547,6 +565,29 @@ mod tests {
         assert_eq!(number(&fields, 6), Some(2160));
     }
 
+    #[test]
+    fn windows_presets_keep_wire_enums_and_match_current_menu() {
+        let legacy=VideoSettings{quality:QUALITY_GENERAL,..Default::default()};
+        let windows=VideoSettings{quality_profile:QualityProfile::Windows,..legacy};
+        assert_eq!((legacy.max_kbps(),legacy.cq()),(Some(2000),26));
+        assert_eq!((windows.max_kbps(),windows.cq()),(Some(8000),21));
+        assert_eq!(VideoSettings{net_kbps:Some(3000),..windows}.max_kbps(),Some(3000));
+        assert_eq!(VideoSettings{quality:QUALITY_CUSTOM,custom_bps:4_000_000,..windows}.max_kbps(),Some(4000));
+        let sync=sync_payload(&windows,(1920,1080));
+        let fields=decode_wire(&sync).unwrap();
+        assert_eq!(number(&fields,2),Some(QUALITY_GENERAL));
+        for (quality, windows_rate, legacy_rate) in [
+            (QUALITY_HD, 14_000, 8_000), (QUALITY_BLURAY, 30_000, 20_000),
+            (QUALITY_AUTO, 8_000, 8_000),
+        ] {
+            let win=VideoSettings{quality,..windows};
+            assert_eq!(win.max_kbps(),Some(windows_rate));
+            assert_eq!(VideoSettings{quality,..legacy}.max_kbps(),Some(legacy_rate));
+            let sync=sync_payload(&win,(1920,1080));
+            assert_eq!(number(&decode_wire(&sync).unwrap(),2),Some(quality));
+            assert_eq!(VideoSettings{net_kbps:Some(3_000),..win}.max_kbps(),Some(3_000));
+        }
+    }
     #[test]
     fn auto_and_unlimited_quality_start_at_the_8m_ceiling() {
         let auto = crate::video_governor::AUTO_CEILING_KBPS;

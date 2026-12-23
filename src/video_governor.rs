@@ -26,7 +26,7 @@ pub struct FpsAdapt { pub enabled: bool }
 /// Some(None) lifts the governor's frame-rate floor (the viewer's nominal rate is free again),
 /// None changes nothing.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Decision { pub cap: Option<u32>, pub fps: Option<Option<u32>> }
+pub struct Decision { pub cap: Option<u32>, pub fps: Option<Option<u32>>, pub(crate) probe:Option<crate::media_probe::Request> }
 /// Ceiling when the viewer has no explicit limit (自动清晰度, or the viewer's "unlimited" custom rate).
 pub const AUTO_CEILING_KBPS: u32 = 8_000;
 /// A decrease restarts the encoder, so give each step time to show up in a report.
@@ -97,6 +97,11 @@ pub struct Governor {
     twcc_delivery_low:u8,
     twcc_estimator_disabled:bool,
     twcc_last_sample:Option<crate::twcc::Sample>,
+    probe_enabled:bool,
+    probe_id:u64,
+    pending_probe:Option<crate::media_probe::Request>,
+    probe_hold_until:Option<Instant>,
+    probe_skip_once:bool,
     twcc_last:Option<Instant>,
     twcc_hold_until:Option<Instant>,
     /// When the cap was last cut, to hold off the recovery that would undo it.
@@ -118,6 +123,38 @@ impl Governor {
     /// available bandwidth from an idle sender, and never use TWCC missing
     /// statuses alone as a severe-loss trigger.
     pub(crate) fn set_twcc_estimator_enabled(&mut self,enabled:bool) {self.twcc_estimator_disabled=!enabled;}
+    pub(crate) fn set_media_probe_enabled(&mut self,enabled:bool) {self.probe_enabled=enabled;}
+
+    fn cancel_probe(&mut self,at:Instant) {
+        self.pending_probe=None;
+        self.probe_skip_once=false;
+        self.probe_hold_until=Some(at+Duration::from_secs(10));
+    }
+    fn fresh_twcc(&self,now:Instant)->bool {
+        !self.twcc_estimator_disabled && self.twcc_last_sample.is_some_and(|s|
+            now.saturating_duration_since(s.at)<=Duration::from_millis(1500))
+    }
+    pub(crate) fn observe_probe_result(&mut self,r:crate::media_probe::Result,ceiling:u32,now:Instant)->Option<u32> {
+        use crate::media_probe::Outcome;
+        if self.pending_probe!=Some(r.request) {return None;}
+        self.pending_probe=None;
+        let current=self.effective(ceiling);
+        let valid=current==r.request.base_kbps && ceiling>=r.request.target_kbps
+            && now<=r.request.deadline+Duration::from_secs(1) && self.settled(now);
+        self.probe_hold_until=Some(now+Duration::from_secs(10));
+        if !valid {return None;}
+        match r.outcome {
+            Outcome::Success(estimate) if self.fresh_twcc(now) && self.twcc_recovery_ready(current,now)
+                && estimate>=r.request.target_kbps => {
+                self.apply(r.request.target_kbps,current,INCREASE_AFTER,now)
+            }
+            // No large enough media burst (e.g. small text changes). Preserve
+            // cautious RR/TWCC recovery instead of pinning the cap forever.
+            Outcome::Unavailable => {self.probe_skip_once=true;None}
+            _=>None,
+        }
+    }
+
 
     pub(crate) fn observe_twcc(&mut self,sample:crate::twcc::Sample,ceiling:u32,now:Instant)->Option<u32> {
         if now.saturating_duration_since(sample.at)>Duration::from_millis(1500)
@@ -159,6 +196,7 @@ impl Governor {
         if let Some(cap)=self.apply(target,current,DECREASE_AFTER,now) {
             self.twcc_over=0;self.twcc_busy=0;self.twcc_delivery_low=0;
             self.decreased_at=Some(now);self.broken_at=Some((current,now));
+            self.cancel_probe(now);
             return Some(cap);
         }
         None
@@ -226,11 +264,16 @@ impl Governor {
         }
         // Rapid RR packets may arrive between complete 250ms sender windows;
         // missing windows never count as a new evidence point.
+        if self.pending_probe.is_some() && (loss_percent>=CLEAN_LOSS_PERCENT || early_signal
+            || rtt_ms.is_some_and(|rtt|!rtt.is_finite() || rtt>=clean_rtt)) {
+            self.cancel_probe(now);
+        }
         let clean = self.early_over==0 && !early_signal
             && self.twcc_hold_until.is_none_or(|until|now>=until) && loss_percent < CLEAN_LOSS_PERCENT
             && rtt_ms.is_none_or(|rtt| rtt < clean_rtt)
             && self.settled(now) && self.twcc_recovery_ready(current,now);
         if congested {
+            self.cancel_probe(now);
             self.rtt_over = 0;
             self.early_over = 0;
             self.last_early_cut_rtt=None;
@@ -261,6 +304,7 @@ impl Governor {
                 self.last_early_cut_rtt=rtt_ms;
                 self.decreased_at=Some(now);
                 self.broken_at=Some((current,now));
+                self.cancel_probe(now);
                 log::info!("Video preemptive congestion reduction: {current}k -> {cap}k, rtt_ms={rtt_ms:?}, pressure={pressure:?}");
                 return Decision {cap:Some(cap),..Default::default()};
             }
@@ -270,8 +314,31 @@ impl Governor {
             // encoders avoid the old restart penalty, but the network still
             // needs time to settle. Legacy/no-feedback behavior is preserved.
             let step=if pressure.is_some() {(current/10).max(100)} else {(current/4).max(MIN_STEP_KBPS)};
-            if let Some(cap) = self.apply((current + step).min(aim.max(current)),
-                current, INCREASE_AFTER, now) {
+            let target=current.saturating_add(step).min(aim.max(current));
+            if self.probe_enabled && self.fresh_twcc(now) && target>current
+                && self.cap.is_some() && self.applied.is_none_or(|at|now.saturating_duration_since(at)>=INCREASE_AFTER) {
+                if self.pending_probe.is_some_and(|r|now>r.deadline+Duration::from_secs(1)) {
+                    // Feedback vanished before a result could be polled. Do
+                    // not infer capacity from an expired active probe.
+                    self.pending_probe=None;
+                    self.probe_hold_until=Some(now+Duration::from_secs(10));
+                }
+                if self.pending_probe.is_some() {return Decision::default();}
+                if self.probe_skip_once {
+                    self.probe_skip_once=false;
+                    let target=(current+ (current/20).max(50)).min(target);
+                    if let Some(cap)=self.apply(target,current,INCREASE_AFTER,now) {
+                        return Decision{cap:Some(cap),..Default::default()};
+                    }
+                    return Decision::default();
+                }
+                if self.probe_hold_until.is_some_and(|at|now<at) {return Decision::default();}
+                self.probe_id=self.probe_id.wrapping_add(1);
+                let request=crate::media_probe::Request{id:self.probe_id,base_kbps:current,target_kbps:target,deadline:now+Duration::from_secs(2)};
+                self.pending_probe=Some(request);
+                return Decision{probe:Some(request),..Default::default()};
+            }
+            if let Some(cap) = self.apply(target,current, INCREASE_AFTER, now) {
                 return Decision { cap: Some(cap), ..Default::default() };
             }
         }
@@ -466,6 +533,40 @@ mod tests {
         // A peer that ceases reporting TWCC falls back to the existing RR behavior.
         let at=at+Duration::from_secs(4);
         assert_eq!(live(&mut g,at,0.,25.,pressure(3600,0,30)),Some(5400));
+    }
+    #[test]
+    fn measured_probe_only_raises_cap_after_clean_feedback_and_no_later_cut() {
+        use crate::media_probe::{Outcome,Result as ProbeResult};
+        let t=Instant::now();let mut g=Governor::default();g.set_media_probe_enabled(true);
+        assert_eq!(live(&mut g,t,20.,25.,pressure(4500,0,30)),Some(3000));
+        let at=t+Duration::from_secs(12);
+        g.observe_twcc(trend_sample(at,1.,0.,2400,Some(2400),None),6000,at);
+        let d=g.observe_with_pressure(0.,Some(25.),6000,30,30,&FpsAdapt::default(),at,pressure(2400,0,30));
+        assert!(d.cap.is_none());let req=d.probe.unwrap();assert_eq!(req.target_kbps,3300);
+        let result=ProbeResult{request:req,outcome:Outcome::Success(3800),sent:6,received:6,send_kbps:6000,receive_kbps:3800};
+        assert_eq!(g.observe_probe_result(result,6000,at+Duration::from_millis(100)),Some(3300));
+        assert_eq!(g.observe_probe_result(result,6000,at+Duration::from_millis(200)),None);
+        let at=at+Duration::from_secs(12);
+        g.observe_twcc(trend_sample(at,1.,0.,2600,Some(2600),None),6000,at);
+        let d=g.observe_with_pressure(0.,Some(25.),6000,30,30,&FpsAdapt::default(),at,pressure(2600,0,30));
+        let req=d.probe.unwrap();
+        assert!(live(&mut g,at+Duration::from_millis(50),20.,25.,pressure(2600,0,30)).is_some());
+        assert_eq!(g.observe_probe_result(ProbeResult{request:req,..result},6000,at+Duration::from_millis(100)),None);
+    }
+    #[test]
+    fn unprobeable_media_recovers_conservatively_failed_probe_holds() {
+        use crate::media_probe::{Outcome,Result as ProbeResult};
+        for (outcome,cap) in [(Outcome::Unavailable,Some(3150)),(Outcome::Failed,None)] {
+            let t=Instant::now();let mut g=Governor::default();g.set_media_probe_enabled(true);
+            live(&mut g,t,20.,25.,pressure(4500,0,30));
+            let at=t+Duration::from_secs(12);
+            g.observe_twcc(trend_sample(at,1.,0.,2400,Some(2400),None),6000,at);
+            let req=g.observe_with_pressure(0.,Some(25.),6000,30,30,&FpsAdapt::default(),at,pressure(2400,0,30)).probe.unwrap();
+            let later=at+Duration::from_secs(2);
+            g.observe_twcc(trend_sample(later,1.,0.,2400,Some(2400),None),6000,later);
+            assert_eq!(g.observe_probe_result(ProbeResult{request:req,outcome,sent:0,received:0,send_kbps:0,receive_kbps:0},6000,later),None);
+            assert_eq!(live(&mut g,later,0.,25.,pressure(2400,0,30)),cap);
+        }
     }
     #[test]
     fn slow_bottleneck_model_reduces_queue_without_large_quality_cut() {

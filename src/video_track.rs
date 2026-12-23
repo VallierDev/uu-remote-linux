@@ -183,6 +183,7 @@ pub struct VideoTrack {
     negotiated_playout:AtomicBool,
     last_interaction:std::sync::Mutex<Option<Instant>>,
     interactive_enabled:bool,
+    probe_feedback:std::sync::OnceLock<std::sync::Arc<crate::twcc::Feedback>>,
 }
 impl VideoTrack {
     pub fn new() -> Self {
@@ -190,13 +191,16 @@ impl VideoTrack {
             RTCRtpCodecCapability { mime_type: codec.mime().into(), clock_rate: 90_000, ..Default::default() },
             "video_0".into(), "video_0".into());
         let (progress, _) = tokio::sync::watch::channel((0, VideoCodec::H264));
-        Self { progress, send_window: std::sync::Mutex::new(SendWindow::new(Instant::now())),
+        Self { progress, probe_feedback:Default::default(), send_window: std::sync::Mutex::new(SendWindow::new(Instant::now())),
             latency:std::sync::Mutex::new(LatencyControl::default()),
             low_latency_enabled:std::env::var("UU_VIDEO_LOW_LATENCY").as_deref()!=Ok("0"),
             playout_enabled:std::env::var("UU_VIDEO_PLAYOUT_DELAY").as_deref()!=Ok("0"),
             negotiated_playout:AtomicBool::new(false), last_interaction:std::sync::Mutex::new(None),
             interactive_enabled:std::env::var("UU_VIDEO_INTERACTIVE_FPS").as_deref()!=Ok("0"), h264: track(VideoCodec::H264), h265: track(VideoCodec::H265), has_h264: AtomicBool::new(false),
             has_h265: AtomicBool::new(false), timeline: Mutex::new(Timeline { sequence: rand::random(), timestamp: rand::random(), origin: None, h264: Default::default() }) }
+    }
+    pub(crate) fn enable_media_probe(&self,feedback:std::sync::Arc<crate::twcc::Feedback>) {
+        let _=self.probe_feedback.set(feedback);
     }
     pub fn supports(&self, codec: VideoCodec) -> bool {
         match codec { VideoCodec::H264 => &self.has_h264, VideoCodec::H265 => &self.has_h265 }.load(Ordering::Acquire)
@@ -322,8 +326,19 @@ impl VideoTrack {
             stamp.wrapping_add(ticks as u32)
         };
         state.timestamp = timestamp;
+        // Use only real media packets on a recent live frame, before any
+        // synthetic lock picture and without inserting dummy codec data.
+        let probe=self.probe_feedback.get().zip(pace).and_then(|(feedback,pace)| {
+            if !pace.enabled || age>Duration::from_millis(12) || count<4 {return None;}
+            let mut sizes=[0usize;12];
+            let len=count.min(sizes.len());
+            for (slot,p) in sizes.iter_mut().zip(payloads.iter()) {*slot=p.len()+28;}
+            feedback.begin_probe(Instant::now(),pace.cap_kbps,state.sequence,timestamp,&sizes[..len],pace.span_ms)
+        });
         for (index, payload) in payloads.into_iter().enumerate() {
-            if let Some(delay)=plan.as_ref().and_then(|p|p.delay(index)) {
+            let normal=plan.as_ref().and_then(|p|p.delay(index)).unwrap_or(Duration::ZERO);
+            let delay=probe.as_ref().map_or(normal,|p|if index<p.count(){p.delay(index)}else{normal.max(p.delay(index))});
+            if !delay.is_zero() {
                 // Absolute deadlines avoid accumulating timer or send latency.
                 tokio::time::sleep_until(started+delay).await;
             }
@@ -331,6 +346,9 @@ impl VideoTrack {
                 marker: index + 1 == count, ..Default::default() }, payload };
             state.sequence = state.sequence.wrapping_add(1);
             complete &= track.write_rtp_with_extensions(&packet, extensions).await? > 0;
+            if probe.as_ref().is_some_and(|p|index+1==p.count()) && complete {
+                if let Some(feedback)=self.probe_feedback.get() {feedback.seal_probe();}
+            }
         }
         if complete {
             // Synthetic lock pictures use the unpaced wrapper; do not let their

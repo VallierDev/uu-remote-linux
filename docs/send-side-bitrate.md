@@ -180,6 +180,46 @@ on identical synthetic 1080p content, it reduces VPP+encode latency, but
 SSIM is lower than default. Default driver quality, viewer ceiling, GOP
 and format stay unchanged. Other backends retain their previous behavior.
 
+### Media-only active bandwidth probing
+
+The preceding governor estimates delivery under congestion and increases
+the capped rate cautiously when fresh TWCC is clean. For a previously
+reduced cap, and only after settled RTCP/TWCC observations and actual video
+demand, request a bounded active probe for the next recovery step (no more
+than the viewer or existing broken-rate recovery ceiling). Inspired by the
+[WebRTC probe estimator](https://webrtc.googlesource.com/src/+/main/modules/congestion_controller/goog_cc/probe_bitrate_estimator.cc),
+measure a cluster with explicitly tracked send/arrival times rather than
+assuming that every low-RTT report means spare capacity.
+
+Use the first 4–12 existing packets of a recent real video access unit,
+paced individually at up to the existing 2x-cap burst rate and for at most
+20ms. No artificial codec payload, padding, extra RTP stream or bytes are
+sent. Only a successful, fully timestamped TWCC cluster may authorize the
+requested increase; compare send/arrival rates after accounting for the
+first/last packet, require estimate >=105% of the requested rate, reject
+compressed, excessively slow or incomplete clusters, and verify the
+current cap and clean feedback again before applying it. A genuine failed
+probe holds recovery for ten seconds. If no frame has a suitable natural
+cluster within two seconds, allow a single conservative 5% recovery step
+on otherwise clean/busy feedback and cool down. Fresh congestion, changed
+ceiling, stale or duplicate results cannot raise the rate. Healthy streams
+already at the viewer ceiling never probe. The old RR recovery remains
+available when TWCC is absent/stale; `UU_VIDEO_MEDIA_PROBE=0` disables this
+feature. This is a real bandwidth sample using paced media, not artificial
+padding or a complete port of GCC probing.
+
+The official viewer offers FlexFEC-03 and RS-FEC. The former uses the
+[2016 draft-03 format](https://datatracker.ietf.org/doc/html/draft-ietf-payload-flexible-fec-scheme-03)
+([WebRTC FlexFEC-03 header implementation](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/rtp_rtcp/source/flexfec_03_header_reader_writer.cc)),
+not the final RFC wire format. [RFC 8627](https://www.rfc-editor.org/rfc/rfc8627.html)
+and [RFC 8854](https://www.rfc-editor.org/rfc/rfc8854.html) require an
+associated repair stream and supported repair format. The present
+webrtc-rs sender has a media SSRC plus a same-media NACK responder; its SDP
+parser handles FID rather than a negotiated FEC-FR repair stream. Repair
+SSRC, negotiated payload-type routing, packet format and loss recovery
+must be verified together before advertising FlexFEC. RS-FEC is a
+different negotiated format. Neither is enabled by this probe change.
+
 ### Windows-aligned capture and diagnostic refinements
 
 On the native X11 DRI3 VAAPI path, accumulate XDamage until a frame is
@@ -219,6 +259,21 @@ Future FEC must be tested with packet-level repair, media SSRC association
 and negotiated repair payload types, and dynamically budgeted with
 retransmissions and video within the path rate. Do not send FlexFEC packets
 to a peer that negotiated only RS-FEC.
+
+### Controller preset interpretation
+
+A live Windows controller was observed selecting fixed **8 Mbps** and
+sending CaptureSettingRequest quality=2 (General), while its Auto mode
+sent quality=5. The original inherited mapping capped General at 2 Mbps;
+this caused visible compression even with healthy RTCP/TWCC. Preserve the
+wire enum and all user/custom/network ceilings, but interpret this
+observed Windows General preset as 8 Mbps. The current Windows viewer
+menu also shows HD 14 Mbps and Bluray 30 Mbps; interpret the existing HD
+(3) and Bluray (4) enum values accordingly. These two VIP choices have
+not yet been exercised by an actual client. Auto keeps its 8 Mbps
+ceiling, custom remains explicit, and the network governor can reduce
+any ceiling. The legacy 2/8/20 Mbps mapping remains for other controllers;
+`UU_WINDOWS_LEGACY_QUALITY=1` restores it for Windows as well.
 
 ## Verification
 
