@@ -1,16 +1,61 @@
-use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session};
+use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session,shortcuts::{self,Shortcut,ShortcutRouter}};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
 pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
-    pub last_frame:Option<Frame>, chrome:Chrome }
+    pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
+    activate_modifiers_pending:bool, release_modifiers_pending:bool, phys_mods:sdl2::keyboard::Mod, phys_keys:Vec<sdl2::keyboard::Scancode>,
+    held_avoid_left:Vec<(u32,u8)>, deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
+struct ReplayJob { op:shortcuts::ReplayOp, held_avoid:u8, tap_avoid:u8, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
+enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
 struct Chrome { font:Option<ab_glyph::FontVec>, scale:f32, pub state:hud::State, menu:hud::Menu, net:Option<hud::NetStats>, tab_hover:bool, tab_down:bool,
     commands:Vec<hud::Command>, started:std::time::Instant, last_loading:std::time::Instant, title:String, stage:String, labels:std::collections::HashMap<(String,u32,u32),hud::Layer>,
     menu_cache:Option<(hud::State,hud::Menu,f32,hud::Layer)> }
 use super::hud;
+/// Linux desktop shortcuts which the official client keeps local in local-first mode.
+fn is_linux_system_shortcut_with_keymap(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod,keymap:fn(sdl2::keyboard::Scancode)->i32)->bool{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    let eff=shortcuts::mapped_modifier_for_scancode(code,keymap).unwrap_or(code);
+    if matches!(eff,S::LGui|S::RGui) || keymod.intersects(M::LGUIMOD|M::RGUIMOD) {return true}
+    Shortcut::from_event(code,keymod).is_some_and(shortcuts::is_official_system_chord)
+}
+#[cfg(test)]
+fn is_linux_system_shortcut(code:sdl2::keyboard::Scancode,keymod:sdl2::keyboard::Mod)->bool{
+    is_linux_system_shortcut_with_keymap(code,keymod,shortcuts::active_keycode_for_scancode)
+}
+fn phys_mod_mask()->sdl2::keyboard::Mod{
+    use sdl2::keyboard::Mod as M;
+    M::LCTRLMOD|M::RCTRLMOD|M::LALTMOD|M::RALTMOD|M::LSHIFTMOD|M::RSHIFTMOD|M::LGUIMOD|M::RGUIMOD
+}
+fn mod_flag_for_scancode(code:sdl2::keyboard::Scancode)->sdl2::keyboard::Mod{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    match code {
+        S::LCtrl=>M::LCTRLMOD, S::RCtrl=>M::RCTRLMOD,
+        S::LAlt=>M::LALTMOD, S::RAlt=>M::RALTMOD,
+        S::LShift=>M::LSHIFTMOD, S::RShift=>M::RSHIFTMOD,
+        S::LGui=>M::LGUIMOD, S::RGui=>M::RGUIMOD,
+        _=>M::NOMOD,
+    }
+}
+fn scancode_mod_flag_with_keymap(code:sdl2::keyboard::Scancode,keymap:fn(sdl2::keyboard::Scancode)->i32)->sdl2::keyboard::Mod{
+    shortcuts::mapped_modifier_for_scancode(code,keymap).map_or(sdl2::keyboard::Mod::NOMOD,mod_flag_for_scancode)
+}
+fn scancode_mod_flag(code:sdl2::keyboard::Scancode)->sdl2::keyboard::Mod{
+    scancode_mod_flag_with_keymap(code,shortcuts::active_keycode_for_scancode)
+}
+fn prefer_wayland_video_driver()->bool {
+    std::env::var_os("SDL_VIDEODRIVER").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var("XDG_SESSION_TYPE").map_or(true,|t|t!="x11")
+}
 impl Window {
     pub fn new()->Result<Self,String>{
+        // Prefer native Wayland in Wayland sessions. When DISPLAY is also set SDL may pick X11 /
+        // XWayland, where XGrabKeyboard cannot inhibit compositor Super shortcuts (Super+Tab,
+        // Super alone); the Wayland shortcuts-inhibit protocol is required for keyboard grab.
+        let prefer_wayland=prefer_wayland_video_driver();
+        if prefer_wayland { std::env::set_var("SDL_VIDEODRIVER","wayland"); }
         // SDL's default nearest-neighbour scaling makes remote text uneven whenever the window size
         // differs from the stream; filter instead. Set before the renderer/textures exist.
         sdl2::hint::set_with_priority("SDL_RENDER_SCALE_QUALITY","linear",&sdl2::hint::Hint::Default);
@@ -19,7 +64,18 @@ impl Window {
         // animations, opaque black where shadows were. Default priority keeps the env override.
         sdl2::hint::set_with_priority("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR","0",&sdl2::hint::Hint::Default);
         #[cfg(uu_gtk)] cairo_decorations();
-        let sdl=sdl2::init()?;let video=sdl.video()?;
+        let sdl=sdl2::init()?;
+        let video=match sdl.video() {
+            Ok(video)=>video,
+            Err(first) if prefer_wayland=>{
+                // WAYLAND_DISPLAY may be stale or SDL may lack the Wayland driver; keep the old
+                // automatic/X11 fallback instead of failing the whole connection.
+                log::warn!("Wayland SDL video init failed, falling back to automatic driver: {first}");
+                std::env::remove_var("SDL_VIDEODRIVER");
+                sdl.video().map_err(|e|{ log::warn!("SDL video fallback failed: {e}"); e })?
+            },
+            Err(e)=>return Err(e),
+        };
         let name=super::device_label(std::env::var("UU_VIEWER_DEVICE_NAME").ok().as_deref()).to_owned();
         let window=video.window(&format!("{name} · {}",crate::i18n::s("UU 远程 Linux 控制端","UU Remote Linux viewer")),1280,720).position_centered().resizable().build().map_err(|_|"Window creation failed")?;
         let mut canvas=window.into_canvas().build().map_err(|_|"Renderer creation failed")?;
@@ -36,7 +92,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -48,6 +104,9 @@ impl Window {
                 hud::save_prefs(&self.chrome.state);
             }
         } else if !mac { self.follow_quality_pending=false; }
+        if self.grab_applied!=self.wants_keyboard_grab() || self.routing_active!=self.shortcut_routing_active() {
+            self.sync_keyboard_grab();
+        }
     }
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
@@ -83,18 +142,292 @@ impl Window {
             }
         }
     }
+    fn has_usable_remote_shortcuts(&self)->bool{
+        self.chrome.state.remote_shortcuts.iter().any(|s|s.can_encode_remote_for(self.mac))
+    }
+    fn shortcut_routing_active(&self)->bool{
+        let st=&self.chrome.state;
+        if st.grab_keys {!st.local_shortcuts.is_empty()} else {self.has_usable_remote_shortcuts()}
+    }
+    fn wants_keyboard_grab(&self)->bool{
+        self.chrome.state.grab_keys||self.has_usable_remote_shortcuts()
+    }
+    fn sync_routing_state(&mut self){
+        let active=self.shortcut_routing_active();
+        if active!=self.routing_active {
+            if self.routing_active {
+                self.release_modifiers_pending=true;
+                self.activate_modifiers_pending=false;
+                self.held_avoid_left.clear();
+            } else {
+                self.activate_modifiers_pending=true;
+                self.release_modifiers_pending=false;
+            }
+            self.routing_active=active;
+            self.key_router.reset();
+        }
+    }
+    /// Apply the inhibitor state required by the active keyboard mode and load compositor
+    /// shortcuts lazily when local-first needs to replay bound shortcuts.
+    fn sync_keyboard_grab(&mut self){
+        let want=self.wants_keyboard_grab();
+        if want!=self.grab_applied {
+            self.canvas.window_mut().set_keyboard_grab(want);
+            self.events.pump_events();
+            self.grab_applied=want;
+            let routing=self.shortcut_routing_active();
+            let st=&self.chrome.state;
+            log::info!("Keyboard shortcut inhibitor active={want} routing={routing} local={} remote={}", st.local_shortcuts.len(), st.remote_shortcuts.len());
+        }
+        if self.shortcut_routing_active() {self.key_router.ensure_local_binds();}
+        self.sync_routing_state();
+    }
+    fn finish_injected_replay(&mut self,op:shortcuts::ReplayOp,held_avoid:u8,tap_avoid:u8,prev_submap:String,ok:bool,submap:Option<String>){
+        if let Some(submap)=submap {self.key_router.set_active_submap(submap);}
+        else if !ok {
+            self.key_router.set_active_submap(prev_submap);
+            if let shortcuts::ReplayOp::Hold(held)=op {
+                self.key_router.cancel_held_release(held);
+                if let Some(ev)=held.evdev_key() {self.held_avoid_left.retain(|(k,_)|*k!=ev);}
+            }
+        }
+        let want=self.wants_keyboard_grab();
+        self.canvas.window_mut().set_keyboard_grab(want);
+        self.grab_applied=want;
+        self.events.pump_events();
+        let events=poll_events(&mut self.events);
+        if ok {
+            let (retained,phys_mods)=open_physical_state_with_keys(&self.phys_keys,self.phys_mods,&self.deferred_events,self.key_router.keymap());
+            self.deferred_events.extend(filter_replay_events_with_avoid(op,held_avoid,tap_avoid,&retained,phys_mods,events));
+        }
+        else {self.deferred_events.extend(events);}
+        log::debug!("Local shortcut replay: ok={ok}");
+    }
+    fn deferred_cancels_replay(&self)->bool{
+        !self.focused || self.deferred_events.iter().any(|e|matches!(
+            e,
+            Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}
+        ))
+    }
+    fn cancel_pending_replay(&mut self,job:ReplayJob){
+        self.key_router.set_active_submap(job.prev_submap);
+        match job.op {
+            shortcuts::ReplayOp::Hold(held)=>{
+                self.key_router.cancel_held_release(held);
+                if let Some(ev)=held.evdev_key() {self.held_avoid_left.retain(|(k,_)|*k!=ev);}
+            }
+            shortcuts::ReplayOp::Release{held,..}=>shortcuts::release_local_hold(held),
+            shortcuts::ReplayOp::Tap(_)=>{}
+        }
+        let want=self.wants_keyboard_grab();
+        self.canvas.window_mut().set_keyboard_grab(want);
+        self.grab_applied=want;
+    }
+    /// Advance a replay worker. During the pre-injection wait the inhibitor is already off, so
+    /// poll and defer physical input; while the worker injects, leave SDL events queued.
+    fn advance_replay(&mut self)->bool{
+        let Some(mut job)=self.replay_job.take() else {return false};
+        match job.stage {
+            ReplayStage::Wait(until)=>{
+                let events=poll_events(&mut self.events);
+                self.deferred_events.extend(events);
+                self.deferred_events=coalesce_repeat_events(std::mem::take(&mut self.deferred_events));
+                if self.deferred_cancels_replay() {
+                    self.cancel_pending_replay(job);
+                    return false;
+                }
+                if std::time::Instant::now()<until {
+                    self.replay_job=Some(job);
+                    return true;
+                }
+                let (tx,rx)=std::sync::mpsc::channel();
+                let (op,tap_avoid,keysyms)=(job.op,job.tap_avoid,job.keysyms);
+                let query_submap=self.key_router.tracks_hyprland_submap();
+                std::thread::spawn(move||{
+                    let ok=shortcuts::execute_replay_op_avoiding(op,tap_avoid,keysyms);
+                    let submap=query_submap.then(shortcuts::query_hyprland_submap).flatten();
+                    let _=tx.send((ok,submap));
+                });
+                job.stage=ReplayStage::Inject(rx);
+                self.replay_job=Some(job);
+                true
+            }
+            ReplayStage::Inject(rx)=>{
+                match rx.try_recv() {
+                    Ok((ok,submap))=>{self.finish_injected_replay(job.op,job.held_avoid,job.tap_avoid,job.prev_submap,ok,submap);false}
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{
+                        job.stage=ReplayStage::Inject(rx);
+                        self.replay_job=Some(job);
+                        true
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
+                        self.finish_injected_replay(job.op,job.held_avoid,job.tap_avoid,job.prev_submap,false,None);
+                        false
+                    }
+                }
+            }
+        }
+    }
+    fn update_phys_mods(&mut self,event:&Event){
+        step_phys_state_with_keymap(&mut self.phys_keys,&mut self.phys_mods,event,self.key_router.keymap());
+    }
     pub fn poll(&mut self,input:&mut Input)->(bool,Vec<serde_json::Value>){
+        if self.advance_replay() {return (false,Vec::new())}
         let viewport=self.viewport();
         let mut redraw=false;
-        let events=poll_events(&mut self.events);
+        let mut events=std::mem::take(&mut self.deferred_events);
+        events.extend(poll_events(&mut self.events));
+        let events=coalesce_repeat_events(events);
+        let mut messages=Vec::new();
+        if std::mem::take(&mut self.release_modifiers_pending) {
+            self.key_router.cancel_modifiers(input,&mut messages);
+        }
+        if std::mem::take(&mut self.activate_modifiers_pending) {
+            if self.routing_active && self.focused {
+                self.key_router.activate_from_physical_state(&self.phys_keys,self.phys_mods,input,&mut messages);
+            } else {
+                input.normalize_modifiers_for_router(|_|false);
+            }
+        }
         let mut forward=Vec::with_capacity(events.len());
-        for event in events {
+        let mut quit=false;
+        let mut remaining=events.into_iter();
+        while let Some(event)=remaining.next() {
             if matches!(event,Event::ClipboardUpdate{..}|Event::Window{win_event:WindowEvent::FocusGained,..}){self.clipboard_dirty=true;}
             redraw|=needs_redraw(&event);
+            match &event {
+                Event::Window{win_event:WindowEvent::FocusLost,..}=>{
+                    drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                    self.focused=false;
+                    self.activate_modifiers_pending=false;
+                    self.release_modifiers_pending=false;
+                    self.phys_mods=sdl2::keyboard::Mod::NOMOD;
+                    self.phys_keys.clear();
+                    self.held_avoid_left.clear();
+                    self.key_router.reset();
+                    messages.extend(input.release_all());
+                    continue;
+                }
+                Event::Window{win_event:WindowEvent::FocusGained,..}=>{
+                    drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                    self.focused=true;
+                    self.key_router.refresh_active_submap_fast();
+                    continue;
+                }
+                _=>{}
+            }
+            let was_key=matches!(event,Event::KeyDown{..}|Event::KeyUp{..});
+            if !self.focused && was_key {continue;}
+            self.update_phys_mods(&event);
+            let was_active=self.routing_active;
             let (consumed,changed)=self.chrome_event(&event);redraw|=changed;
-            if !consumed {forward.push(event);}
+            self.key_router.set_suppress_remote(self.chrome.menu.open);
+            let deactivated=std::mem::take(&mut self.release_modifiers_pending);
+            let activated_pending=std::mem::take(&mut self.activate_modifiers_pending);
+            let active=was_active||self.routing_active;
+            if consumed {
+                let files_chord=matches!(&event,Event::KeyDown{scancode:Some(sdl2::keyboard::Scancode::F),keymod,repeat:false,..}
+                    if keymod.intersects(sdl2::keyboard::Mod::LCTRLMOD|sdl2::keyboard::Mod::RCTRLMOD)
+                        && keymod.intersects(sdl2::keyboard::Mod::LALTMOD|sdl2::keyboard::Mod::RALTMOD));
+                let activated=(!was_active&&self.routing_active)||activated_pending;
+                let closed_keyup=!active&&matches!(event,Event::KeyUp{scancode:Some(_),..});
+                if (was_key&&active)||activated||deactivated||closed_keyup||files_chord {
+                    drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                    if quit || !self.focused {continue;}
+                    if deactivated && !(was_key&&active) {
+                        self.key_router.cancel_modifiers(input,&mut messages);
+                    }
+                    if self.routing_active && (activated || matches!(event,Event::KeyDown{..})) {
+                        if activated {
+                            self.key_router.activate_from_physical_state(&self.phys_keys,self.phys_mods,input,&mut messages);
+                        } else {
+                            self.key_router.sync_physical_modifiers(self.phys_mods,input,&mut messages);
+                        }
+                    }
+                    if was_key&&active {match &event {
+                        Event::KeyDown{scancode:Some(code),repeat:false,..}=>self.key_router.on_consumed_key(*code,true,input,&mut messages),
+                        Event::KeyDown{scancode:Some(_),repeat:true,..}=>self.key_router.cancel_modifiers(input,&mut messages),
+                        Event::KeyUp{scancode:Some(code),keymod,..}=>self.key_router.on_consumed_key_with_mod(*code,*keymod,false,input,&mut messages),
+                        _=>{}
+                    }} else if let Event::KeyUp{scancode:Some(code),keymod,..}=&event {
+                        let msg=match shortcuts::mapped_modifier_for_scancode(*code,self.key_router.keymap()) {
+                            Some(eff)=>input.release_nonrouted_modifier(*code as i32,eff as i32,keymod.intersects(mod_flag_for_scancode(eff))),
+                            None=>input.key_non_modifier(*code as i32,false),
+                        };
+                        if let Some(m)=msg {messages.push(m);}
+                    }
+                    if files_chord {messages.extend(input.release_all());}
+                }
+                continue;
+            }
+            if was_key&&active {
+                drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                if quit || !self.focused {continue;}
+                {
+                    let Window{key_router,canvas,chrome,events,replay_job,phys_keys,phys_mods,held_avoid_left,..}=&mut *self;
+                    let state=&chrome.state;
+                    let prev_submap=key_router.active_submap.clone();
+                    let keymap=key_router.keymap();
+                    let cur_avoid=avoid_left_for_physical_state(phys_keys,*phys_mods);
+                    let mut replay=|op:shortcuts::ReplayOp|{
+                        let held_avoid=match op {
+                            shortcuts::ReplayOp::Hold(held)=>{
+                                if let Some(ev)=held.evdev_key() {
+                                    held_avoid_left.retain(|(k,_)|*k!=ev);
+                                    held_avoid_left.push((ev,cur_avoid));
+                                }
+                                cur_avoid
+                            }
+                            shortcuts::ReplayOp::Release{held,..}=>{
+                                held.evdev_key()
+                                    .and_then(|ev|held_avoid_left.iter().position(|(k,_)|*k==ev).map(|i|held_avoid_left.remove(i).1))
+                                    .unwrap_or(cur_avoid)
+                            }
+                            shortcuts::ReplayOp::Tap(_)=>cur_avoid,
+                        };
+                        start_local_replay(canvas,events,replay_job,op,held_avoid,cur_avoid,shortcuts::replay_keysyms_for_keymap(op.chord(),keymap),prev_submap.clone())
+                    };
+                    match &event {
+                        Event::KeyDown{scancode:Some(code),keymod,repeat,..}=>key_router.handle_key_down_op(*code,*keymod,*repeat,state.grab_keys,
+                            &state.local_shortcuts,&state.remote_shortcuts,input,&mut messages,&mut replay),
+                        Event::KeyUp{scancode:Some(code),keymod,..}=>key_router.handle_key_up_with_mod_op(*code,*keymod,state.grab_keys,true,input,&mut messages,&mut replay),
+                        _=>{}
+                    }
+                }
+                if self.replay_job.is_some() {
+                    self.deferred_events.extend(remaining.by_ref());
+                    if self.deferred_cancels_replay() {
+                        if let Some(job)=self.replay_job.take() {self.cancel_pending_replay(job);}
+                        remaining=std::mem::take(&mut self.deferred_events).into_iter();
+                        continue;
+                    }
+                    break;
+                }
+            } else {
+                let pointer_flush=matches!(event,Event::MouseButtonDown{..}|Event::MouseButtonUp{..}|Event::MouseWheel{..})
+                    || matches!(event,Event::MouseMotion{..})&&input.pointer_held();
+                if self.focused&&!was_key&&pointer_flush {
+                    if active {
+                        if self.key_router.needs_pointer_flush(input,self.chrome.state.grab_keys) {
+                            drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                            if self.focused && !quit {
+                                self.key_router.flush_before_pointer(input,&mut messages,self.chrome.state.grab_keys);
+                            }
+                        }
+                    } else if !self.chrome.menu.open && self.needs_inactive_pointer_flush(input) {
+                        drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+                        if self.focused && !quit {
+                            self.flush_inactive_modifiers_before_pointer(input,&mut messages);
+                        }
+                    }
+                }
+                forward.push(event);
+            }
         }
-        let result=translate_actions(forward,input,viewport,&mut self.focused,&mut self.files);
+        drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
+        if self.routing_active && self.focused && !self.chrome.menu.open {
+            self.key_router.flush_expired(input,&mut messages,self.chrome.state.grab_keys);
+        }
         let size=self.canvas.window().size();
         if size.0>0 && size.1>0 {
             if size!=self.last_window_size {
@@ -115,7 +448,48 @@ impl Window {
             if let Err(e)=self.draw(&frame){log::warn!("Viewer redraw failed: {e}");}
             self.last_frame=Some(frame);
         }else{self.loading_frame(true);}}
-        result
+        (quit,messages)
+    }
+    fn needs_inactive_pointer_flush(&self,input:&Input)->bool{
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        if !input.enabled() {return false}
+        let allow_super=self.chrome.state.grab_keys;
+        let keymap=self.key_router.keymap();
+        for &phys in &self.phys_keys {
+            if let Some(eff)=shortcuts::mapped_modifier_for_scancode(phys,keymap) {
+                if !allow_super && matches!(eff,S::LGui|S::RGui) {continue;}
+                if !input.physical_held(phys as i32) {return true}
+            }
+        }
+        for (scan,flag) in [
+            (S::LCtrl,M::LCTRLMOD),(S::LShift,M::LSHIFTMOD),(S::LAlt,M::LALTMOD),(S::LGui,M::LGUIMOD),
+            (S::RCtrl,M::RCTRLMOD),(S::RShift,M::RSHIFTMOD),(S::RAlt,M::RALTMOD),(S::RGui,M::RGUIMOD),
+        ] {
+            if !allow_super && matches!(scan,S::LGui|S::RGui) {continue;}
+            if self.phys_mods.contains(flag) && !input.modifier_held(scan as i32) {return true}
+        }
+        false
+    }
+    fn flush_inactive_modifiers_before_pointer(&self,input:&mut Input,out:&mut Vec<serde_json::Value>){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        if !input.enabled() {return}
+        let allow_super=self.chrome.state.grab_keys;
+        let keymap=self.key_router.keymap();
+        for &phys in &self.phys_keys {
+            if let Some(eff)=shortcuts::mapped_modifier_for_scancode(phys,keymap) {
+                if !allow_super && matches!(eff,S::LGui|S::RGui) {continue;}
+                if let Some(m)=input.press_nonrouted_modifier(phys as i32,eff as i32) {out.push(m);}
+            }
+        }
+        for (scan,flag) in [
+            (S::LCtrl,M::LCTRLMOD),(S::LShift,M::LSHIFTMOD),(S::LAlt,M::LALTMOD),(S::LGui,M::LGUIMOD),
+            (S::RCtrl,M::RCTRLMOD),(S::RShift,M::RSHIFTMOD),(S::RAlt,M::RALTMOD),(S::RGui,M::RGUIMOD),
+        ] {
+            if !allow_super && matches!(scan,S::LGui|S::RGui) {continue;}
+            if self.phys_mods.contains(flag) && !input.modifier_held(scan as i32) {
+                if let Some(m)=input.press_synthetic_modifier(scan as i32) {out.push(m);}
+            }
+        }
     }
     /// Menu, hotkeys and the control tab. Returns (consumed, needs redraw).
     fn chrome_event(&mut self,event:&Event)->(bool,bool){
@@ -127,6 +501,7 @@ impl Window {
             let chord=keymod.intersects(Mod::LCTRLMOD|Mod::RCTRLMOD)&&keymod.intersects(Mod::LALTMOD|Mod::RALTMOD);
             let command=match code {
                 Scancode::M=>Some(None),
+                Scancode::F=>Some(Some(hud::Command::Files)),
                 Scancode::G=>Some(Some(hud::Command::Stats(!self.chrome.state.stats))),
                 Scancode::K=>Some(Some(hud::Command::GrabKeys(!self.chrome.state.grab_keys))),
                 Scancode::Return=>Some(Some(hud::Command::Fullscreen)),
@@ -136,7 +511,17 @@ impl Window {
                 if !repeat { match command {None=>self.chrome.menu.open^=true,Some(c)=>self.command(c)} }
                 return (true,true)
             }}
-            if self.chrome.menu.open { if *code==Scancode::Escape {self.chrome.menu.open=false;} return (true,true) }
+            if self.chrome.menu.open {
+                if *code==Scancode::Escape && shortcuts::mods_from_sdl(*keymod)==0 {
+                    self.chrome.menu.open=false;
+                    return (true,true);
+                }
+                if !self.shortcut_routing_active() {return (true,true)}
+            }
+            // Local-first keeps Linux system shortcuts on the local desktop. Bound shortcuts are
+            // consumed by the compositor before they reach us; also drop unbound ones so they are
+            // never sent to the remote host. Key-up still passes through to release forwarded keys.
+            if !self.shortcut_routing_active() && !self.chrome.state.grab_keys && is_linux_system_shortcut_with_keymap(*code,*keymod,self.key_router.keymap()) {return (true,false)}
         }
         if !self.chrome.menu.open {
             return match *event {
@@ -174,41 +559,46 @@ impl Window {
                 (true,true)
             },
             Event::MouseButtonUp{..}=>{self.chrome.tab_down=false;if std::mem::take(&mut self.chrome.menu.dragging){hud::save_prefs(&self.chrome.state);}(true,true)},
-            Event::MouseButtonDown{..}|Event::MouseWheel{..}|Event::KeyUp{..}|Event::TextInput{..}=>(true,false),
+            Event::KeyUp{..} if !self.shortcut_routing_active()=>(true,false),
+            Event::MouseButtonDown{..}|Event::MouseWheel{..}|Event::TextInput{..}=>(true,false),
             _=>(false,false),
         }
     }
     /// Local effects happen here; remote ones are drained by `run` through `take_commands`.
     fn command(&mut self,command:hud::Command){
-        let st=&mut self.chrome.state;
-        match command {
-            hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
-            hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
-            hud::Command::FollowRemote(b)=>{
-                st.follow_remote=b;
-                self.resize_pending_at=None;
-                // Official Mac hosts require 原画 to keep the requested resolution; reflect the
-                // effective quality in the HUD and saved prefs instead of overriding only on wire.
-                // Before platform detection, defer the override so a later explicit quality choice
-                // made while loading is not overwritten; `set_mac` applies it in command order.
-                if b { self.follow_quality_pending=false; }
-                else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
-                else { self.follow_quality_pending=true; }
-            }, hud::Command::FollowLocalResize=>{},
-            hud::Command::Volume(v)=>st.volume=v,
-            hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
-            hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
-            hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
-            hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
-            hud::Command::GrabKeys(b)=>{st.grab_keys=b;self.canvas.window_mut().set_keyboard_grab(b);hud::save_prefs(st)},
-            hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
-            hud::Command::Fullscreen=>{
-                st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
-                let _=self.canvas.window_mut().set_fullscreen(mode);
-            },
-            hud::Command::Files=>self.files=true,
-            hud::Command::Disconnect=>{},
+        let mut resync_grab=false;
+        {
+            let st=&mut self.chrome.state;
+            match command {
+                hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
+                hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
+                hud::Command::FollowRemote(b)=>{
+                    st.follow_remote=b;
+                    self.resize_pending_at=None;
+                    // Official Mac hosts require 原画 to keep the requested resolution; reflect the
+                    // effective quality in the HUD and saved prefs instead of overriding only on wire.
+                    // Before platform detection, defer the override so a later explicit quality choice
+                    // made while loading is not overwritten; `set_mac` applies it in command order.
+                    if b { self.follow_quality_pending=false; }
+                    else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
+                    else { self.follow_quality_pending=true; }
+                }, hud::Command::FollowLocalResize=>{},
+                hud::Command::Volume(v)=>st.volume=v,
+                hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
+                hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
+                hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
+                hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
+                hud::Command::GrabKeys(b)=>{st.grab_keys=b;hud::save_prefs(st);resync_grab=true},
+                hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
+                hud::Command::Fullscreen=>{
+                    st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
+                    let _=self.canvas.window_mut().set_fullscreen(mode);
+                },
+                hud::Command::Files=>self.files=true,
+                hud::Command::Disconnect=>{},
+            }
         }
+        if resync_grab {self.sync_keyboard_grab();}
         self.chrome.commands.push(command);
     }
     pub fn take_commands(&mut self)->Vec<hud::Command>{std::mem::take(&mut self.chrome.commands)}
@@ -381,10 +771,502 @@ fn read_clipboard()->Result<Option<String>,()>{
         sdl2::sys::SDL_free(data.cast());Ok(text)
     }
 }
+fn avoid_left_for_physical_state(phys_keys:&[sdl2::keyboard::Scancode],phys_mods:sdl2::keyboard::Mod)->u8{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    let mut mask=0;
+    for (bit,left,right,lflag,rflag) in [
+        (shortcuts::MOD_CTRL,S::LCtrl,S::RCtrl,M::LCTRLMOD,M::RCTRLMOD),
+        (shortcuts::MOD_ALT,S::LAlt,S::RAlt,M::LALTMOD,M::RALTMOD),
+        (shortcuts::MOD_SHIFT,S::LShift,S::RShift,M::LSHIFTMOD,M::RSHIFTMOD),
+        (shortcuts::MOD_SUPER,S::LGui,S::RGui,M::LGUIMOD,M::RGUIMOD),
+    ] {
+        let has_left=phys_keys.contains(&left)||(!phys_keys.contains(&right)&&phys_mods.contains(lflag)&&!phys_mods.contains(rflag));
+        let has_right=phys_keys.contains(&right)||(phys_mods.contains(rflag)&&!phys_keys.contains(&left));
+        if has_left && !has_right { mask|=bit; }
+    }
+    mask
+}
+/// Start replaying a local compositor chord on a worker thread: the run loop keeps ticking
+/// (sending input heartbeats) while the inhibitor is temporarily dropped.
+fn start_local_replay(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,pump:&mut sdl2::EventPump,
+                      job:&mut Option<ReplayJob>,op:shortcuts::ReplayOp,held_avoid:u8,tap_avoid:u8,
+                      keysyms:(u32,u32),prev_submap:String)->bool{
+    canvas.window_mut().set_keyboard_grab(false);
+    pump.pump_events();
+    *job=Some(ReplayJob{op,held_avoid,tap_avoid,keysyms,prev_submap,stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_millis(40))});
+    true
+}
+fn step_phys_state_with_keymap(
+    phys_keys:&mut Vec<sdl2::keyboard::Scancode>,
+    mods:&mut sdl2::keyboard::Mod,
+    event:&Event,
+    keymap:fn(sdl2::keyboard::Scancode)->i32,
+){
+    let mask=phys_mod_mask();
+    match event {
+        Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>{
+            phys_keys.clear();
+            *mods=sdl2::keyboard::Mod::NOMOD;
+        }
+        Event::KeyDown{scancode,keymod,..}=>{
+            if let Some(code)=scancode {
+                if !phys_keys.contains(code) {phys_keys.push(*code);}
+            }
+            let own=scancode.map_or(sdl2::keyboard::Mod::NOMOD,|c|scancode_mod_flag_with_keymap(c,keymap));
+            if own.is_empty() {*mods=*keymod&mask;}
+            else if keymod.is_empty() {mods.insert(own);}
+            else {*mods=(*keymod&mask)|own;}
+        }
+        Event::KeyUp{scancode:Some(code),keymod,..}=>{
+            phys_keys.retain(|c|c!=code);
+            let own=scancode_mod_flag_with_keymap(*code,keymap);
+            if own.is_empty() {
+                *mods=(*keymod&mask)|phys_keys.iter().fold(sdl2::keyboard::Mod::NOMOD,|acc,&k|acc|scancode_mod_flag_with_keymap(k,keymap));
+            } else if !keymod.intersects(own) && !phys_keys.iter().any(|&k|scancode_mod_flag_with_keymap(k,keymap)==own) {
+                mods.remove(own);
+            } else {
+                mods.insert(own);
+            }
+            *mods|=*keymod&mask;
+        }
+        _=>{}
+    }
+}
+fn step_phys_mods(mods:&mut sdl2::keyboard::Mod,event:&Event){
+    let mask=phys_mod_mask();
+    match event {
+        Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>*mods=sdl2::keyboard::Mod::NOMOD,
+        Event::KeyDown{scancode,keymod,..}=>{
+            let own=scancode.map_or(sdl2::keyboard::Mod::NOMOD,scancode_mod_flag);
+            if own.is_empty() {*mods=*keymod&mask;}
+            else if keymod.is_empty() {mods.insert(own);}
+            else {*mods=(*keymod&mask)|own;}
+        }
+        Event::KeyUp{scancode:Some(code),..}=>mods.remove(scancode_mod_flag(*code)),
+        _=>{}
+    }
+}
+fn scancodes_from_phys_mods(mods:sdl2::keyboard::Mod)->Vec<sdl2::keyboard::Scancode>{
+    use sdl2::keyboard::{Mod as M,Scancode as S};
+    let mut out=Vec::new();
+    for (flag,scan) in [
+        (M::LCTRLMOD,S::LCtrl),(M::RCTRLMOD,S::RCtrl),
+        (M::LALTMOD,S::LAlt),(M::RALTMOD,S::RAlt),
+        (M::LSHIFTMOD,S::LShift),(M::RSHIFTMOD,S::RShift),
+        (M::LGUIMOD,S::LGui),(M::RGUIMOD,S::RGui),
+    ] {
+        if mods.intersects(flag) { out.push(scan); }
+    }
+    out
+}
+fn open_physical_state_with_keys(
+    phys_keys:&[sdl2::keyboard::Scancode],
+    mut mods:sdl2::keyboard::Mod,
+    events:&[Event],
+    keymap:fn(sdl2::keyboard::Scancode)->i32,
+)->(Vec<sdl2::keyboard::Scancode>,sdl2::keyboard::Mod){
+    let mut open=phys_keys.to_vec();
+    for sc in scancodes_from_phys_mods(mods) {
+        let flag=mod_flag_for_scancode(sc);
+        if !open.iter().any(|&k|scancode_mod_flag_with_keymap(k,keymap)==flag) && !open.contains(&sc) {
+            open.push(sc);
+        }
+    }
+    for event in events {
+        step_phys_state_with_keymap(&mut open,&mut mods,event,keymap);
+        if let Event::KeyDown{repeat:false,..}=event {
+            let cur_mods=mods;
+            open.retain(|c|{let f=scancode_mod_flag_with_keymap(*c,keymap);f.is_empty()||cur_mods.intersects(f)});
+            for sc in scancodes_from_phys_mods(cur_mods) {
+                let flag=mod_flag_for_scancode(sc);
+                if !open.iter().any(|&k|scancode_mod_flag_with_keymap(k,keymap)==flag) && !open.contains(&sc) {
+                    open.push(sc);
+                }
+            }
+        }
+    }
+    (open,mods)
+}
+fn open_physical_state(mods:sdl2::keyboard::Mod,events:&[Event])->(Vec<sdl2::keyboard::Scancode>,sdl2::keyboard::Mod){
+    open_physical_state_with_keys(&[],mods,events,shortcuts::active_keycode_for_scancode)
+}
+fn open_physical_downs(events:&[Event])->Vec<sdl2::keyboard::Scancode>{
+    open_physical_state(sdl2::keyboard::Mod::NOMOD,events).0
+}
+fn filter_replay_events(op:shortcuts::ReplayOp,events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    filter_replay_events_with_retained(op,&[],events)
+}
+fn replay_prefix_mods_match(mod_seq:&[sdl2::keyboard::Scancode],step:usize,keymod:sdl2::keyboard::Mod,allowed_mods:u8)->bool{
+    let mut acc=0u8;
+    for &scan in &mod_seq[..=step] {
+        acc|=shortcuts::modifier_bit(scan).unwrap_or(0);
+    }
+    let mods=shortcuts::mods_from_sdl(keymod);
+    (mods&!allowed_mods)==0 && (mods&acc)==acc
+}
+enum StagedReplayEvent {
+    Down{step:usize,code:sdl2::keyboard::Scancode,repeat:bool,ev:Event},
+    Up{code:sdl2::keyboard::Scancode,ev:Event},
+    Other(Event),
+}
+fn flush_staged_replay(
+    staged:&mut Vec<StagedReplayEvent>,
+    physical_down:&mut Vec<sdl2::keyboard::Scancode>,
+    phys_mods:&mut sdl2::keyboard::Mod,
+    kept:&mut Vec<Event>,
+){
+    for item in staged.drain(..) {
+        match item {
+            StagedReplayEvent::Down{code,repeat,ev,..}=>{
+                step_phys_mods(phys_mods,&ev);
+                if !repeat && !physical_down.contains(&code) {
+                    physical_down.push(code);
+                }
+                kept.push(ev);
+            }
+            StagedReplayEvent::Up{code,ev}=>{
+                step_phys_mods(phys_mods,&ev);
+                if let Some(pos)=physical_down.iter().position(|c|*c==code) {
+                    physical_down.swap_remove(pos);
+                }
+                kept.push(ev);
+            }
+            StagedReplayEvent::Other(ev)=>{
+                step_phys_mods(phys_mods,&ev);
+                kept.push(ev);
+            }
+        }
+    }
+}
+fn keep_staged_other_events(
+    staged:&mut Vec<StagedReplayEvent>,
+    phys_mods:&mut sdl2::keyboard::Mod,
+    kept:&mut Vec<Event>,
+){
+    for item in staged.drain(..) {
+        if let StagedReplayEvent::Other(ev)=item {
+            step_phys_mods(phys_mods,&ev);
+            kept.push(ev);
+        }
+    }
+}
+fn is_virtual_echo_release(
+    chord:Shortcut,
+    code:sdl2::keyboard::Scancode,
+    keymod:sdl2::keyboard::Mod,
+    phys_mods:sdl2::keyboard::Mod,
+    tail:&[Event],
+)->bool{
+    for next in tail {
+        match next {
+            Event::KeyDown{scancode:Some(c),repeat:false,..} if *c==code=>break,
+            Event::KeyUp{scancode:Some(c),..} if *c==code=>return true,
+            _=>{}
+        }
+    }
+    let self_bit=shortcuts::modifier_bit(code).unwrap_or(0);
+    let virt_base=chord.mods&!self_bit;
+    let phys_base=shortcuts::mods_from_sdl(phys_mods)&!self_bit;
+    let up_base=shortcuts::mods_from_sdl(keymod)&!self_bit;
+    if code==chord.key {
+        virt_base!=phys_base && up_base==virt_base
+    } else {
+        up_base!=phys_base && (up_base&!virt_base)==0 && (virt_base==0 || up_base!=0)
+    }
+}
+fn is_virtual_hold_release(
+    held:Shortcut,
+    code:sdl2::keyboard::Scancode,
+    keymod:sdl2::keyboard::Mod,
+    phys_mods:sdl2::keyboard::Mod,
+    physical_down:&[sdl2::keyboard::Scancode],
+    preseeded_hold_up:&[sdl2::keyboard::Scancode],
+    tail:&[Event],
+)->bool{
+    for next in tail {
+        match next {
+            Event::KeyDown{scancode:Some(c),repeat:false,..} if *c==code=>break,
+            Event::KeyUp{scancode:Some(c),..} if *c==code=>return true,
+            _=>{}
+        }
+    }
+    let companion=preseeded_hold_up.iter().any(|other|{
+        if *other==code || physical_down.contains(other) {return false;}
+        for next in tail {
+            match next {
+                Event::KeyDown{scancode:Some(c),repeat:false,..} if c==other=>return false,
+                Event::KeyUp{scancode:Some(c),..} if c==other=>return true,
+                _=>{}
+            }
+        }
+        false
+    });
+    if companion {return true;}
+    let self_bit=shortcuts::modifier_bit(code).unwrap_or(0);
+    let virt_base=held.mods&!self_bit;
+    let phys_base=shortcuts::mods_from_sdl(phys_mods)&!self_bit;
+    let up_base=shortcuts::mods_from_sdl(keymod)&!self_bit;
+    if code==held.key {
+        virt_base!=phys_base && up_base==virt_base
+    } else {
+        up_base!=phys_base && (up_base&!virt_base)==0 && (virt_base==0 || up_base!=0)
+    }
+}
+fn filter_replay_events_with_retained(op:shortcuts::ReplayOp,initial_retained:&[sdl2::keyboard::Scancode],
+                                      events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    let mut mods=sdl2::keyboard::Mod::NOMOD;
+    for &code in initial_retained { mods.insert(scancode_mod_flag(code)); }
+    filter_replay_events_with_state(op,initial_retained,mods,events)
+}
+fn filter_replay_events_with_state(op:shortcuts::ReplayOp,initial_retained:&[sdl2::keyboard::Scancode],
+                                   phys_mods:sdl2::keyboard::Mod,
+                                   events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    let avoid=avoid_left_for_physical_state(initial_retained,phys_mods);
+    filter_replay_events_with_avoid(op,avoid,avoid,initial_retained,phys_mods,events)
+}
+fn filter_replay_events_with_avoid(op:shortcuts::ReplayOp,held_avoid:u8,tap_avoid:u8,
+                                   initial_retained:&[sdl2::keyboard::Scancode],
+                                   mut phys_mods:sdl2::keyboard::Mod,
+                                   events:impl IntoIterator<Item=Event>)->Vec<Event>{
+    let events:Vec<Event>=events.into_iter().collect();
+    let chord=op.chord();
+    let mod_seq=shortcuts::replay_injected_modifier_scancodes_avoiding(chord,tap_avoid);
+    let allowed_mods=chord.mods|shortcuts::modifier_bit(chord.key).unwrap_or(0);
+    let mut echoed_replay_up=Vec::with_capacity(5);
+    let mut preseeded_hold_up=Vec::with_capacity(5);
+    let mut staged:Vec<StagedReplayEvent>=Vec::new();
+    let mut staged_full=false;
+    let mut physical_down=initial_retained.to_vec();
+    for sc in scancodes_from_phys_mods(phys_mods) {
+        let flag=mod_flag_for_scancode(sc);
+        if !physical_down.iter().any(|&k|scancode_mod_flag(k)==flag) && !physical_down.contains(&sc) {
+            physical_down.push(sc);
+        }
+    }
+    if let shortcuts::ReplayOp::Release{held,..}=op {
+        preseeded_hold_up.extend(shortcuts::replay_injected_scancodes_avoiding(held,held_avoid));
+    }
+    let allow_down=!matches!(op,shortcuts::ReplayOp::Release{held,chord} if held==chord);
+    let allow_up=!matches!(op,shortcuts::ReplayOp::Hold(_));
+    let mut replay_done=false;
+    let mut kept=Vec::with_capacity(events.len());
+    for idx in 0..events.len() {
+        let event=events[idx].clone();
+        if allow_down && !replay_done {
+            let has_staged_ups=staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{..}));
+            match &event {
+                Event::KeyDown{scancode:Some(code),keymod,repeat,..} if !has_staged_ups=>{
+                    if *code==chord.key && shortcuts::is_replay_generated_key_avoiding(chord,tap_avoid,*code,*keymod) {
+                        for item in staged.drain(..) {
+                            match item {
+                                StagedReplayEvent::Down{code:sc,..}=>if allow_up { echoed_replay_up.push(sc); },
+                                StagedReplayEvent::Up{..}=>{}
+                                StagedReplayEvent::Other(ev)=>{
+                                    step_phys_mods(&mut phys_mods,&ev);
+                                    kept.push(ev);
+                                }
+                            }
+                        }
+                        if allow_up { echoed_replay_up.push(*code); }
+                        staged_full=false;
+                        replay_done=true;
+                        continue;
+                    }
+                    let min_step=staged.iter().rev().find_map(|i|match i{
+                        StagedReplayEvent::Down{step,..}=>Some(step+1),
+                        _=>None,
+                    }).unwrap_or(0);
+                    if let Some(rel)=mod_seq.get(min_step..).and_then(|s|s.iter().position(|c|c==code)) {
+                        let step=min_step+rel;
+                        if replay_prefix_mods_match(&mod_seq,step,*keymod,allowed_mods) {
+                            staged_full|=shortcuts::is_replay_generated_key_avoiding(chord,tap_avoid,*code,*keymod);
+                            staged.push(StagedReplayEvent::Down{step,code:*code,repeat:*repeat,ev:event});
+                            continue;
+                        }
+                    }
+                }
+                Event::KeyUp{scancode:Some(code),..}
+                    if !staged.is_empty() && allow_up && staged_full
+                        && staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count()==mod_seq.len()
+                        && staged.iter().any(|i|matches!(i,StagedReplayEvent::Down{code:sc,..} if sc==code))
+                        && !staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{code:sc,..} if sc==code))=>
+                {
+                    staged.push(StagedReplayEvent::Up{code:*code,ev:event});
+                    let down_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count();
+                    let up_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Up{..})).count();
+                    if up_cnt==down_cnt {
+                        keep_staged_other_events(&mut staged,&mut phys_mods,&mut kept);
+                        staged_full=false;
+                        replay_done=true;
+                    }
+                    continue;
+                }
+                _ if !staged.is_empty()
+                    && !matches!(event,
+                        Event::KeyDown{..}|Event::KeyUp{..}
+                        |Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}
+                    )=>
+                {
+                    staged.push(StagedReplayEvent::Other(event));
+                    continue;
+                }
+                _=>{}
+            }
+        }
+        if !staged.is_empty() {
+            flush_staged_replay(&mut staged,&mut physical_down,&mut phys_mods,&mut kept);
+            staged_full=false;
+        }
+        match &event {
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                if !physical_down.contains(code) {
+                    physical_down.push(*code);
+                }
+            }
+            Event::KeyUp{scancode:Some(code),keymod,..}=>{
+                let in_phys=physical_down.iter().position(|c|c==code);
+                if allow_up {
+                    if let Some(pos)=echoed_replay_up.iter().position(|c|c==code) {
+                        if let Some(p)=in_phys {
+                            if is_virtual_echo_release(chord,*code,*keymod,phys_mods,&events[idx+1..]) {
+                                echoed_replay_up.swap_remove(pos);
+                                if *code!=chord.key {
+                                    echoed_replay_up.retain(|c|*c!=chord.key);
+                                }
+                                continue;
+                            }
+                            physical_down.swap_remove(p);
+                            echoed_replay_up.swap_remove(pos);
+                            if let Some(h)=preseeded_hold_up.iter().position(|c|c==code) {
+                                preseeded_hold_up.swap_remove(h);
+                            }
+                        } else {
+                            echoed_replay_up.swap_remove(pos);
+                            if *code!=chord.key {
+                                echoed_replay_up.retain(|c|*c!=chord.key);
+                            }
+                            continue;
+                        }
+                    } else if let Some(h)=preseeded_hold_up.iter().position(|c|c==code) {
+                        let held=match op {shortcuts::ReplayOp::Release{held,..}=>held,_=>chord};
+                        if let Some(p)=in_phys {
+                            if is_virtual_hold_release(held,*code,*keymod,phys_mods,&physical_down,&preseeded_hold_up,&events[idx+1..]) {
+                                preseeded_hold_up.swap_remove(h);
+                                if *code!=held.key {
+                                    preseeded_hold_up.retain(|c|*c!=held.key);
+                                }
+                                continue;
+                            }
+                            physical_down.swap_remove(p);
+                            preseeded_hold_up.swap_remove(h);
+                        } else {
+                            preseeded_hold_up.swap_remove(h);
+                            if *code!=held.key {
+                                preseeded_hold_up.retain(|c|*c!=held.key);
+                            }
+                            continue;
+                        }
+                    } else if let Some(p)=in_phys {
+                        physical_down.swap_remove(p);
+                    }
+                } else if let Some(p)=in_phys {
+                    physical_down.swap_remove(p);
+                }
+            }
+            _=>{}
+        }
+        step_phys_mods(&mut phys_mods,&event);
+        kept.push(event);
+    }
+    let down_cnt=staged.iter().filter(|i|matches!(i,StagedReplayEvent::Down{..})).count();
+    let has_up=staged.iter().any(|i|matches!(i,StagedReplayEvent::Up{..}));
+    if !allow_up && staged_full && down_cnt==mod_seq.len() && !has_up {
+        keep_staged_other_events(&mut staged,&mut phys_mods,&mut kept);
+    } else {
+        flush_staged_replay(&mut staged,&mut physical_down,&mut phys_mods,&mut kept);
+    }
+    kept
+}
+fn coalesce_repeat_events(events:Vec<Event>)->Vec<Event>{
+    if !events.iter().any(|e|matches!(e,Event::KeyDown{repeat:true,..})) {return events}
+    let mut kept_rev=Vec::with_capacity(events.len());
+    let mut seen_repeat=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut cancelled_repeat=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut cancel_all=false;
+    for event in events.into_iter().rev() {
+        match &event {
+            Event::Quit{..}|Event::Window{win_event:WindowEvent::Close|WindowEvent::FocusLost,..}=>{
+                cancel_all=true;
+            }
+            Event::KeyUp{scancode:Some(code),..}=>{
+                if !cancelled_repeat.contains(code) {cancelled_repeat.push(*code);}
+                seen_repeat.retain(|c|c!=code);
+            }
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                cancelled_repeat.retain(|c|c!=code);
+                seen_repeat.retain(|c|c!=code);
+            }
+            Event::KeyDown{scancode:Some(code),repeat:true,..}=>{
+                if cancel_all || cancelled_repeat.contains(code) || seen_repeat.contains(code) {
+                    continue;
+                }
+                seen_repeat.push(*code);
+            }
+            _=>{}
+        }
+        kept_rev.push(event);
+    }
+    let mut fresh_press=Vec::<sdl2::keyboard::Scancode>::new();
+    let mut out=Vec::with_capacity(kept_rev.len());
+    for event in kept_rev.into_iter().rev() {
+        match &event {
+            Event::KeyDown{scancode:Some(code),repeat:false,..}=>{
+                if !fresh_press.contains(code) {fresh_press.push(*code);}
+            }
+            Event::KeyUp{scancode:Some(code),..}=>fresh_press.retain(|c|c!=code),
+            Event::KeyDown{scancode:Some(code),repeat:true,..} if fresh_press.contains(code)=>continue,
+            _=>{}
+        }
+        out.push(event);
+    }
+    out
+}
+fn is_motion_message(m:&serde_json::Value)->bool{
+    m.get("action").and_then(serde_json::Value::as_str)==Some("mouse_move_absolute")
+}
+fn push_coalesced_message(messages:&mut Vec<serde_json::Value>,m:serde_json::Value){
+    if is_motion_message(&m) && messages.last().is_some_and(is_motion_message) {messages.pop();}
+    messages.push(m);
+}
+fn drain_forward_with_keymap(
+    forward:&mut Vec<Event>,
+    input:&mut Input,
+    viewport:Viewport,
+    focused:&mut bool,
+    files:&mut bool,
+    quit:&mut bool,
+    messages:&mut Vec<serde_json::Value>,
+    keymap:fn(sdl2::keyboard::Scancode)->i32,
+){
+    if forward.is_empty(){return}
+    let(q,m)=translate_actions_with_keymap(std::mem::take(forward),input,viewport,focused,files,keymap);
+    *quit|=q;
+    for msg in m {push_coalesced_message(messages,msg);}
+}
 fn translate(events:impl IntoIterator<Item=Event>,input:&mut Input,viewport:Viewport,focused:&mut bool)->(bool,Vec<serde_json::Value>){
     translate_actions(events,input,viewport,focused,&mut false)
 }
 fn translate_actions(events:impl IntoIterator<Item=Event>,input:&mut Input,viewport:Viewport,focused:&mut bool,files:&mut bool)->(bool,Vec<serde_json::Value>){
+    translate_actions_with_keymap(events,input,viewport,focused,files,shortcuts::active_keycode_for_scancode)
+}
+fn translate_actions_with_keymap(
+    events:impl IntoIterator<Item=Event>,
+    input:&mut Input,
+    viewport:Viewport,
+    focused:&mut bool,
+    files:&mut bool,
+    keymap:fn(sdl2::keyboard::Scancode)->i32,
+)->(bool,Vec<serde_json::Value>){
         let mut messages=Vec::new();let mut quit=false;
         for event in events{
             let message=match event {
@@ -401,10 +1283,20 @@ fn translate_actions(events:impl IntoIterator<Item=Event>,input:&mut Input,viewp
                     // FocusLost releases remote keys, while a modifier may remain physically held.
                     // SDL_Keysym.mod is the event-time snapshot: restore it before the next key,
                     // without querying the final state of a whole polled batch or typing text.
-                    if !(224..=231).contains(&(s as i32)){messages.extend(sync_modifiers(input,keymod));}
-                    input.key(s as i32,true)
+                    match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(eff)=>input.press_nonrouted_modifier(s as i32,eff as i32),
+                        None=>{
+                            messages.extend(sync_modifiers(input,keymod));
+                            input.key_non_modifier(s as i32,true)
+                        }
+                    }
                 },
-                Event::KeyUp{scancode:Some(s),..}=>input.key(s as i32,false),
+                Event::KeyUp{scancode:Some(s),keymod,..}=>{
+                    match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(eff)=>input.release_nonrouted_modifier(s as i32,eff as i32,keymod.intersects(mod_flag_for_scancode(eff))),
+                        None=>input.key_non_modifier(s as i32,false),
+                    }
+                },
                 Event::MouseMotion{x,y,..}=>viewport.motion(x as f64,y as f64),
                 Event::MouseButtonDown{mouse_btn,..}=>button(mouse_btn).and_then(|b|input.button(b,true)),
                 Event::MouseButtonUp{mouse_btn,..}=>button(mouse_btn).and_then(|b|input.button(b,false)),
@@ -416,9 +1308,7 @@ fn translate_actions(events:impl IntoIterator<Item=Event>,input:&mut Input,viewp
             };if let Some(m)=message{
                 // Several motions in one poll: only the newest position matters. Sending each one
                 // queues a drag behind itself on a slow (relayed) path; clicks keep their order.
-                let motion=|m:&serde_json::Value|m.get("action").and_then(serde_json::Value::as_str)==Some("mouse_move_absolute");
-                if motion(&m) && messages.last().is_some_and(motion) {messages.pop();}
-                messages.push(m);
+                push_coalesced_message(&mut messages,m);
             }
         } (quit,messages)
 }
@@ -431,7 +1321,7 @@ fn sync_modifiers(input:&mut Input,keymod:sdl2::keyboard::Mod)->Vec<serde_json::
     // Release stale modifiers before pressing new ones. Input deduplicates transitions.
     // Caps/Num/Scroll Lock and MODE are not physical held modifiers.
     for down in [false,true]{for (scan,flag) in modifiers{
-        if keymod.contains(flag)==down{out.extend(input.key(scan,down));}
+        if keymod.contains(flag)==down{out.extend(input.sync_modifier(scan,down));}
     }}out
 }
 
@@ -521,7 +1411,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let deadline=tokio::time::sleep(std::time::Duration::from_secs(30));tokio::pin!(deadline);
     window.set_stage(crate::i18n::s("正在传输画面…","Waiting for the remote picture…"));
     if let Some(playback)=audio.as_mut(){playback.volume=window.state().volume;}
-    if window.state().grab_keys {window.canvas.window_mut().set_keyboard_grab(true);}
+    window.sync_keyboard_grab();
     let started=std::time::Instant::now();let mut seq=3_000_000u64;
     let mut last=(0u64,0u64,0u64,0u64,std::time::Instant::now());
     let mut codec_name="--";
@@ -920,6 +1810,69 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             assert!(input.release_all().is_empty());
         }
     }
+    #[test] fn non_router_shared_mapped_modifiers_preserve_hold_until_all_physical_keys_release(){
+        fn nocaps(code:S)->i32{
+            if code==S::CapsLock { S::LCtrl as i32 | (1<<30) } else { shortcuts::active_keycode_for_scancode(code) }
+        }
+        let vp=Viewport::fit((800,600),(1920,1080));
+        // Hold LCtrl, press/release CapsLock (both Control_L), then click/scroll before releasing LCtrl.
+        let mut input=Input::default();let mut focused=true;let mut files=false;
+        let (_,out1)=translate_actions_with_keymap([
+            key(S::LCtrl,true,M::LCTRLMOD),
+            key(S::CapsLock,true,M::LCTRLMOD),
+            key(S::CapsLock,false,M::NOMOD),
+            Event::MouseButtonDown{timestamp:0,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:400,y:300},
+            Event::MouseButtonUp{timestamp:0,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:400,y:300},
+            Event::MouseWheel{timestamp:0,window_id:1,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:400,mouse_y:300},
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert!(input.key_held(S::LCtrl as i32),"{out1:?}");
+        assert_eq!(out1[0],serde_json::json!({"action":"kbd_press","key":0xa2}));
+        assert!(!out1.iter().any(|m|m["action"]=="kbd_release"),"{out1:?}");
+        let (_,out2)=translate_actions_with_keymap([key(S::LCtrl,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out2,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Reverse order: hold CapsLock, press/release LCtrl, then release CapsLock.
+        let (_,out3)=translate_actions_with_keymap([
+            key(S::CapsLock,true,M::LCTRLMOD),
+            key(S::LCtrl,true,M::LCTRLMOD),
+            key(S::LCtrl,false,M::NOMOD),
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out3,vec![serde_json::json!({"action":"kbd_press","key":0xa2})]);
+        assert!(input.key_held(S::LCtrl as i32));
+        let (_,out4)=translate_actions_with_keymap([key(S::CapsLock,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out4,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(input.release_all().is_empty());
+        // Refocus with CapsLock held, tap C (creates Synthetic(LCtrl)), press LCtrl, then release both.
+        for release_caps_first in [true,false] {
+            let mut input=Input::default();let mut focused=false;let mut files=false;
+            let (_,out5)=translate_actions_with_keymap([
+                focus(WindowEvent::FocusGained),
+                key(S::C,true,M::LCTRLMOD),
+                key(S::C,false,M::LCTRLMOD),
+                key(S::LCtrl,true,M::LCTRLMOD),
+            ],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert_eq!(codes(&out5),vec![("kbd_press",0xa2),("kbd_press",0x43),("kbd_release",0x43)]);
+            let (first,second)=if release_caps_first{(S::CapsLock,S::LCtrl)}else{(S::LCtrl,S::CapsLock)};
+            let (_,out6)=translate_actions_with_keymap([key(first,false,M::LCTRLMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert!(out6.is_empty()&&input.key_held(S::LCtrl as i32),"release_caps_first={release_caps_first}: {out6:?}");
+            let (_,out7)=translate_actions_with_keymap([key(second,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+            assert_eq!(out7,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+            assert!(!input.key_held(S::LCtrl as i32));
+        }
+        // Refocus with both CapsLock and LCtrl already held, tap C, release CapsLock, then release LCtrl.
+        let mut input=Input::default();let mut focused=false;let mut files=false;
+        let (_,out8)=translate_actions_with_keymap([
+            focus(WindowEvent::FocusGained),
+            key(S::C,true,M::LCTRLMOD),
+            key(S::C,false,M::LCTRLMOD),
+            key(S::CapsLock,false,M::LCTRLMOD),
+        ],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(codes(&out8),vec![("kbd_press",0xa2),("kbd_press",0x43),("kbd_release",0x43)]);
+        assert!(input.key_held(S::LCtrl as i32));
+        let (_,out9)=translate_actions_with_keymap([key(S::LCtrl,false,M::NOMOD)],&mut input,vp,&mut focused,&mut files,nocaps);
+        assert_eq!(out9,vec![serde_json::json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+    }
 }
 
 #[cfg(test)] mod tests {
@@ -1136,6 +2089,20 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let (_,out)=translate([focus(WindowEvent::FocusGained),key,Event::Quit{timestamp:0}],&mut input,v,&mut focused);
         assert_eq!(out.len(),2);assert_eq!(out[0]["action"],"kbd_press");assert_eq!(out[1]["action"],"kbd_release");
     }
+    #[test] fn linux_system_shortcuts_match_official_set(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        for (code,mods) in [
+            (S::LGui,M::NOMOD),(S::RGui,M::NOMOD),(S::A,M::LGUIMOD),(S::Tab,M::RGUIMOD|M::LSHIFTMOD),
+            (S::Tab,M::LALTMOD),(S::Tab,M::RALTMOD|M::RSHIFTMOD),(S::Escape,M::LALTMOD),
+            (S::F4,M::LALTMOD),(S::Escape,M::LCTRLMOD),(S::Escape,M::LCTRLMOD|M::LSHIFTMOD),
+            (S::PrintScreen,M::NOMOD),(S::C,M::LCTRLMOD|M::LGUIMOD),
+        ] {assert!(is_linux_system_shortcut(code,mods),"{code:?} {mods:?}");}
+        for (code,mods) in [
+            (S::A,M::NOMOD),(S::A,M::LCTRLMOD),(S::A,M::LALTMOD),(S::Tab,M::LCTRLMOD),
+            (S::Tab,M::LALTMOD|M::LCTRLMOD),(S::Escape,M::LALTMOD|M::LSHIFTMOD),
+            (S::F4,M::LALTMOD|M::LSHIFTMOD),(S::PrintScreen,M::LSHIFTMOD),
+        ] {assert!(!is_linux_system_shortcut(code,mods),"{code:?} {mods:?}");}
+    }
     // macOS: SDL video must start on the main thread, which the test harness does not use; CI runs it on Linux.
     #[cfg_attr(target_os="macos",ignore)]
     #[test] fn grab_keys_shortcut_toggles_state(){
@@ -1162,6 +2129,8 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         use sdl2::keyboard::{Scancode as S,Mod as M};
         let mut window=Window::new().unwrap();
         assert!(!window.state().grab_keys);
+        let super_tab=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::Tab),keymod:M::LALTMOD,repeat:false};
+        assert_eq!(window.chrome_event(&super_tab),(true,false),"local-first consumes system shortcuts");
         let key=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::K),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false};
         let (consumed,changed)=window.chrome_event(&key);
         assert!(consumed && changed);
@@ -1169,18 +2138,952 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let mut reloaded=hud::State::default();
         hud::load_prefs(&mut reloaded);
         assert!(reloaded.grab_keys);
+        assert_eq!(window.chrome_event(&super_tab),(false,false),"remote-first forwards system shortcuts");
         let (consumed,changed)=window.chrome_event(&key);
         assert!(consumed && changed);
         assert!(!window.state().grab_keys);
         hud::load_prefs(&mut reloaded);
         assert!(!reloaded.grab_keys);
+        window.chrome.state.grab_keys=true;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        assert!(window.shortcut_routing_active());
+        let files_key=Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false};
+        let (consumed,changed)=window.chrome_event(&files_key);
+        assert!(consumed && changed);
+        assert!(window.files);
+        assert!(window.take_commands().contains(&hud::Command::Files));
         if let Some(dir)=custom_dir{
             let _=std::fs::remove_dir_all(&dir);
             std::env::remove_var("UU_CONFIG");
         }
     }
+    #[test] fn filter_replay_events_drops_synthetic_keyups_and_keeps_physical_ctrl_for_click(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let chord=Shortcut::parse("Ctrl+F").unwrap();
+        let mut input=Input::new(false);
+        let mut router=ShortcutRouter::new();
+        let local=[chord];
+        let mut out=Vec::new();
+        router.handle_key_down(S::LCtrl,M::LCTRLMOD,false,true,&local,&[],&mut input,&mut out,&mut |_|true);
+        router.handle_key_down(S::F,M::LCTRLMOD,false,true,&local,&[],&mut input,&mut out,&mut |_|true);
+        assert!(out.is_empty());
+        // The virtual keyboard emits LCtrl down, F down/up, LCtrl up while physical LCtrl stays held;
+        // also ensure a physical RCtrl release in the same batch is preserved.
+        let synthetic=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:true},
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let remaining=filter_replay_events(shortcuts::ReplayOp::Tap(chord),synthetic);
+        assert_eq!(remaining.len(),1,"only non-injected RCtrl release should remain: {remaining:?}");
+        assert!(router.needs_pointer_flush(&input,true));
+        router.flush_before_pointer(&mut input,&mut out,true);
+        assert_eq!(out,vec![json!({"action":"kbd_press","key":0xa2})]);
+        assert!(!router.needs_pointer_flush(&input,true));
+        // When the compositor consumes Super+F without echoing it, an ordinary physical F tap keeps its release.
+        let physical_f=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept=filter_replay_events(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap()),physical_f);
+        assert_eq!(kept.len(),2,"physical press and release must stay paired: {kept:?}");
+        // Mismatched held/release replay (e.g. CapsLock remapped to Escape paired with code:66 release)
+        // filters both the held Escape release and the tapped CapsLock press+release.
+        let esc=Shortcut{mods:0,key:S::Escape};
+        let caps=Shortcut{mods:0,key:S::CapsLock};
+        let mismatched=vec![
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let after_mismatch=filter_replay_events(shortcuts::ReplayOp::Release{held:esc,chord:caps},mismatched);
+        assert_eq!(after_mismatch.len(),1,"only unrelated F8 release should remain: {after_mismatch:?}");
+        assert!(matches!(after_mismatch[0],Event::KeyUp{scancode:Some(S::F8),..}));
+        // When the compositor consumes a paired Super+F8 release without echoing it, an ordinary
+        // physical F8 tap queued during release replay keeps both its press and release.
+        let super_f8=Shortcut::parse("Super+F8").unwrap();
+        let physical_f8=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_f8=filter_replay_events(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},physical_f8);
+        assert_eq!(kept_f8.len(),2,"physical F8 tap during release replay must stay paired: {kept_f8:?}");
+        // Same physical F8 tap split across Wait (KeyDown in deferred_events) and Inject (KeyUp polled after injection).
+        let wait_deferred=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let inject_polled=vec![
+            Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let retained=open_physical_downs(&wait_deferred);
+        let kept_split=filter_replay_events_with_retained(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},&retained,inject_polled);
+        assert_eq!(kept_split.len(),1,"split physical F8 release must be preserved: {kept_split:?}");
+        // Typing physical Shift+W (without Super) while Super+Shift+F is replaying and consumed
+        // by the compositor must keep both LShift press and LShift release so Shift never sticks remotely.
+        let super_shift_f=Shortcut::parse("Super+Shift+F").unwrap();
+        let physical_shift_w=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:2,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_shift_w=filter_replay_events(shortcuts::ReplayOp::Tap(super_shift_f),physical_shift_w);
+        assert_eq!(kept_shift_w.len(),4,"physical Shift+W must keep all four events: {kept_shift_w:?}");
+        let mut input2=Input::new(false);
+        let mut router2=ShortcutRouter::new();
+        let mut out2=Vec::new();
+        for ev in kept_shift_w {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>router2.handle_key_down(c,keymod,repeat,true,&[super_shift_f],&[],&mut input2,&mut out2,&mut |_|true),
+                Event::KeyUp{scancode:Some(c),..}=>router2.handle_key_up(c,true,true,&mut input2,&mut out2,&mut |_|true),
+                _=>{}
+            }
+        }
+        assert_eq!(out2,vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        assert!(!input2.key_held(S::LShift as i32));
+        // An echoed multi-modifier replay whose SDL keymod accumulates incrementally still drops cleanly.
+        let incremental_echo=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD|M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LSHIFTMOD|M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LSHIFTMOD|M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
+        ];
+        assert!(filter_replay_events(shortcuts::ReplayOp::Tap(super_shift_f),incremental_echo).is_empty());
+        // Typing physical Ctrl+Shift+W while Ctrl+Shift+F is replaying and consumed by the compositor
+        // (and Ctrl+W while Ctrl+F is replaying) must keep all modifier presses and releases paired.
+        let ctrl_shift_f=Shortcut::parse("Ctrl+Shift+F").unwrap();
+        let physical_ctrl_shift_w=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_csw=filter_replay_events(shortcuts::ReplayOp::Tap(ctrl_shift_f),physical_ctrl_shift_w);
+        assert_eq!(kept_csw.len(),6,"physical Ctrl+Shift+W must keep all six events: {kept_csw:?}");
+        let mut input3=Input::new(false);
+        let mut router3=ShortcutRouter::new();
+        let mut out3=Vec::new();
+        for ev in kept_csw {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>router3.handle_key_down(c,keymod,repeat,true,&[ctrl_shift_f],&[],&mut input3,&mut out3,&mut |_|true),
+                Event::KeyUp{scancode:Some(c),..}=>router3.handle_key_up(c,true,true,&mut input3,&mut out3,&mut |_|true),
+                _=>{}
+            }
+        }
+        assert_eq!(out3,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+            json!({"action":"kbd_release","key":0xa0}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
+        assert!(!input3.key_held(S::LCtrl as i32) && !input3.key_held(S::LShift as i32));
+        let physical_ctrl_w=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:2,window_id:1,keycode:None,scancode:Some(S::W),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_cw=filter_replay_events(shortcuts::ReplayOp::Tap(chord),physical_ctrl_w);
+        assert_eq!(kept_cw.len(),4,"physical Ctrl+W must keep all four events: {kept_cw:?}");
+        // When the user releases physical Super+F during the 40-ms wait and the compositor consumes
+        // the injected F while delivering Super down/up transitions, no remote Win tap may leak.
+        let super_f=Shortcut::parse("Super+F").unwrap();
+        let mut input4=Input::new(false);
+        let mut router4=ShortcutRouter::new();
+        let mut out4=Vec::new();
+        router4.handle_key_down(S::LGui,M::LGUIMOD,false,true,&[super_f],&[],&mut input4,&mut out4,&mut |_|true);
+        router4.handle_key_down(S::F,M::LGUIMOD,false,true,&[super_f],&[],&mut input4,&mut out4,&mut |_|true);
+        assert!(out4.is_empty());
+        let wait_releases=vec![
+            Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:2,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ];
+        let compositor_mod_echo=vec![
+            Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ];
+        let retained4=open_physical_downs(&wait_releases);
+        let filtered4=filter_replay_events_with_retained(shortcuts::ReplayOp::Tap(super_f),&retained4,compositor_mod_echo);
+        assert!(filtered4.is_empty(),"modifier-only echo of compositor-consumed Super+F must drop: {filtered4:?}");
+        for ev in wait_releases.into_iter().chain(filtered4) {
+            if let Event::KeyUp{scancode:Some(c),..}=ev {
+                router4.handle_key_up(c,true,true,&mut input4,&mut out4,&mut |_|true);
+            }
+        }
+        assert!(out4.is_empty(),"no remote Win tap may emit after blacklisted Super+F: {out4:?}");
+        let multi_mod_only_echo=vec![
+            Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD|M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:2,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
+        ];
+        assert!(filter_replay_events(shortcuts::ReplayOp::Tap(super_shift_f),multi_mod_only_echo).is_empty());
+        // Holding unmodified F8 during Wait of a paired Super+F8 release must stay held remotely
+        // when the compositor echoes the virtual Super+F8 release before physical F8 releases.
+        let binds_json:serde_json::Value=serde_json::from_str(r#"[
+          {"modmask":64,"key":"F8","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":64,"key":"F8","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let remote_wl=[Shortcut::parse("Super+Tab").unwrap()];
+        for virtual_release in [
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LGUIMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            ],
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            ],
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LGUIMOD,repeat:false},
+            ],
+        ] {
+            let mut inp=Input::new(false);
+            let mut rtr=ShortcutRouter::new();
+            rtr.local_binds=shortcuts::parse_hyprland_binds(&binds_json);
+            let mut msgs=Vec::new();
+            rtr.handle_key_down_op(S::LGui,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp,&mut msgs,&mut |_|true);
+            rtr.handle_key_down_op(S::F8,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp,&mut msgs,&mut |_|true);
+            rtr.handle_key_up_op(S::F8,false,true,&mut inp,&mut msgs,&mut |_|true);
+            assert!(msgs.is_empty());
+            let wait_ev=vec![
+                Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+                Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            ];
+            let (ret,pmods)=open_physical_state(M::LGUIMOD,&wait_ev);
+            let kept_rel=filter_replay_events_with_state(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},&ret,pmods,virtual_release);
+            assert!(kept_rel.is_empty(),"virtual Super+F8 release must not close deferred physical F8 hold: {kept_rel:?}");
+            for ev in wait_ev.into_iter().chain(kept_rel) {
+                match ev {
+                    Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>rtr.handle_key_down_op(c,keymod,repeat,false,&[],&remote_wl,&mut inp,&mut msgs,&mut |_|true),
+                    Event::KeyUp{scancode:Some(c),..}=>rtr.handle_key_up_op(c,false,true,&mut inp,&mut msgs,&mut |_|true),
+                    _=>{}
+                }
+            }
+            assert_eq!(msgs,vec![json!({"action":"kbd_press","key":0x77})]);
+            assert!(inp.key_held(S::F8 as i32));
+            rtr.handle_key_up_op(S::F8,false,true,&mut inp,&mut msgs,&mut |_|true);
+            assert_eq!(msgs,vec![
+                json!({"action":"kbd_press","key":0x77}),
+                json!({"action":"kbd_release","key":0x77}),
+            ]);
+        }
+        // When both virtual F8-up and physical F8-up arrive in the same Inject batch around typing A,
+        // the virtual release drops first so F8 remains held across A.
+        let both_ups=vec![
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:4,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let kept_both=filter_replay_events_with_retained(shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},&[S::F8],both_ups);
+        assert_eq!(kept_both.len(),3,"virtual F8-up at t=3 must drop while physical F8-up at t=6 stays: {kept_both:?}");
+        assert!(matches!(kept_both[2],Event::KeyUp{scancode:Some(S::F8),timestamp:6,..}));
+        // Releasing a pre-existing physical modifier during Inject of a paired Ctrl+F8 release
+        // (with the compositor consuming the virtual release) must preserve the real Ctrl-up so
+        // subsequent pointer flushes never reconstruct a stale Ctrl hold, while an echoed virtual
+        // Ctrl+F8 release still keeps physical Ctrl held when the user does not release it.
+        let ctrl_f8=Shortcut::parse("Ctrl+F8").unwrap();
+        let ctrl_f8_binds:serde_json::Value=serde_json::from_str(r#"[
+          {"modmask":4,"key":"F8","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":4,"key":"F8","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        let mut inp5=Input::new(false);
+        let mut rtr5=ShortcutRouter::new();
+        rtr5.local_binds=shortcuts::parse_hyprland_binds(&ctrl_f8_binds);
+        let mut msgs5=Vec::new();
+        rtr5.handle_key_down_op(S::LCtrl,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.handle_key_down_op(S::F8,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.handle_key_up_op(S::F8,true,true,&mut inp5,&mut msgs5,&mut |_|true);
+        let (ret5,pmods5)=open_physical_state(M::LCTRLMOD,&[]);
+        assert_eq!(ret5,vec![S::LCtrl]);
+        let kept_ctrl_up=filter_replay_events_with_state(
+            shortcuts::ReplayOp::Release{held:ctrl_f8,chord:ctrl_f8},
+            &ret5,pmods5,
+            vec![Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}],
+        );
+        assert_eq!(kept_ctrl_up.len(),1,"real Ctrl-up during Inject must be preserved: {kept_ctrl_up:?}");
+        rtr5.handle_key_up_op(S::LCtrl,true,true,&mut inp5,&mut msgs5,&mut |_|true);
+        rtr5.flush_before_pointer(&mut inp5,&mut msgs5,true);
+        assert!(msgs5.is_empty() && !inp5.key_held(S::LCtrl as i32),"{msgs5:?}");
+        for echoed in [
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false},
+            ],
+            vec![
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false},
+            ],
+        ] {
+            let mut inp6=Input::new(false);
+            let mut rtr6=ShortcutRouter::new();
+            rtr6.local_binds=shortcuts::parse_hyprland_binds(&ctrl_f8_binds);
+            let mut msgs6=Vec::new();
+            rtr6.handle_key_down_op(S::LCtrl,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp6,&mut msgs6,&mut |_|true);
+            rtr6.handle_key_down_op(S::F8,M::LCTRLMOD,false,true,&[ctrl_f8],&[],&mut inp6,&mut msgs6,&mut |_|true);
+            rtr6.handle_key_up_op(S::F8,true,true,&mut inp6,&mut msgs6,&mut |_|true);
+            let echoed_ctrl_f8=filter_replay_events_with_state(
+                shortcuts::ReplayOp::Release{held:ctrl_f8,chord:ctrl_f8},
+                &ret5,pmods5,echoed,
+            );
+            assert!(echoed_ctrl_f8.is_empty(),"echoed virtual Ctrl+F8 release must drop without clearing physical LCtrl: {echoed_ctrl_f8:?}");
+            assert!(rtr6.needs_pointer_flush(&inp6,true));
+            rtr6.flush_before_pointer(&mut inp6,&mut msgs6,true);
+            assert_eq!(msgs6,vec![json!({"action":"kbd_press","key":0xa2})]);
+            assert!(inp6.key_held(S::LCtrl as i32));
+        }
+        // Release-only Ctrl+F8 (`Tap(Ctrl+F8)`) where unmodified physical F8-down was collected
+        // during Wait and F8-up arrives during Inject while the compositor echoes virtual F8-down
+        // but consumes its bound virtual F8-up: physical F8-up must not be consumed.
+        for inject_batch in [
+            vec![
+                Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyDown{timestamp:4,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+                Event::KeyUp{timestamp:6,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            ],
+            vec![
+                Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyDown{timestamp:4,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false},
+                Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+                Event::KeyUp{timestamp:6,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            ],
+        ] {
+            let wait_tap=vec![
+                Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+                Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            ];
+            let (ret7,pmods7)=open_physical_state(M::LCTRLMOD,&wait_tap);
+            assert_eq!(ret7,vec![S::F8]);
+            let kept7=filter_replay_events_with_state(shortcuts::ReplayOp::Tap(ctrl_f8),&ret7,pmods7,inject_batch);
+            assert_eq!(kept7.len(),1,"physical unmodified F8-up must be preserved: {kept7:?}");
+            assert!(matches!(kept7[0],Event::KeyUp{scancode:Some(S::F8),..}));
+        }
+        // Paired Super+F8 release (`held_avoid = MOD_SUPER` -> virtual RGui+F8) where unmodified
+        // physical F8-down occurred during Wait and physical F8-up follows an echoed virtual RGui-up
+        // during Inject (virtual F8-up consumed): physical F8-up must be preserved.
+        let mut inp8=Input::new(false);
+        let mut rtr8=ShortcutRouter::new();
+        rtr8.local_binds=shortcuts::parse_hyprland_binds(&binds_json);
+        let mut msgs8=Vec::new();
+        rtr8.handle_key_down_op(S::LGui,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true);
+        rtr8.handle_key_down_op(S::F8,M::LGUIMOD,false,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true);
+        rtr8.handle_key_up_op(S::F8,false,true,&mut inp8,&mut msgs8,&mut |_|true);
+        let wait_tap8=vec![
+            Event::KeyUp{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+        ];
+        let (ret8,pmods8)=open_physical_state(M::LGUIMOD,&wait_tap8);
+        let kept8=filter_replay_events_with_avoid(
+            shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8},
+            shortcuts::MOD_SUPER,0,&ret8,pmods8,
+            vec![
+                Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::RGui),keymod:M::NOMOD,repeat:false},
+                Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false},
+            ],
+        );
+        assert_eq!(kept8.len(),1,"physical F8-up after echoed virtual RGui-up must stay: {kept8:?}");
+        for ev in wait_tap8.into_iter().chain(kept8) {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>rtr8.handle_key_down_op(c,keymod,repeat,false,&[],&remote_wl,&mut inp8,&mut msgs8,&mut |_|true),
+                Event::KeyUp{scancode:Some(c),keymod,..}=>rtr8.handle_key_up_with_mod_op(c,keymod,false,true,&mut inp8,&mut msgs8,&mut |_|true),
+                _=>{}
+            }
+        }
+        assert_eq!(msgs8,vec![
+            json!({"action":"kbd_press","key":0x77}),
+            json!({"action":"kbd_release","key":0x77}),
+        ]);
+        assert!(!inp8.key_held(S::F8 as i32));
+        // Intervening MouseMotion during a compositor-consumed Super+F tap echo must preserve the
+        // pointer event without reclassifying the staged synthetic Super-down/up as physical input.
+        let motion_ev=Event::MouseMotion{timestamp:4,window_id:1,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(0),x:120,y:80,xrel:5,yrel:3};
+        let kept9=filter_replay_events_with_retained(
+            shortcuts::ReplayOp::Tap(super_f),
+            &retained4,
+            vec![
+                Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+                motion_ev,
+                Event::KeyUp{timestamp:5,window_id:1,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            ],
+        );
+        assert_eq!(kept9.len(),1,"only MouseMotion should remain: {kept9:?}");
+        assert!(matches!(kept9[0],Event::MouseMotion{x:120,y:80,..}));
+        // Conversely, an unmatched physical modifier down followed by MouseButtonDown keeps its press before the click.
+        let kept10=filter_replay_events(
+            shortcuts::ReplayOp::Tap(chord),
+            vec![
+                Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+                Event::MouseButtonDown{timestamp:2,window_id:1,which:0,mouse_btn:MouseButton::Left,clicks:1,x:100,y:100},
+            ],
+        );
+        assert_eq!(kept10.len(),2);
+        assert!(matches!(kept10[0],Event::KeyDown{scancode:Some(S::LCtrl),..}));
+        assert!(matches!(kept10[1],Event::MouseButtonDown{..}));
+    }
+    #[test] fn coalesce_repeat_events_collapses_bursts_and_cancels_on_release_or_close(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        // Multiple queued repeats while held collapse to the newest one, letting intervening remote input run first.
+        let burst=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyUp{timestamp:4,window_id:1,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:5,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+        ];
+        let collapsed=coalesce_repeat_events(burst);
+        assert_eq!(collapsed.len(),3,"{collapsed:?}");
+        assert!(matches!(collapsed[0],Event::KeyDown{scancode:Some(S::A),repeat:false,..}));
+        assert!(matches!(collapsed[1],Event::KeyUp{scancode:Some(S::A),..}));
+        assert!(matches!(collapsed[2],Event::KeyDown{scancode:Some(S::VolumeUp),repeat:true,timestamp:5,..}));
+        // Once physical KeyUp or Quit arrives, all preceding queued repeats for that hold are dropped.
+        let released=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyUp{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:false},
+        ];
+        let after_up=coalesce_repeat_events(released);
+        assert_eq!(after_up.len(),1,"{after_up:?}");
+        assert!(matches!(after_up[0],Event::KeyUp{scancode:Some(S::VolumeUp),..}));
+        let closing=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::Quit{timestamp:2},
+        ];
+        let after_quit=coalesce_repeat_events(closing);
+        assert_eq!(after_quit.len(),1,"{after_quit:?}");
+        assert!(matches!(after_quit[0],Event::Quit{..}));
+        // Repeats already queued in the same batch as the initial press do not schedule a second replay ahead of time.
+        let initial_plus_repeats=vec![
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+            Event::KeyDown{timestamp:3,window_id:1,keycode:None,scancode:Some(S::VolumeUp),keymod:M::NOMOD,repeat:true},
+        ];
+        let after_initial=coalesce_repeat_events(initial_plus_repeats);
+        assert_eq!(after_initial.len(),1,"{after_initial:?}");
+        assert!(matches!(after_initial[0],Event::KeyDown{scancode:Some(S::VolumeUp),repeat:false,..}));
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn active_drag_coalesces_motions_with_exception_routing_enabled(){
+        if std::env::var_os("UU_VIEWER_DRAG_COALESCE_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::active_drag_coalesces_motions_with_exception_routing_enabled","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_DRAG_COALESCE_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=true;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        assert!(input.button(1,true).is_some());
+        assert!(input.pointer_held());
+        for (x,y) in [(100,100),(200,200),(300,300)] {
+            window._sdl.event().unwrap().push_event(Event::MouseMotion{
+                timestamp:0,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x,y,xrel:10,yrel:10
+            }).unwrap();
+        }
+        let (_,messages)=window.poll(&mut input);
+        assert_eq!(messages.len(),1,"three drag motions should coalesce into one: {messages:?}");
+        assert_eq!(messages[0]["action"],"mouse_move_absolute");
+        let v=window.viewport();
+        let expected_x=((300.-v.x)/v.width).clamp(0.,1.);
+        assert!((messages[0]["abs_x"].as_f64().unwrap()-expected_x).abs()<0.01,"{messages:?}");
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn ctrl_alt_k_activating_routing_keeps_held_ctrl_for_pointer_actions(){
+        if std::env::var_os("UU_VIEWER_TOGGLE_SEED_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::ctrl_alt_k_activating_routing_keeps_held_ctrl_for_pointer_actions","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_TOGGLE_SEED_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let dir=std::env::temp_dir().join(format!("uu-viewer-toggle-seed-{}",std::process::id()));
+        let _=std::fs::create_dir_all(&dir);
+        std::env::set_var("UU_CONFIG",dir.join("config.json"));
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(!window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::K),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:id,keycode:None,scancode:Some(S::K),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,toggle_msgs)=window.poll(&mut input);
+        assert!(window.state().grab_keys && window.routing_active);
+        assert!(!input.key_held(S::LCtrl as i32) && !input.key_held(S::LAlt as i32), "{toggle_msgs:?}");
+        for e in [
+            Event::MouseButtonDown{timestamp:6,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:200,y:200},
+            Event::MouseButtonUp{timestamp:7,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:200,y:200},
+            Event::MouseWheel{timestamp:8,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:200,mouse_y:200},
+            Event::KeyUp{timestamp:9,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,pointer_msgs)=window.poll(&mut input);
+        assert_eq!(pointer_msgs,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
+        let _=std::fs::remove_dir_all(&dir);
+        std::env::remove_var("UU_CONFIG");
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn open_control_center_still_replays_local_shortcuts_and_blocks_remote_keys(){
+        if std::env::var_os("UU_VIEWER_MENU_SHORTCUT_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::open_control_center_still_replays_local_shortcuts_and_blocks_remote_keys","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_MENU_SHORTCUT_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        // Open control center with Ctrl+Alt+M, then press local Super+F while menu is open.
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::M),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:4,window_id:id,keycode:None,scancode:Some(S::M),keymod:M::LCTRLMOD|M::LALTMOD,repeat:false},
+            Event::KeyUp{timestamp:5,window_id:id,keycode:None,scancode:Some(S::LAlt),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:7,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:8,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:9,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:10,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.chrome.menu.open);
+        assert!(msgs.is_empty(),"{msgs:?}");
+        assert_eq!(window.replay_job.as_ref().map(|j|j.op),Some(shortcuts::ReplayOp::Tap(Shortcut::parse("Super+F").unwrap())));
+        window.replay_job=None;
+        let (_,msgs)=window.poll(&mut input);
+        assert!(msgs.is_empty(),"{msgs:?}");
+        // Whitelisted remote Super+Tab and regular typing do not replay or forward while menu is open.
+        for e in [
+            Event::KeyDown{timestamp:11,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:12,window_id:id,keycode:None,scancode:Some(S::Tab),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:13,window_id:id,keycode:None,scancode:Some(S::Tab),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:14,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:15,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:16,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:17,window_id:id,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:18,window_id:id,keycode:None,scancode:Some(S::Escape),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.replay_job.is_none());
+        assert!(msgs.is_empty(),"{msgs:?}");
+        assert!(!window.chrome.menu.open);
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn focus_lost_suppresses_routed_keys_and_local_replays_until_focus_returns(){
+        if std::env::var_os("UU_VIEWER_FOCUS_GATE_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::focus_lost_suppresses_routed_keys_and_local_replays_until_focus_returns","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_FOCUS_GATE_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::W),keymod:M::NOMOD,repeat:false},
+            Event::Window{timestamp:2,window_id:id,win_event:WindowEvent::FocusLost},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::A),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:4,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:5,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:7,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(!window.focused);
+        assert!(window.replay_job.is_none());
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+        ]);
+        for e in [
+            Event::Window{timestamp:8,window_id:id,win_event:WindowEvent::FocusGained},
+            Event::KeyDown{timestamp:9,window_id:id,keycode:None,scancode:Some(S::B),keymod:M::NOMOD,repeat:false},
+            Event::KeyUp{timestamp:10,window_id:id,keycode:None,scancode:Some(S::B),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.focused);
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x42}),
+            json!({"action":"kbd_release","key":0x42}),
+        ]);
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn pre_injection_focus_loss_cancels_pending_replay_and_split_wait_inject_tap_stays_paired(){
+        if std::env::var_os("UU_VIEWER_WAIT_FOCUS_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::pre_injection_focus_loss_cancels_pending_replay_and_split_wait_inject_tap_stays_paired","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_WAIT_FOCUS_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let mut window=Window::new().unwrap();
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.remote_shortcuts=vec![Shortcut::parse("Super+Tab").unwrap()];
+        window.chrome.state.local_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        // Start Super+F local replay (entering the 40-ms Wait phase) while W is remotely held.
+        for e in [
+            Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::W),keymod:M::NOMOD,repeat:false},
+            Event::KeyDown{timestamp:2,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:3,window_id:id,keycode:None,scancode:Some(S::F),keymod:M::LGUIMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,msgs)=window.poll(&mut input);
+        assert_eq!(msgs,vec![json!({"action":"kbd_press","key":0x57})]);
+        assert!(window.replay_job.is_some());
+        // Expire the pre-injection wait with FocusLost queued: advance_replay must cancel without spawning Inject.
+        if let Some(job)=window.replay_job.as_mut() {
+            job.stage=ReplayStage::Wait(std::time::Instant::now()-std::time::Duration::from_millis(1));
+        }
+        ev.push_event(Event::Window{timestamp:4,window_id:id,win_event:WindowEvent::FocusLost}).unwrap();
+        let (_,msgs)=window.poll(&mut input);
+        assert!(window.replay_job.is_none());
+        assert!(!window.focused);
+        assert_eq!(msgs,vec![json!({"action":"kbd_release","key":0x57})]);
+        // Regain focus and verify a physical F8 tap split across Wait (down) and Inject (up) stays paired.
+        ev.push_event(Event::Window{timestamp:5,window_id:id,win_event:WindowEvent::FocusGained}).unwrap();
+        let _=window.poll(&mut input);
+        assert!(window.focused);
+        let super_f8=Shortcut::parse("Super+F8").unwrap();
+        let rel_op=shortcuts::ReplayOp::Release{held:super_f8,chord:super_f8};
+        window.replay_job=Some(ReplayJob{
+            op:rel_op,held_avoid:0,tap_avoid:0,keysyms:(0,0),prev_submap:String::new(),
+            stage:ReplayStage::Wait(std::time::Instant::now()+std::time::Duration::from_secs(5)),
+        });
+        ev.push_event(Event::KeyDown{timestamp:6,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false}).unwrap();
+        assert!(window.advance_replay());
+        window.replay_job=None;
+        ev.push_event(Event::KeyUp{timestamp:7,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::NOMOD,repeat:false}).unwrap();
+        window.finish_injected_replay(rel_op,0,0,String::new(),true,None);
+        let (_,msgs)=window.poll(&mut input);
+        assert_eq!(msgs,vec![
+            json!({"action":"kbd_press","key":0x77}),
+            json!({"action":"kbd_release","key":0x77}),
+        ]);
+        assert!(!input.key_held(S::F8 as i32));
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn disabling_routing_from_menu_with_remapped_capslock_releases_ctrl_and_hold_release_preserves_ctrl(){
+        if std::env::var_os("UU_VIEWER_NOCAPS_DEACTIVATE_CHILD").is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::disabling_routing_from_menu_with_remapped_capslock_releases_ctrl_and_hold_release_preserves_ctrl","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_VIEWER_NOCAPS_DEACTIVATE_CHILD","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));return
+        }
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        fn nocaps_keymap(code:S)->i32{
+            if code==S::CapsLock { S::LCtrl as i32 | (1<<30) } else { shortcuts::active_keycode_for_scancode(code) }
+        }
+        let dir=std::env::temp_dir().join(format!("uu-viewer-nocaps-deactivate-{}",std::process::id()));
+        let _=std::fs::create_dir_all(&dir);
+        std::env::set_var("UU_CONFIG",dir.join("config.json"));
+        let mut window=Window::new().unwrap();
+        window.key_router.set_keymap(nocaps_keymap);
+        window.chrome.state.grab_keys=true;
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Ctrl+F8").unwrap()];
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let _=window.poll(&mut input);
+        window.focused=true;
+        let ev=window._sdl.event().unwrap();
+        // Hold CapsLock (mapped to Control_L) past MOD_WAIT so LCtrl is forwarded to Input.
+        ev.push_event(Event::KeyDown{timestamp:1,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m0)=window.poll(&mut input);
+        assert!(m0.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let (_,m1)=window.poll(&mut input);
+        assert_eq!(m1,vec![json!({"action":"kbd_press","key":0xa2})]);
+        assert!(input.key_held(S::LCtrl as i32));
+        // Open the menu, select local-first with the mouse, close the menu, and release CapsLock.
+        let size=window.canvas.window().size();
+        let tab=hud::tab_rect(window.chrome.font.as_ref(),size,window.chrome.scale);
+        let (tx,ty)=((tab.x+tab.w/2.) as i32,(tab.y+tab.h/2.) as i32);
+        ev.push_event(Event::MouseButtonDown{timestamp:2,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:tx,y:ty}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:3,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:tx,y:ty}).unwrap();
+        let _=window.poll(&mut input);
+        assert!(window.chrome.menu.open);
+        window.chrome.menu.category=5;
+        let (_,lay)=window.menu_layout();
+        let origin=window.menu_origin(&lay);
+        let (opt,_)=lay.items.iter().find(|(_,h)|matches!(h,hud::Hit::Option(5,1))).unwrap();
+        let (ox,oy)=((origin.0+opt.x+opt.w/2.) as i32,(origin.1+opt.y+opt.h/2.) as i32);
+        ev.push_event(Event::MouseButtonDown{timestamp:4,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:ox,y:oy}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:5,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:ox,y:oy}).unwrap();
+        // Click outside the menu to close it, then release CapsLock and perform a remote click + scroll.
+        ev.push_event(Event::MouseButtonDown{timestamp:6,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:5,y:5}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:7,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:5,y:5}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:8,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false}).unwrap();
+        ev.push_event(Event::MouseButtonDown{timestamp:9,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:10,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseWheel{timestamp:11,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:300,mouse_y:300}).unwrap();
+        let (_,m2)=window.poll(&mut input);
+        assert!(!window.routing_active && !window.chrome.menu.open);
+        assert!(!input.key_held(S::LCtrl as i32) && !input.key_held(S::CapsLock as i32));
+        assert_eq!(m2,vec![
+            json!({"action":"kbd_release","key":0xa2}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+        ]);
+        // Re-enable remote-first with paired Ctrl+F8 binds: holding physical LCtrl across F8 release
+        // when the compositor consumes F8-up and echoes virtual RCtrl-up must keep LCtrl held for Ctrl-click.
+        window.key_router.set_keymap(shortcuts::active_keycode_for_scancode);
+        let ctrl_f8_binds:serde_json::Value=serde_json::from_str(r#"[
+          {"modmask":4,"key":"F8","keycode":0,"release":false,"repeat":false,"mouse":false,"submap":"","submap_universal":false},
+          {"modmask":4,"key":"F8","keycode":0,"release":true,"repeat":false,"mouse":false,"submap":"","submap_universal":false}
+        ]"#).unwrap();
+        window.key_router.local_binds=shortcuts::parse_hyprland_binds(&ctrl_f8_binds);
+        window.key_router.binds_loaded=true;
+        window.chrome.state.grab_keys=true;
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let ctrl_f8=Shortcut::parse("Ctrl+F8").unwrap();
+        ev.push_event(Event::KeyDown{timestamp:12,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::KeyDown{timestamp:13,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m3)=window.poll(&mut input);
+        assert!(m3.is_empty());
+        let hold_job=window.replay_job.take().unwrap();
+        assert_eq!(hold_job.op,shortcuts::ReplayOp::Hold(ctrl_f8));
+        assert_eq!(hold_job.held_avoid,shortcuts::MOD_CTRL);
+        window.finish_injected_replay(hold_job.op,hold_job.held_avoid,hold_job.tap_avoid,hold_job.prev_submap,true,None);
+        ev.push_event(Event::KeyUp{timestamp:14,window_id:id,keycode:None,scancode:Some(S::F8),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m4)=window.poll(&mut input);
+        assert!(m4.is_empty());
+        let rel_job=window.replay_job.take().unwrap();
+        assert_eq!(rel_job.op,shortcuts::ReplayOp::Release{held:ctrl_f8,chord:ctrl_f8});
+        assert_eq!(rel_job.held_avoid,shortcuts::MOD_CTRL);
+        // Compositor consumes F8-up and echoes only virtual RCtrl-up while physical LCtrl stays down.
+        ev.push_event(Event::KeyUp{timestamp:15,window_id:id,keycode:None,scancode:Some(S::RCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        window.finish_injected_replay(rel_job.op,rel_job.held_avoid,rel_job.tap_avoid,rel_job.prev_submap,true,None);
+        ev.push_event(Event::MouseButtonDown{timestamp:16,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:17,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:18,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m5)=window.poll(&mut input);
+        assert_eq!(m5,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
+        // Remote-first with empty exception lists (non-router Window path) and nocaps_keymap:
+        // holding LCtrl across a CapsLock tap keeps Ctrl held for pointer clicks and scrolling.
+        window.key_router.set_keymap(nocaps_keymap);
+        window.chrome.state.local_shortcuts.clear();
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(!window.routing_active);
+        for e in [
+            Event::KeyDown{timestamp:19,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyDown{timestamp:20,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false},
+            Event::KeyUp{timestamp:21,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:22,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:23,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseWheel{timestamp:24,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:300,mouse_y:300},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m6)=window.poll(&mut input);
+        assert!(input.key_held(S::LCtrl as i32),"{m6:?}");
+        assert_eq!(m6,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:25,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m7)=window.poll(&mut input);
+        assert_eq!(m7,vec![json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Active routing across multiple poll ticks with nocaps_keymap: hold CapsLock, begin a
+        // Ctrl-drag, press LCtrl, move the pointer, then release only LCtrl on separate polls.
+        window.chrome.state.local_shortcuts=vec![Shortcut::parse("Super+F").unwrap()];
+        window.sync_keyboard_grab();
+        assert!(window.routing_active);
+        let _=window.poll(&mut input);
+        ev.push_event(Event::KeyDown{timestamp:26,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m8)=window.poll(&mut input);
+        assert!(m8.is_empty());
+        ev.push_event(Event::MouseButtonDown{timestamp:27,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseMotion{timestamp:28,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x:310,y:300,xrel:10,yrel:0}).unwrap();
+        let (_,m9)=window.poll(&mut input);
+        assert_eq!(m9[0],json!({"action":"kbd_press","key":0xa2}));
+        assert_eq!(m9[1],json!({"action":"mouse_press","button":1}));
+        assert!(input.key_held(S::LCtrl as i32) && input.key_held(S::CapsLock as i32));
+        ev.push_event(Event::KeyDown{timestamp:29,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m10)=window.poll(&mut input);
+        assert!(m10.is_empty());
+        ev.push_event(Event::MouseMotion{timestamp:30,window_id:id,which:0,mousestate:sdl2::mouse::MouseState::from_sdl_state(1),x:320,y:300,xrel:10,yrel:0}).unwrap();
+        let (_,m11)=window.poll(&mut input);
+        assert!(!m11.iter().any(|m|m["action"]=="kbd_press"||m["action"]=="kbd_release"),"{m11:?}");
+        ev.push_event(Event::KeyUp{timestamp:31,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        let (_,m12)=window.poll(&mut input);
+        assert!(m12.is_empty() && input.key_held(S::LCtrl as i32),"CapsLock must still own remote Ctrl across polls: {m12:?}");
+        ev.push_event(Event::MouseButtonUp{timestamp:32,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:320,y:300}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:33,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m13)=window.poll(&mut input);
+        assert_eq!(m13,vec![
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"kbd_release","key":0xa2}),
+        ]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Regain focus while both CapsLock (Control_L) and LCtrl are already held: tap C, release
+        // CapsLock with LCTRLMOD still present, click, then release LCtrl.
+        ev.push_event(Event::Window{timestamp:34,window_id:id,win_event:WindowEvent::FocusLost}).unwrap();
+        ev.push_event(Event::Window{timestamp:35,window_id:id,win_event:WindowEvent::FocusGained}).unwrap();
+        ev.push_event(Event::KeyDown{timestamp:36,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:37,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::KeyUp{timestamp:38,window_id:id,keycode:None,scancode:Some(S::CapsLock),keymod:M::LCTRLMOD,repeat:false}).unwrap();
+        ev.push_event(Event::MouseButtonDown{timestamp:39,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:40,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300}).unwrap();
+        let (_,m14)=window.poll(&mut input);
+        assert!(input.key_held(S::LCtrl as i32),"{m14:?}");
+        assert_eq!(m14,vec![
+            json!({"action":"kbd_press","key":0xa2}),
+            json!({"action":"kbd_press","key":0x43}),
+            json!({"action":"kbd_release","key":0x43}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:41,window_id:id,keycode:None,scancode:Some(S::LCtrl),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m15)=window.poll(&mut input);
+        assert_eq!(m15,vec![json!({"action":"kbd_release","key":0xa2})]);
+        assert!(!input.key_held(S::LCtrl as i32));
+        // Local-first with empty remote_shortcuts (inactive router): pressing Shift while Super is
+        // held drops Shift-down locally, and releasing Super before clicking/scrolling restores Shift.
+        window.chrome.state.grab_keys=false;
+        window.chrome.state.local_shortcuts.clear();
+        window.chrome.state.remote_shortcuts.clear();
+        window.sync_keyboard_grab();
+        assert!(!window.routing_active);
+        let _=window.poll(&mut input);
+        for e in [
+            Event::KeyDown{timestamp:42,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:43,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::LGUIMOD|M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:44,window_id:id,keycode:None,scancode:Some(S::LGui),keymod:M::LSHIFTMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:45,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:46,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseWheel{timestamp:47,window_id:id,which:0,x:0,y:1,direction:sdl2::mouse::MouseWheelDirection::Normal,precise_x:0.,precise_y:1.,mouse_x:300,mouse_y:300},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m16)=window.poll(&mut input);
+        assert!(input.key_held(S::LShift as i32) && !input.key_held(S::LGui as i32),"{m16:?}");
+        assert_eq!(m16,vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"mouse_scroll","delta_x":0,"delta_y":120}),
+        ]);
+        ev.push_event(Event::KeyUp{timestamp:48,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false}).unwrap();
+        let (_,m17)=window.poll(&mut input);
+        assert_eq!(m17,vec![json!({"action":"kbd_release","key":0xa0})]);
+        assert!(!input.key_held(S::LShift as i32));
+        // Swallowed Shift-down while the control center is open, then mouse-close, C tap (creates
+        // Synthetic(LShift)), mouse click (transfers ownership to Physical(LShift)), and Shift-up.
+        window.chrome.menu.open=true;
+        ev.push_event(Event::KeyDown{timestamp:49,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::LSHIFTMOD,repeat:false}).unwrap();
+        let (_,m18)=window.poll(&mut input);
+        assert!(m18.is_empty() && !input.key_held(S::LShift as i32));
+        ev.push_event(Event::MouseButtonDown{timestamp:50,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:10,y:700}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:51,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:10,y:700}).unwrap();
+        let (_,m19)=window.poll(&mut input);
+        assert!(!window.chrome.menu.open && m19.is_empty());
+        for e in [
+            Event::KeyDown{timestamp:52,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:53,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LSHIFTMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:54,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:55,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::KeyUp{timestamp:56,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m20)=window.poll(&mut input);
+        assert_eq!(m20,vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x43}),
+            json!({"action":"kbd_release","key":0x43}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        assert!(!input.key_held(S::LShift as i32) && input.release_all().is_empty());
+        let _=std::fs::remove_dir_all(&dir);
+        std::env::remove_var("UU_CONFIG");
+    }
 }
-
 
 #[cfg(test)] mod follow_local_tests {
     use super::*;

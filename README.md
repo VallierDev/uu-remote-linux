@@ -709,7 +709,11 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   **布局**：字符按 **US QWERTY** 物理键位映射（非美式布局的符号/字母可能对不上）。
   **Windows 数字 PIN**：输满位数后系统常会自动提交，一般不必再发 `{Enter}`；若只想填入、不登录，用 `--omit-last N` 省略最后 N 个字符。
   日志与 `--dry-run` 输出只含长度/事件数，不含明文。复用会话时，发送约 1 秒后会保存一帧 PNG（默认写在 `$XDG_RUNTIME_DIR/uu-viewer-type/`，权限 0600），路径打在日志并打印 `snapshot=…`。
-- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 切换向被控端发送系统快捷键（键盘捕获）。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
+- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 在「本地优先 / 远端优先」之间切换键盘处理模式（控制中心 → 外设 → 键盘里也可设置）。`viewer.json` 可为两种模式配置快捷键例外（重开远控窗口生效）：
+  - **远端优先**（`"grab_keys": true`）：默认抓取键盘并通过 `zwp_keyboard_shortcuts_inhibit_manager_v1` 抑制合成器全局快捷键，把系统快捷键发送到被控端（例如本机 Super+Tab → Mac 的 Cmd+Tab）；黑名单 `"local_shortcuts": ["Super+F", "Super+L"]` 里的快捷键留在本机执行，不发送到被控端。
+  - **本地优先**（`"grab_keys": false`）：默认把官方 Linux 固定系统快捷键（Meta/Super 组合、Alt+Tab、Alt+Shift+Tab、Alt+Esc、Alt+F4、Ctrl+Esc、Ctrl+Shift+Esc、PrintScreen）以及 Hyprland 下从 `hyprctl binds` 读取的本地绑定留在本机；白名单 `"remote_shortcuts": ["Super+Tab"]` 里的快捷键改为捕获并发送到被控端。白名单为空时不抓取键盘。
+  - 快捷键写法为 `修饰键+按键`，修饰键支持 `Ctrl`/`Alt`/`Shift`/`Super`（`Meta`/`Cmd`/`Win` 同义），按键支持字母、数字、`F1`–`F24`、`Tab`/`Return`/`Escape`/`Space`/方向键等。`Ctrl+Alt+F/M/G/K` 等查看器自身快捷键始终本地处理，不参与列表。命中本地快捷键时通过 Wayland 虚拟键盘（`zwp_virtual_keyboard_v1`）回放，需要合成器支持（Hyprland 已验证）。列表分别只作用于对应模式。
+  Wayland 会话中 viewer 默认让 SDL 使用原生 Wayland 驱动（显式设置 `SDL_VIDEODRIVER` 时除外；原生 Wayland 初始化失败时自动回退到自动选择的驱动，如 X11/XWayland）；手动选择 X11 驱动时窗口运行在 XWayland，键盘抓取无法阻止合成器的全局快捷键。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
   `UU_VIEWER_VIEW_ONLY=1` 只看不控，`UU_VIEWER_FFMPEG` 指定 ffmpeg 路径。
 - **走中继还是直连**（`UU_VIEWER_FORCE_RELAY`）：默认跟随云端下发的 `force_relay`。设为 `1` 时改为只走云端的
   TURN 中继，不再让直连候选参与竞争——双方都在 NAT 后时，直连路径可能远慢于中继。实测连官方 macOS 主机，

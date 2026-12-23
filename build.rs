@@ -39,6 +39,10 @@ fn main() {
             .file("c_engine/uinput_keymap.c")
             .file("c_engine/clipboard.c")
             .file("c_engine/pam_check.c");
+        if std::env::var_os("CARGO_FEATURE_VIEWER_SDL").is_some() {
+            println!("cargo:rerun-if-changed=c_engine/viewer_keyboard.c");
+            x11_build.file("c_engine/viewer_keyboard.c");
+        }
         if std::env::var_os("CARGO_FEATURE_INPROC_AV").is_some() {
             println!("cargo:rerun-if-changed=c_engine/audio_engine.c");
             x11_build.file("c_engine/audio_engine.c");
@@ -56,6 +60,9 @@ fn main() {
             x11_build.include("vendor/ffnvcodec");
         }
         x11_build.compile("x11_engine");
+        if std::env::var_os("CARGO_FEATURE_VIEWER_SDL").is_some() {
+            println!("cargo:rustc-link-lib=pthread");
+        }
         // libva/libva-drm are dlopen'ed at runtime (like NVENC's libcuda); these are
         // link-time-only deps of the DRI3/VAAPI engines and must stay out of default builds.
         if std::env::var_os("CARGO_FEATURE_INPROC_AV").is_some() {

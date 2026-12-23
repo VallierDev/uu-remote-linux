@@ -65,8 +65,10 @@ impl Viewport {
         Some(json!({"action":"mouse_move_absolute","abs_x":((x-self.x)/self.width).clamp(0.,1.),"abs_y":((y-self.y)/self.height).clamp(0.,1.)}))
     }
 }
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum KeySlot { Physical(i32), Synthetic(i32) }
 #[derive(Default)]
-pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<i32,i32>, buttons:BTreeSet<i32> }
+pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<KeySlot,(Option<i32>,i32)>, buttons:BTreeSet<i32>, generation:u64 }
 pub fn view_only(argument:Option<&str>,environment:Option<&str>)->Result<bool,String> {
     match argument {None=>Ok(environment==Some("1")),Some("--view-only")=>Ok(true),_=>Err("Expected --view-only".into())}
 }
@@ -76,17 +78,124 @@ impl Input {
     pub fn set_follow_natural_scroll(&mut self,follow:bool){self.follow_natural_scroll=follow;}
     pub fn enabled(&self)->bool {!self.view_only}
     pub fn set_view_only(&mut self,view_only:bool){self.view_only=view_only;}
+    pub fn can_encode(&self,scan:i32)->bool {
+        if self.mac{mac_keycode(scan).is_some()}else{windows_vk(scan).is_some()}
+    }
     pub fn key(&mut self,scan:i32,down:bool)->Option<Value> {
+        let eff_mod=(224..=231).contains(&scan).then_some(scan);
+        self.key_with_mod(scan,scan,eff_mod,down)
+    }
+    pub fn key_non_modifier(&mut self,phys_scan:i32,down:bool)->Option<Value> {
+        if down {self.key_with_mod(phys_scan,phys_scan,None,true)} else {self.release_physical(phys_scan)}
+    }
+    pub fn key_mapped(&mut self,phys_scan:i32,eff_scan:i32,down:bool)->Option<Value> {
+        let eff_mod=(224..=231).contains(&eff_scan).then_some(eff_scan);
+        self.key_with_mod(phys_scan,eff_scan,eff_mod,down)
+    }
+    pub fn press_nonrouted_modifier(&mut self,phys_scan:i32,eff_scan:i32)->Option<Value> {
         if self.view_only {return None}
-        let vk=if self.mac{mac_keycode(scan)}else{windows_vk(scan)}?;
-        let changed=if down {
-            if self.keys.contains_key(&scan) {return None}
-            let already=self.keys.values().any(|v|*v==vk);self.keys.insert(scan,vk);!already
+        let eff_mod=(224..=231).contains(&eff_scan).then_some(eff_scan);
+        let msg=self.key_with_mod(phys_scan,eff_scan,eff_mod,true);
+        if let Some(m)=eff_mod {
+            if self.keys.contains_key(&KeySlot::Physical(phys_scan)) {
+                self.keys.remove(&KeySlot::Synthetic(m));
+            }
+        }
+        msg
+    }
+    fn key_with_mod(&mut self,phys_scan:i32,eff_scan:i32,eff_mod:Option<i32>,down:bool)->Option<Value> {
+        if self.view_only {return None}
+        if down {
+            let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+            if self.keys.contains_key(&KeySlot::Physical(phys_scan)) {return None}
+            let already=self.keys.values().any(|&(_,v)|v==vk);
+            self.keys.insert(KeySlot::Physical(phys_scan),(eff_mod,vk));
+            (!already).then(||json!({"action":"kbd_press","key":vk}))
         }else{
-            if self.keys.remove(&scan).is_none(){return None}
-            !self.keys.values().any(|v|*v==vk)
-        };
-        changed.then(||json!({"action":if down{"kbd_press"}else{"kbd_release"},"key":vk}))
+            let (_,vk)=self.keys.remove(&KeySlot::Physical(phys_scan))
+                .or_else(||eff_mod.and_then(|m|self.keys.remove(&KeySlot::Synthetic(m))))?;
+            let still_held=self.keys.values().any(|&(_,v)|v==vk);
+            (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+        }
+    }
+    pub fn release_physical(&mut self,phys_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        let (_,vk)=self.keys.remove(&KeySlot::Physical(phys_scan))?;
+        let still_held=self.keys.values().any(|&(_,v)|v==vk);
+        (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+    }
+    pub fn release_modifier_physical(&mut self,phys_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        if !matches!(self.keys.get(&KeySlot::Physical(phys_scan)),Some(&(Some(_),_))) {return None}
+        self.release_physical(phys_scan)
+    }
+    pub fn release_nonrouted_modifier(&mut self,phys_scan:i32,eff_scan:i32,still_depressed:bool)->Option<Value> {
+        if self.view_only {return None}
+        let has_other_phys=self.keys.iter().any(|(&slot,&(m,_))|{
+            m==Some(eff_scan)&&matches!(slot,KeySlot::Physical(p) if p!=phys_scan)
+        });
+        let removed=if let Some(entry)=self.keys.remove(&KeySlot::Physical(phys_scan)) {
+            if !still_depressed || has_other_phys {
+                self.keys.remove(&KeySlot::Synthetic(eff_scan));
+            } else {
+                self.keys.entry(KeySlot::Synthetic(eff_scan)).or_insert(entry);
+            }
+            Some(entry)
+        } else if !still_depressed || has_other_phys {
+            self.keys.remove(&KeySlot::Synthetic(eff_scan))
+        } else {
+            None
+        }?;
+        let vk=removed.1;
+        let still_held=self.keys.values().any(|&(_,v)|v==vk);
+        (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+    }
+    pub fn press_synthetic_modifier(&mut self,eff_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+        if self.keys.contains_key(&KeySlot::Synthetic(eff_scan)) {return None}
+        let already=self.keys.values().any(|&(_,v)|v==vk);
+        self.keys.insert(KeySlot::Synthetic(eff_scan),(Some(eff_scan),vk));
+        (!already).then(||json!({"action":"kbd_press","key":vk}))
+    }
+    pub fn release_synthetic_modifier(&mut self,eff_scan:i32)->(bool,Option<Value>) {
+        if self.view_only {return (false,None)}
+        let Some((_,vk))=self.keys.remove(&KeySlot::Synthetic(eff_scan)) else {return (false,None)};
+        let still_held=self.keys.values().any(|&(_,v)|v==vk);
+        (true,(!still_held).then(||json!({"action":"kbd_release","key":vk})))
+    }
+    pub fn sync_modifier(&mut self,eff_scan:i32,down:bool)->Option<Value> {
+        if self.view_only {return None}
+        let vk=if self.mac{mac_keycode(eff_scan)}else{windows_vk(eff_scan)}?;
+        if down {
+            if self.keys.values().any(|&(m,_)|m==Some(eff_scan)) {return None}
+            let already=self.keys.values().any(|&(_,v)|v==vk);
+            self.keys.insert(KeySlot::Synthetic(eff_scan),(Some(eff_scan),vk));
+            (!already).then(||json!({"action":"kbd_press","key":vk}))
+        }else{
+            let slots:Vec<KeySlot>=self.keys.iter()
+                .filter_map(|(&slot,&(m,_))|(m==Some(eff_scan)).then_some(slot))
+                .collect();
+            if slots.is_empty() {return None}
+            for slot in slots {self.keys.remove(&slot);}
+            let still_held=self.keys.values().any(|&(_,v)|v==vk);
+            (!still_held).then(||json!({"action":"kbd_release","key":vk}))
+        }
+    }
+    pub fn normalize_modifiers_for_router(&mut self,mut is_tracked_physical:impl FnMut(i32)->bool) {
+        let remapped:Vec<(KeySlot,i32,i32)>=self.keys.iter()
+            .filter_map(|(&slot,&(eff_mod,vk))|{
+                let eff=eff_mod?;
+                match slot {
+                    KeySlot::Physical(p) if !is_tracked_physical(p)=>Some((slot,eff,vk)),
+                    _=>None,
+                }
+            })
+            .collect();
+        for (slot,eff,vk) in remapped {
+            self.keys.remove(&slot);
+            self.keys.entry(KeySlot::Synthetic(eff)).or_insert((Some(eff),vk));
+        }
     }
     pub fn button(&mut self,button:i32,down:bool)->Option<Value> {
         if self.view_only {return None}
@@ -105,10 +214,36 @@ impl Input {
         if dx==0&&dy==0 {return None}
         Some(json!({"action":"mouse_scroll","delta_x":dx,"delta_y":dy}))
     }
+    pub fn generation(&self)->u64 {self.generation}
+    pub fn physical_held(&self,phys_scan:i32)->bool {
+        self.keys.contains_key(&KeySlot::Physical(phys_scan))
+    }
+    pub fn modifier_held(&self,eff_scan:i32)->bool {
+        self.keys.values().any(|&(m,_)|m==Some(eff_scan))
+    }
+    pub fn key_held(&self,scan:i32)->bool {
+        self.keys.iter().any(|(&slot,&(m,_))|m==Some(scan)||matches!(slot,KeySlot::Physical(p) if p==scan))
+    }
+    pub fn pointer_held(&self)->bool {!self.buttons.is_empty()}
     pub fn release_all(&mut self)->Vec<Value> {
+        self.generation=self.generation.wrapping_add(1);
         let mut out=Vec::new();
-        for key in std::mem::take(&mut self.keys).into_values().collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
+        for key in std::mem::take(&mut self.keys).into_values().map(|(_,vk)|vk).collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
         for button in std::mem::take(&mut self.buttons) {out.push(json!({"action":"mouse_release","button":button}));}
+        out
+    }
+    /// Release only physical modifier keys currently held on the remote side, leaving a
+    /// concurrently held regular key alone. Used when the local compositor handles a chord.
+    pub fn release_modifiers(&mut self)->Vec<Value> {
+        let slots:Vec<KeySlot>=self.keys.iter()
+            .filter_map(|(&slot,&(m,_))|m.is_some().then_some(slot))
+            .collect();
+        let mut out=Vec::new();
+        for slot in slots {
+            if let Some((_,vk))=self.keys.remove(&slot) {
+                if !self.keys.values().any(|&(_,v)|v==vk) {out.push(json!({"action":"kbd_release","key":vk}));}
+            }
+        }
         out
     }
     pub fn heartbeat()->Value {json!({"heartbeat":"kbd_heartbeat"})}
@@ -190,6 +325,13 @@ impl Input {
         assert_eq!(input.scroll(0.,1.,true).unwrap()["delta_y"],-120);
         assert_eq!(input.release_all(),vec![json!({"action":"kbd_release","key":65}),json!({"action":"mouse_release","button":1})]);
         input.set_view_only(true);input.set_follow_natural_scroll(true);assert!(input.scroll(1.,1.,true).is_none());
+    }
+    #[test] fn release_modifiers_leaves_regular_keys_held() {
+        let mut i=Input::default();
+        i.key(227,true); i.key(4,true); // Super + A
+        assert_eq!(i.release_modifiers(),vec![json!({"action":"kbd_release","key":0x5b})]);
+        assert!(i.release_modifiers().is_empty());
+        assert_eq!(i.release_all(),vec![json!({"action":"kbd_release","key":65})]);
     }
     #[test] fn mappings_encoding_and_focus() {
         for (scan,vk) in [(4,65),(29,90),(39,48),(58,112),(80,37),(224,162),(230,165),(52,222)] {assert_eq!(windows_vk(scan),Some(vk));}
