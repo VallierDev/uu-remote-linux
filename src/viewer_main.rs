@@ -100,6 +100,15 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
         let decoder:Box<dyn viewer::desktop::Decoder>=Box::new(viewer::decoder_cli::Cli::new()?);
         Some((viewer::sdl::Window::new()?,decoder))
     }else{None};
+    #[cfg(feature="viewer-sdl")]
+    if let Some((window,_))=desktop.as_ref() {
+        // A saved preference overrides the environment; leave an existing UU_VIEWER_CODEC alone for Auto.
+        match window.state().codec_pref {
+            1=>std::env::set_var("UU_VIEWER_CODEC","h264"),
+            2=>std::env::set_var("UU_VIEWER_CODEC","h265"),
+            _=>{}
+        }
+    }
     let creds=credentials()?;
     let api=Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base());
     let account_connection=code.is_none();

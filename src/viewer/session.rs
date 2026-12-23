@@ -9,7 +9,8 @@ pub struct Session {pub peer:Peer,signal:Signal,candidates:mpsc::Receiver<Value>
 impl Session {
     pub async fn open(room:&JoinData,shape:&Shape,device:&str,client:&str,options:Options,settings:SettingEngine)->Result<Self,String> {
         shape.validate_session()?;
-        let shape=shape.video_preferences(std::env::var("UU_VIEWER_CODEC").is_ok_and(|v|v.eq_ignore_ascii_case("h264")));
+        let codec_choice=std::env::var("UU_VIEWER_CODEC").unwrap_or_default();
+        let shape=shape.video_preferences_for(&codec_choice);
         shape.validate_session()?;
         let app=wire::uuid();let ice=hex::encode(rand::random::<[u8;16]>());
         let timeout=if room.ws_connect_timeout_ms>0 {Duration::from_millis(room.ws_connect_timeout_ms as u64)}else{options.timeout};

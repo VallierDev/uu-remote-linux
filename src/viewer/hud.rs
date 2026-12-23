@@ -139,13 +139,14 @@ pub fn label_layer(font: Option<&FontVec>, text: &str, size: f32, c: Rgba) -> La
 // ---------------------------------------------------------------- network status
 
 #[derive(Default, Clone, PartialEq)]
-pub struct NetStats { pub elapsed: u64, pub route: String, pub fps: u32, pub kbps: f64, pub rtt_ms: Option<u32>, pub loss: f64, pub size: (u32, u32), pub codec: &'static str, pub chroma: u32 }
+pub struct NetStats { pub elapsed: u64, pub route: String, pub fps: u32, pub kbps: f64, pub rtt_ms: Option<u32>, pub loss: f64, pub size: (u32, u32), pub codec: &'static str, pub chroma: u32, pub decode_hw: Option<bool> }
 pub fn stats_lines(n: &NetStats) -> Vec<String> {
     let rate = if n.kbps >= 1000. { format!("{:.1} Mbps", n.kbps / 1000.) } else { format!("{:.0} Kbps", n.kbps) };
+    let decode = match n.decode_hw { Some(true)=>format!(" · {}",s("硬解","HW decode")), Some(false)=>format!(" · {}",s("软解","SW decode")), None=>String::new() };
     vec![
         format!("{:02}:{:02}:{:02}", n.elapsed / 3600, n.elapsed / 60 % 60, n.elapsed % 60),
         if n.route.is_empty() { "--".into() } else { n.route.clone() },
-        format!("{} fps · {}", n.fps, n.codec),
+        format!("{} fps · {}{}", n.fps, n.codec, decode),
         rate,
         n.rtt_ms.map_or_else(|| "RTT --".into(), |r| format!("RTT {r} ms")),
         format!("{} {:.1}%", s("丢包", "Loss"), n.loss),
@@ -169,6 +170,7 @@ pub fn stats_layer(font: Option<&FontVec>, lines: &[String], scale: f32) -> Laye
 pub enum Command {
     Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), FollowLocalResize, OneToOne(bool), Volume(u8),
     AutoLock(bool), HostMute(bool), GrabKeys(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
+    DecodeMode(u8), CodecPref(u8),
 }
 /// What the menu shows as selected. The host does not report remote settings back; quality, frame
 /// rate and color are saved and sent again when the next session's CONTROL is ready.
@@ -176,12 +178,13 @@ pub enum Command {
 pub struct State {
     pub quality: u64, pub fps: u32, pub chroma: u32, pub follow_remote: bool, pub one_to_one: bool, pub volume: u8,
     pub auto_lock: bool, pub host_mute: bool, pub grab_keys: bool, pub follow_natural_scroll: bool, pub watch: bool, pub stats: bool, pub hide_tab: bool, pub fullscreen: bool,
+    pub decode_mode: u8, pub codec_pref: u8,
     pub local_shortcuts: Vec<Shortcut>, pub remote_shortcuts: Vec<Shortcut>,
 }
 impl Default for State {
     fn default() -> Self { Self { quality: 5, fps: 60, chroma: 1, follow_remote: true, one_to_one: false, volume: 100, auto_lock: false,
         host_mute: false, grab_keys: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
-        local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
+        decode_mode: 0, codec_pref: 0, local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
 }
 
 enum Opt { Header(&'static str), Radio(&'static str, bool, Command), Check(&'static str, bool, Command, &'static str), Action(&'static str, Command, &'static str), Slider }
@@ -211,7 +214,15 @@ fn options(cat: usize, st: &State) -> Vec<Opt> {
                   Header(s("鼠标与触摸板", "Mouse and touchpad")), Check(s("跟随本机自然滚动", "Follow local natural scrolling"), st.follow_natural_scroll, Command::FollowNaturalScroll(!st.follow_natural_scroll), "")],
         6 => vec![Action(s("文件传输", "File transfer"), Command::Files, "Ctrl+Alt+F"), Check(s("观看模式", "Watch mode"), st.watch, Command::Watch(!st.watch), "")],
         7 => vec![Check(s("显示网络状态", "Show network status"), st.stats, Command::Stats(!st.stats), "Ctrl+Alt+G"),
-                  Check(s("全屏状态隐藏控制按钮", "Hide the control tab in full screen"), st.hide_tab, Command::HideTab(!st.hide_tab), "")],
+                  Check(s("全屏状态隐藏控制按钮", "Hide the control tab in full screen"), st.hide_tab, Command::HideTab(!st.hide_tab), ""),
+                  Header(s("视频解码", "Video decoding")),
+                  Radio(s("自动（优先硬件）", "Auto (prefer hardware)"), st.decode_mode == 0, Command::DecodeMode(0)),
+                  Radio(s("硬件解码（VAAPI）", "Hardware decoding (VAAPI)"), st.decode_mode == 1, Command::DecodeMode(1)),
+                  Radio(s("软件解码（FFmpeg）", "Software decoding (FFmpeg)"), st.decode_mode == 2, Command::DecodeMode(2)),
+                  Header(s("编码格式（下次连接生效）", "Video codec (next connection)")),
+                  Radio(s("自动", "Auto"), st.codec_pref == 0, Command::CodecPref(0)),
+                  Radio(s("H.264", "H.264"), st.codec_pref == 1, Command::CodecPref(1)),
+                  Radio(s("H.265", "H.265"), st.codec_pref == 2, Command::CodecPref(2))],
         _ => vec![],
     }
 }
@@ -392,6 +403,8 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
     if let Some(f) = v["fps"].as_u64().filter(|f| [30, 60, 90, 144].contains(f)) { st.fps = f as u32; }
     if let Some(c) = v["chroma"].as_u64().filter(|c| [1, 3].contains(c)) { st.chroma = c as u32; }
     if let Some(b) = v["grab_keys"].as_bool() { st.grab_keys = b; }
+    if let Some(n) = v["decode_mode"].as_u64().filter(|n| *n <= 2) { st.decode_mode = n as u8; }
+    if let Some(n) = v["codec_pref"].as_u64().filter(|n| *n <= 2) { st.codec_pref = n as u8; }
     let mut invalid = 0;
     if !v["local_shortcuts"].is_null() {
         let (list, bad) = shortcuts::parse_shortcut_list(&v["local_shortcuts"]);
@@ -406,6 +419,7 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
 pub fn prefs_json(st: &State) -> serde_json::Value {
     serde_json::json!({"stats": st.stats, "hide_tab_fullscreen": st.hide_tab, "one_to_one": st.one_to_one, "volume": st.volume,
         "quality": st.quality, "fps": st.fps, "chroma": st.chroma, "grab_keys": st.grab_keys, "follow_natural_scroll": st.follow_natural_scroll,
+        "decode_mode": st.decode_mode, "codec_pref": st.codec_pref,
         "local_shortcuts": shortcuts::shortcut_list_json(&st.local_shortcuts), "remote_shortcuts": shortcuts::shortcut_list_json(&st.remote_shortcuts)})
 }
 pub fn save_prefs(st: &State) {
@@ -532,14 +546,14 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
             save(&format!("menu{cat}-{}x.png",scale),&l,[200,200,210]);
         }}
         save("tab.png",&tab_layer(font,1.,false),[230,230,230]);
-        let n=NetStats{elapsed:57,route:"UDP · relay".into(),fps:60,kbps:8420.,rtt_ms:Some(36),loss:0.,size:(1920,1080),codec:"H.265",chroma:1};
+        let n=NetStats{elapsed:57,route:"UDP · relay".into(),fps:60,kbps:8420.,rtt_ms:Some(36),loss:0.,size:(1920,1080),codec:"H.265",chroma:1,decode_hw:Some(true)};
         save("stats.png",&stats_layer(font,&stats_lines(&n),1.),[230,230,230]);
         save("spinner.png",&spinner(0.3,56),[17,19,24]);
         save("title.png",&label_layer(font,"Connecting to PUNOSEVAC",20.,[240,242,245,255]),[17,19,24]);
         save("label-accents.png",&label_layer(font,"ÁÉ gjpq Ấj",16.,TEXT),[17,19,24]);
     }
     #[test] fn stats_lines_format_numbers(){
-        let n=NetStats{elapsed:3723,route:"UDP · relay".into(),fps:60,kbps:8420.,rtt_ms:Some(36),loss:0.25,size:(1920,1080),codec:"H.265",chroma:3};
-        let l=stats_lines(&n);assert_eq!(l[0],"01:02:03");assert_eq!(l[3],"8.4 Mbps");assert_eq!(l[4],"RTT 36 ms");assert!(l[6].ends_with("4:4:4"));
+        let n=NetStats{elapsed:3723,route:"UDP · relay".into(),fps:60,kbps:8420.,rtt_ms:Some(36),loss:0.25,size:(1920,1080),codec:"H.265",chroma:3,decode_hw:Some(false)};
+        let l=stats_lines(&n);assert_eq!(l[0],"01:02:03");assert_eq!(l[3],"8.4 Mbps");assert_eq!(l[4],"RTT 36 ms");assert!(l[6].ends_with("4:4:4"));assert!(l[2].contains(s("软解","SW decode")));
     }
 }

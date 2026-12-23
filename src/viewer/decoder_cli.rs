@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::mpsc::{Receiver,TryRecvError};
 
-pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<Frame>, fixed:Option<(u32,u32)>, missing_parameters:Arc<AtomicBool>, produced:Arc<AtomicBool> }
+pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<Frame>, fixed:Option<(u32,u32)>, missing_parameters:Arc<AtomicBool>, produced:Arc<AtomicBool>, hardware_active:Arc<AtomicBool>, decode_mode:u8 }
 
 impl Cli {
     /// `UU_VIEWER_SIZE=WxH` scales into a fixed canvas (default: native size); `UU_VIEWER_FFMPEG` the binary.
@@ -21,12 +21,18 @@ impl Cli {
             .filter(|&(w,h):&(u32,u32)|(16..=8192).contains(&w)&&(16..=8192).contains(&h)&&w%2==0&&h%2==0);
         Self::with_codec(Codec::H264,fixed)
     }
-    fn with_codec(codec:Codec,fixed:Option<(u32,u32)>)->Result<Self,String> {
+    fn with_codec(codec:Codec,fixed:Option<(u32,u32)>)->Result<Self,String> { Self::with_codec_mode(codec,fixed,0) }
+    fn with_codec_mode(codec:Codec,fixed:Option<(u32,u32)>,decode_mode:u8)->Result<Self,String> {
         let ffmpeg=std::env::var("UU_VIEWER_FFMPEG").unwrap_or_else(|_|"ffmpeg".into());
         let mut filter=fixed.map(|(width,height)|format!("showinfo@uu_source=checksum=0,scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,")).unwrap_or_default();
         filter.push_str("format=pix_fmts=rgb24,showinfo@uu_frame=checksum=0");
         let passthrough=passthrough_args(&ffmpeg);
         let mut command=Command::new(&ffmpeg);
+        let hardware=decode_mode==1||(decode_mode==0&&std::path::Path::new(&vaapi_device()).exists());
+        if hardware {
+            let device=vaapi_device();
+            command.args(["-hwaccel","vaapi","-vaapi_device",&device]);
+        }
         // Keep packets consumed by the 32-byte probe: they can contain the stream's only IDR.
         command.args(["-hide_banner","-loglevel","info","-nostats","-nostdin","-threads","1","-probesize","32","-analyzeduration","0",
                 "-flags","low_delay","-f",codec.demuxer(),"-i","pipe:0","-an","-vf",&filter]);
@@ -41,16 +47,21 @@ impl Cli {
         let input=child.stdin.take().ok_or("ffmpeg stdin missing")?;
         let mut output=child.stdout.take().ok_or("ffmpeg stdout missing")?;
         let missing_parameters=Arc::new(AtomicBool::new(false));let produced=Arc::new(AtomicBool::new(false));
+        let hardware_active=Arc::new(AtomicBool::new(hardware));
         // showinfo emits one size before each RGB frame, including after filter reinitialization.
         // Keep only dimensions, not FFmpeg's other metadata, and bound the metadata backlog too.
         let (size_tx,size_rx)=std::sync::mpsc::sync_channel::<(u32,u32,Option<(u32,u32)>)>(64);
         if let Some(stderr)=child.stderr.take() {
             let missing=missing_parameters.clone();
+            let hw=hardware_active.clone();
             let _=std::thread::Builder::new().name("uu-viewer-ffmpeg-info".into()).spawn(move||{
                 let mut source=None;
                 for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
                     if is_missing_parameter_error(&line) && !missing.swap(true,Ordering::AcqRel) {
                         log::warn!("Viewer decoder: missing video parameter sets; waiting for a decodable startup picture");
+                    }
+                    if is_vaapi_setup_error(&line) && hw.swap(false,Ordering::AcqRel) {
+                        log::warn!("Viewer decoder: VAAPI setup failed; FFmpeg fell back to software decoding");
                     }
                     if fixed.is_some() {if let Some(size)=parse_frame_size(&line,"uu_source") {source=Some(size);}}
                     if let Some((w,h))=parse_frame_size(&line,"uu_frame") {
@@ -73,11 +84,13 @@ impl Cli {
                 match tx.try_send(Frame{width,height,rgb:frame,content}) { Ok(())|Err(std::sync::mpsc::TrySendError::Full(_))=>{}, Err(_)=>break }
             }
         }).map_err(|e|format!("Decoder reader: {e}"))?;
-        Ok(Self{child,input:Some(input),codec,frames,fixed,missing_parameters,produced})
+        Ok(Self{child,input:Some(input),codec,frames,fixed,missing_parameters,produced,hardware_active,decode_mode})
     }
 }
 fn is_missing_parameter_error(line:&str)->bool {line.contains("non-existing PPS") || line.contains("SPS unavailable") || line.contains("PPS id out of range")}
+fn is_vaapi_setup_error(line:&str)->bool {let line=line.to_ascii_lowercase();line.contains("vaapi")&&(line.contains("failed")||line.contains("error")||line.contains("no va display"))}
 
+fn vaapi_device()->String {std::env::var("UU_VAAPI_DEVICE").unwrap_or_else(|_|"/dev/dri/renderD128".into())}
 /// Only our named filter's per-frame record counts; setup/side-data lines are not RGB frames.
 fn parse_frame_size(line:&str,name:&str)->Option<(u32,u32)> {
     let rest=line.strip_prefix("[showinfo@")?.strip_prefix(name)?.strip_prefix(" @ ")?;
@@ -107,8 +120,12 @@ fn passthrough_args(ffmpeg:&str)->(&'static str,&'static str) {
 
 impl Decoder for Cli {
     fn missing_startup_parameters(&self)->bool {self.missing_parameters.load(Ordering::Acquire)&&!self.produced.load(Ordering::Acquire)}
+    fn hardware_active(&self)->bool {self.hardware_active.load(Ordering::Acquire)}
     fn set_codec(&mut self,codec:Codec)->Result<(),String>{
-        if self.codec!=codec {*self=Self::with_codec(codec,self.fixed)?;}Ok(())
+        if self.codec!=codec {*self=Self::with_codec_mode(codec,self.fixed,self.decode_mode)?;}Ok(())
+    }
+    fn set_decode_mode(&mut self,mode:u8)->Result<(),String>{
+        if self.decode_mode!=mode {let codec=self.codec;let fixed=self.fixed;*self=Self::with_codec_mode(codec,fixed,mode)?;}Ok(())
     }
     fn reset(&mut self) {}
     fn decode(&mut self,au:&[u8])->Result<Vec<Frame>,String> {
@@ -150,6 +167,9 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
         assert!(is_missing_parameter_error("[h264 @ 0x00] non-existing PPS 0 referenced"));
         assert!(!is_missing_parameter_error("not enough frames to estimate rate; consider increasing probesize"));
         assert!(!is_missing_parameter_error("concealing 2 DC errors in P frame"));
+        assert!(is_vaapi_setup_error("[hevc @ 0x00] Failed setup for format vaapi: hwaccel initialisation returned error."));
+        assert!(is_vaapi_setup_error("[VAAPI @ 0x00] No VA display found for device /dev/dri/renderD128."));
+        assert!(!is_vaapi_setup_error("[VAAPI @ 0x00] VAAPI driver: iHD driver 24.1"));
     }
     #[test] fn missing_parameters_clear_when_decoder_produces_a_picture(){
         if !ffmpeg_available(){return}
@@ -177,6 +197,23 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
             assert_eq!(super::passthrough_args(path.to_str().unwrap()),expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn h264_hardware_decode_reports_active(){
+        if !ffmpeg_available()||!std::path::Path::new(&super::vaapi_device()).exists(){return}
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,1).unwrap();
+        let _=cli.decode(include_bytes!("../../tests/fixtures/viewer/red-420.h264"));
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while !cli.hardware_active() && std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(cli.hardware_active());
+    }
+    #[test] fn h265_hardware_attempt_reports_software_fallback(){
+        if !ffmpeg_available()||!std::path::Path::new(&super::vaapi_device()).exists(){return}
+        let mut cli=Cli::new().unwrap();
+        cli.set_decode_mode(1).unwrap();
+        cli.set_codec(Codec::H265).unwrap();
+        let _=cli.decode(include_bytes!("../../tests/fixtures/viewer/red-420.hevc"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!cli.hardware_active());
     }
     #[test] fn ffmpeg_decodes_h264_and_hevc_420_and_444_to_rgb24(){
         if !ffmpeg_available(){return}
