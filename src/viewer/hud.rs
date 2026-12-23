@@ -169,22 +169,27 @@ pub fn stats_layer(font: Option<&FontVec>, lines: &[String], scale: f32) -> Laye
 pub enum Command {
     Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), FollowLocalResize, OneToOne(bool), Volume(u8),
     AutoLock(bool), HostMute(bool), GrabKeys(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
+    Screen(u32),
 }
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ScreenChoice { pub id: u32, pub name: String, pub primary: bool }
 /// What the menu shows as selected. The host does not report remote settings back; quality, frame
-/// rate and color are saved and sent again when the next session's CONTROL is ready.
+/// rate and color are saved and sent again when the next session's CONTROL is ready. The screen
+/// inventory and current screen come live from the host's ScreenSources message.
 #[derive(Clone, PartialEq)]
 pub struct State {
     pub quality: u64, pub fps: u32, pub chroma: u32, pub follow_remote: bool, pub one_to_one: bool, pub volume: u8,
     pub auto_lock: bool, pub host_mute: bool, pub grab_keys: bool, pub follow_natural_scroll: bool, pub watch: bool, pub stats: bool, pub hide_tab: bool, pub fullscreen: bool,
+    pub screens: Vec<ScreenChoice>, pub current_screen: Option<u32>,
     pub local_shortcuts: Vec<Shortcut>, pub remote_shortcuts: Vec<Shortcut>,
 }
 impl Default for State {
     fn default() -> Self { Self { quality: 5, fps: 60, chroma: 1, follow_remote: true, one_to_one: false, volume: 100, auto_lock: false,
         host_mute: false, grab_keys: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
-        local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
+        screens: Vec::new(), current_screen: None, local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
 }
 
-enum Opt { Header(&'static str), Radio(&'static str, bool, Command), Check(&'static str, bool, Command, &'static str), Action(&'static str, Command, &'static str), Slider }
+enum Opt { Header(&'static str), Radio(&'static str, bool, Command), Screen(String, bool, Command), Check(&'static str, bool, Command, &'static str), Action(&'static str, Command, &'static str), Slider }
 fn categories() -> [&'static str; 10] {
     [s("显示屏", "Display"), s("画质", "Quality"), s("窗口", "Window"), s("声音", "Sound"), s("安全", "Security"),
      s("外设", "Peripherals"), s("工具", "Tools"), s("更多", "More"), s("全屏", "Full screen"), s("退出远控", "Disconnect")]
@@ -192,8 +197,21 @@ fn categories() -> [&'static str; 10] {
 fn options(cat: usize, st: &State) -> Vec<Opt> {
     use Opt::*;
     match cat {
-        0 => vec![Header(s("分辨率", "Resolution")), Radio(s("跟随被控端", "Follow the remote"), st.follow_remote, Command::FollowRemote(true)),
-                  Radio(s("跟随当前窗口", "Match this window"), !st.follow_remote, Command::FollowRemote(false))],
+        0 => {
+            let mut rows=Vec::new();
+            if st.screens.len()>1 {
+                rows.push(Header(s("屏幕", "Screen")));
+                for (i,screen) in st.screens.iter().enumerate() {
+                    let mut label=if screen.name.trim().is_empty() {format!("{} {}",s("屏幕","Screen"),i+1)}
+                        else {format!("{} {} · {}",s("屏幕","Screen"),i+1,screen.name.trim())};
+                    if screen.primary {label=format!("{label} · {}",s("主屏","Primary"));}
+                    rows.push(Screen(label,st.current_screen==Some(screen.id),Command::Screen(screen.id)));
+                }
+            }
+            rows.extend([Header(s("分辨率", "Resolution")), Radio(s("跟随被控端", "Follow the remote"), st.follow_remote, Command::FollowRemote(true)),
+                  Radio(s("跟随当前窗口", "Match this window"), !st.follow_remote, Command::FollowRemote(false))]);
+            rows
+        },
         1 => vec![Radio(s("自动", "Auto"), st.quality == 5, Command::Quality(5)), Radio(s("原画 20M", "Original 20M"), st.quality == 4, Command::Quality(4)),
                   Radio(s("超清 8M", "Ultra HD 8M"), st.quality == 3, Command::Quality(3)), Radio(s("高清 2M", "HD 2M"), st.quality == 2, Command::Quality(2)),
                   Header(s("帧率", "Frame rate")), Radio(s("144 帧", "144 fps"), st.fps == 144, Command::Fps(144)), Radio(s("90 帧", "90 fps"), st.fps == 90, Command::Fps(90)),
@@ -266,6 +284,7 @@ fn option_width(font: Option<&FontVec>, opt: &Opt, scale: f32) -> f32 {
     match opt {
         Opt::Header(t) => text(t, SMALL_TEXT) + 28. * scale,
         Opt::Radio(t, ..) => text(t, TEXT_SIZE) + 52. * scale,
+        Opt::Screen(t, ..) => text(t, TEXT_SIZE) + 52. * scale,
         Opt::Check(t, .., key) => text(t, TEXT_SIZE) + if key.is_empty() { 52. * scale } else { text(key, SMALL_TEXT) + 72. * scale },
         Opt::Action(t, _, key) => text(t, TEXT_SIZE) + text(key, SMALL_TEXT) + 72. * scale,
         Opt::Slider => 230. * scale,
@@ -337,6 +356,10 @@ pub fn menu_layer(font: Option<&FontVec>, st: &State, menu: &Menu, scale: f32) -
                     if *on { l.circle(r.x + k(16.), r.y + r.h / 2., k(3.), ACCENT); }
                     l.text(font, r.x + k(30.), mid(&r, size), t, size, if *on { TEXT } else { [214, 218, 224, 255] });
                 }
+                Opt::Screen(t, on, _) => {
+                    if *on { l.circle(r.x + k(16.), r.y + r.h / 2., k(3.), ACCENT); }
+                    l.text(font, r.x + k(30.), mid(&r, size), t, size, if *on { TEXT } else { [214, 218, 224, 255] });
+                }
                 Opt::Check(t, on, _, key) => {
                     // Drawn check mark: fonts without U+2713 would show a box.
                     if *on { let (cx, cy) = (r.x + k(16.), r.y + r.h / 2.);
@@ -371,7 +394,7 @@ pub fn menu_layer(font: Option<&FontVec>, st: &State, menu: &Menu, scale: f32) -
 }
 /// The command for a click on an option row.
 pub fn option_command(st: &State, cat: usize, index: usize) -> Option<Command> {
-    match options(cat, st).get(index)? { Opt::Radio(_, _, c) | Opt::Check(_, _, c, _) | Opt::Action(_, c, _) => Some(*c), _ => None }
+    match options(cat, st).get(index)? { Opt::Radio(_, _, c) | Opt::Screen(_, _, c) | Opt::Check(_, _, c, _) | Opt::Action(_, c, _) => Some(*c), _ => None }
 }
 pub fn category_command(cat: usize) -> Option<Command> { match cat { 8 => Some(Command::Fullscreen), 9 => Some(Command::Disconnect), _ => None } }
 pub fn slider_value(x: f32, a: f32, len: f32) -> u8 { (((x - a) / len).clamp(0., 1.) * 100.).round() as u8 }
@@ -518,6 +541,21 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
         assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
     }
+    #[test] fn screen_choices_offer_a_switch_command_only_for_a_live_multi_screen_inventory(){
+        let mut st=State::default();
+        assert!(option_command(&st,0,1).is_some_and(|c| !matches!(c,Command::Screen(_))));
+        st.screens=vec![ScreenChoice{id:1,name:"left screen".into(),primary:true},
+                        ScreenChoice{id:9,name:"right screen".into(),primary:false}];
+        st.current_screen=Some(9);
+        let rows=options(0,&st);
+        match &rows[1] { Opt::Screen(label,on,Command::Screen(1))=>{assert!(label.contains("left screen"));assert!(!on);},_=>panic!("missing screen 1") }
+        assert_eq!(option_command(&st,0,1),Some(Command::Screen(1)));
+        assert_eq!(option_command(&st,0,2),Some(Command::Screen(9)));
+        match &rows[2] { Opt::Screen(_,true,Command::Screen(9))=>{},_=>panic!("current screen is not selected") }
+        assert_eq!(option_command(&st,0,3),None);
+        let mut one=st.clone();one.screens.truncate(1);
+        assert!((0..8).all(|i|!matches!(option_command(&one,0,i),Some(Command::Screen(_)))));
+    }
     /// `UU_HUD_PREVIEW=dir cargo test render_preview -- --ignored` writes the chrome as PNGs (visual check).
     #[test] #[ignore] fn render_preview(){
         let Some(dir)=std::env::var_os("UU_HUD_PREVIEW") else {return};let dir=std::path::PathBuf::from(dir);
@@ -531,6 +569,11 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
             let (l,_)=menu_layer(font,&st,&Menu{open:true,category:cat,hover:Some(Hit::Option(cat,1)),dragging:false},scale);
             save(&format!("menu{cat}-{}x.png",scale),&l,[200,200,210]);
         }}
+        for scale in [1.,1.5,2.] {
+            let st=State{screens:vec![ScreenChoice{id:1,name:"Left display".into(),primary:true},ScreenChoice{id:9,name:"Right display".into(),primary:false}],current_screen:Some(9),..State::default()};
+            let (l,_)=menu_layer(font,&st,&Menu{open:true,category:0,hover:Some(Hit::Option(0,2)),dragging:false},scale);
+            save(&format!("menu0-{}x.png",scale),&l,[200,200,210]);
+        }
         save("tab.png",&tab_layer(font,1.,false),[230,230,230]);
         let n=NetStats{elapsed:57,route:"UDP · relay".into(),fps:60,kbps:8420.,rtt_ms:Some(36),loss:0.,size:(1920,1080),codec:"H.265",chroma:1};
         save("stats.png",&stats_layer(font,&stats_lines(&n),1.),[230,230,230]);
