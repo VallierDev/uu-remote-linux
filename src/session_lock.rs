@@ -81,7 +81,77 @@ fn display_session() -> Option<String> {
     loginctl(&["show-user", &uid, "-p", "Display", "--value"])
 }
 
-pub fn locked_now() -> Option<bool> { observed_now().map(|(_, locked)| locked) }
+pub fn locked_now() -> Option<bool> {
+    if omarchy_detected() { return omarchy_locked(); }
+    observed_now().map(|(_, locked)| locked)
+}
+
+/// Whether this host locks through the Omarchy (Quickshell) lock plugin. Its `ext-session-lock` is
+/// invisible to logind (`LockedHint` never moves), so lock state, unlock and the monitor must all
+/// go through `omarchy-shell` instead.
+fn omarchy_detected() -> bool {
+    std::env::var_os("OMARCHY_PATH").is_some()
+        && (std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| d.split(':').any(|s| s.eq_ignore_ascii_case("Hyprland")))
+            .unwrap_or(false)
+            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some())
+}
+
+/// `omarchy-shell lock status`'s `locked` field, or None when the shell cannot answer.
+fn omarchy_locked() -> Option<bool> {
+    let text = bounded_command(Path::new("omarchy-shell"), &["lock", "status"], Duration::from_secs(2))?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?.get("locked")?.as_bool()
+}
+
+/// Wake the lock screen (re-light the panel and restore brightness) before typing into it.
+fn omarchy_wake() -> Result<(), String> {
+    bounded_command(Path::new("omarchy-shell"), &["lock", "wake"], Duration::from_secs(2))
+        .map(|_| ())
+        .ok_or_else(|| "omarchy lock wake failed".into())
+}
+
+/// Poll the Omarchy lock state and publish it to the shared watch, so the viewer gets the same
+/// SecureDesktopState updates logind provides on other desktops.
+async fn omarchy_monitor(state: &mut LockState) {
+    let session = display_session().unwrap_or_default();
+    loop {
+        let observed = omarchy_locked().map(|locked| (session.clone(), locked));
+        state.publish(observed);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+}
+
+/// Unlock the Omarchy lock screen by verifying the password with PAM and typing it (plus Return)
+/// into the lock screen's password field through the host's Wayland virtual keyboard. This is what
+/// the viewer's AUTO_UNLOCK_SYSTEM relies on, since `loginctl unlock-session` cannot release a
+/// Quickshell `WlSessionLock`.
+fn omarchy_unlock(password: &str) -> UnlockResult {
+    if omarchy_locked() == Some(false) { return UnlockResult::Success; }
+    let Some(user) = user_name() else { return UnlockResult::NoLoggedInUser };
+    if password.is_empty() || password.contains('\0') { return UnlockResult::WrongPassword; }
+    match pam_check(&user, password) { 0 => {}, 1 => return UnlockResult::WrongPassword, _ => return UnlockResult::Failed }
+    // The panel may be blanked or mid-settle; wake it and give the field its focus back.
+    if let Err(e) = omarchy_wake() { log::warn!("Omarchy lock wake before auto unlock failed: {e}"); }
+    // The virtual keyboard comes up with the capture; an AUTO_UNLOCK_SYSTEM can arrive right after
+    // CONTROL opens, before the engine is ready. Wait for it rather than failing the unlock.
+    let mut typed = -1;
+    for _ in 0..20 {
+        if crate::wayland::text_ready() > 0 {
+            typed = crate::wayland::type_utf8(&format!("{password}\n"));
+            if typed > 0 { break; }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if typed <= 0 {
+        log::warn!("Omarchy auto unlock: virtual keyboard not ready (typed={typed})");
+        return UnlockResult::Failed;
+    }
+    for _ in 0..30 {
+        if omarchy_locked() == Some(false) { return UnlockResult::Success; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    UnlockResult::Failed
+}
 
 /// The display session and its lock state, read together (loginctl fallback).
 fn observed_now() -> Option<Observed> {
@@ -130,12 +200,19 @@ pub fn watch_locked() -> watch::Receiver<Option<bool>> {
     static STATE: OnceLock<watch::Sender<Option<bool>>> = OnceLock::new();
     STATE.get_or_init(|| {
         let (tx, _) = watch::channel(None);
-        let mut state = LockState::new(tx.clone());
+        let sender = tx.clone();
+        let omarchy = omarchy_detected();
         std::thread::Builder::new().name("uu-lock-state".into()).spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .expect("lock monitor runtime").block_on(logind::monitor(&mut state));
+                .expect("lock monitor runtime").block_on(async move {
+                    if omarchy {
+                        omarchy_monitor(&mut LockState::new(tx.clone())).await;
+                    } else {
+                        logind::monitor(&mut LockState::new(tx.clone())).await;
+                    }
+                });
         }).expect("spawn lock state thread");
-        tx
+        sender
     }).subscribe()
 }
 
@@ -186,7 +263,18 @@ pub fn unlock(password: String) -> UnlockResult {
 #[cfg_attr(test, allow(dead_code))]
 const GREETER_EXIT_POLLS: u32 = 20;
 
+/// Lock the desktop session now: the Omarchy lock screen on Hyprland/Omarchy (where
+/// `loginctl lock-session` does nothing), logind's lock-session everywhere else.
+pub(crate) fn lock_system() -> bool {
+    if omarchy_detected() {
+        return bounded_command(Path::new("omarchy-system-lock"), &[], Duration::from_secs(5)).is_some();
+    }
+    Command::new("loginctl").arg("lock-session").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
 fn unlock_with(password: &str) -> UnlockResult {
+    if omarchy_detected() { return omarchy_unlock(password); }
     let Some(session) = display_session() else { return UnlockResult::NoLoggedInUser };
     if session_locked(&session) == Some(false) { return UnlockResult::Success; }
     let Some(user) = user_name() else { return UnlockResult::NoLoggedInUser };
@@ -222,6 +310,11 @@ fn unlock_granted_session(session: &str) -> UnlockResult {
 /// trust (same UU account device), so only logind is asked. Idempotent: an unlocked session
 /// returns Success without touching logind.
 pub fn unlock_local() -> UnlockResult {
+    // A passwordless logind unlock cannot release Quickshell's ext-session-lock; it needs the
+    // password typed into the lock screen, which only `unlock` (AUTO_UNLOCK_SYSTEM) provides.
+    if omarchy_detected() {
+        return match omarchy_locked() { Some(false) => UnlockResult::Success, _ => UnlockResult::NoPermission };
+    }
     let Some(session) = display_session() else { return UnlockResult::NoLoggedInUser };
     if session_locked(&session) == Some(false) { return UnlockResult::Success; }
     unlock_granted_session(&session)

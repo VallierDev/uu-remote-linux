@@ -654,8 +654,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().nth(1).as_deref() == Some("privacy-screen-probe") {
         let screen = ScreenCapture::new()?;
-        // KDE and GNOME drive a portal session; the X11 backend dims outputs on its own.
-        if screen.portal.is_none() && privacy_screen::backend_name() != Some(privacy_screen::X11_BACKEND) {
+        // KDE and GNOME drive a portal session; the X11 and Hyprland gamma backends dim outputs on their own.
+        let backend = privacy_screen::backend_name();
+        if screen.portal.is_none()
+            && backend != Some(privacy_screen::X11_BACKEND)
+            && backend != Some(privacy_screen::HYPRLAND_BACKEND)
+        {
             return Err(std::io::Error::other("privacy screen needs the portal backend").into());
         }
         let _input = input::InputInjector::new(); // the privacy screen requires its uinput devices
@@ -1050,7 +1054,10 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             // Compare with this capture, not the engine: a live stream may already have refreshed it.
                             && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size!=(capture.width,capture.height));
                         if resized { log::info!("Desktop geometry changed since startup; reinitializing capture"); }
-                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland::live_outputs()) {
+                        // Native Wayland re-reads the compositor output geometry on every desktop: the
+                        // display may have slept, been unplugged or fallen back to a headless output.
+                        let wayland_refresh=desktop && capture.init_error.is_none() && capture.backend==desktop_backend::DesktopBackend::Wayland;
+                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland_refresh || wayland::live_outputs()) {
                             match tokio::task::spawn_blocking(ScreenCapture::new).await {
                                 Ok(Ok(screen))=>{ capture=Arc::new(screen);capture.clone() },
                                 Ok(Err(error))=>{ log::warn!("Desktop connection unavailable: {error}"); continue; },
@@ -1141,6 +1148,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let resized = current.init_error.is_none() && current.backend == desktop_backend::DesktopBackend::X11
                         && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size != (current.width, current.height));
                     if resized { log::info!("Desktop geometry changed since this connection opened; reinitializing capture"); }
+                    let wayland_refresh = current.init_error.is_none() && current.backend == desktop_backend::DesktopBackend::Wayland;
                     let live = wayland::live_outputs();
                     let screen = if live {
                         let takeover_input = input.clone();
@@ -1159,7 +1167,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
                             Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
                         }
-                    } else if current.init_error.is_some() || resized {
+                    } else if current.init_error.is_some() || resized || wayland_refresh {
                         match tokio::task::spawn_blocking(ScreenCapture::new).await {
                             Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
