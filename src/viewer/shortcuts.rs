@@ -903,6 +903,7 @@ pub struct ShortcutRouter {
     remote_held: Vec<Scancode>,
     pending_release: Vec<PendingReleaseKey>,
     local_super_mods: Vec<u8>,
+    remote_whitelist: Vec<Shortcut>,
     input_generation: u64,
     next_seq: u64,
     pub local_binds: Vec<LocalBind>,
@@ -917,6 +918,7 @@ impl ShortcutRouter {
     pub fn new() -> Self {
         Self { held: Vec::new(), tap_mods: Vec::new(), released_context_mods: Vec::new(),
             remote_held: Vec::new(), pending_release: Vec::new(), local_super_mods: Vec::new(),
+            remote_whitelist: Vec::new(),
             input_generation: 0, next_seq: 0, local_binds: Vec::new(), active_submap: String::new(),
             binds_loaded: false, hyprland_live: false, suppress_remote: false,
             keymap: active_keycode_for_scancode }
@@ -938,6 +940,7 @@ impl ShortcutRouter {
         let had_held_vk = self.pending_release.iter().any(|p| p.held_vk);
         self.held.clear(); self.tap_mods.clear(); self.released_context_mods.clear();
         self.remote_held.clear(); self.pending_release.clear(); self.local_super_mods.clear();
+        self.remote_whitelist.clear();
         if had_held_vk { release_all_local_holds(); }
     }
     pub fn cancel_held_release(&mut self, held: Shortcut) {
@@ -1302,6 +1305,9 @@ impl ShortcutRouter {
         self.reconcile_input(input);
         for &phys in phys_keys {
             if let Some(eff) = self.effective_modifier_scancode(phys) {
+                if input.modifier_held(eff as i32) {
+                    let _ = input.press_nonrouted_modifier(phys as i32, eff as i32);
+                }
                 if !self.held.iter().any(|h| h.phys == Some(phys)) {
                     let seq = self.alloc_seq();
                     self.held.push(HeldMod {
@@ -1576,12 +1582,15 @@ impl ShortcutRouter {
                               replay: &mut dyn FnMut(ReplayOp) -> bool) {
         self.reconcile_input(input);
         self.local_super_mods.clear();
+        self.remote_whitelist.clear();
         if remote_first {
             for s in local_list {
                 if (s.mods & MOD_SUPER) != 0 && !self.local_super_mods.contains(&s.mods) {
                     self.local_super_mods.push(s.mods);
                 }
             }
+        } else {
+            self.remote_whitelist.extend_from_slice(remote_list);
         }
         if let Some(eff_mod) = self.effective_modifier_scancode(code) {
             if repeat { return; }
@@ -2025,9 +2034,32 @@ impl ShortcutRouter {
             }
             return;
         }
-        if remote_first && allow_tap && input.physical_held(code as i32) {
-            let skip_super = self.has_pending_blacklisted_super();
-            self.flush_modifiers(input, out, true, true, skip_super, false);
+        if allow_tap && input.physical_held(code as i32) {
+            let has_unflushed = !self.tap_mods.is_empty()
+                || self.held.iter().any(|h| !h.forward && !h.used);
+            let can_flush = if !has_unflushed {
+                false
+            } else if remote_first {
+                true
+            } else if self.held.iter().any(|h| modifier_bit(h.eff) == Some(MOD_SUPER))
+                || self.tap_mods.iter().any(|t| modifier_bit(t.eff) == Some(MOD_SUPER))
+                || self.has_pending_local_modifier_bind()
+            {
+                false
+            } else {
+                let mut pending_mods = self.held_mod_bits();
+                for t in &self.tap_mods {
+                    pending_mods |= modifier_bit(t.eff).unwrap_or(0);
+                }
+                self.refresh_active_submap_fast();
+                let roll_chord = Shortcut { mods: pending_mods, key: code };
+                Self::remote_whitelisted(roll_chord, &self.remote_whitelist, input)
+                    || (!is_official_system_chord(roll_chord) && !self.matches_local_bind(roll_chord))
+            };
+            if can_flush {
+                let skip_super = !remote_first || self.has_pending_blacklisted_super();
+                self.flush_modifiers(input, out, remote_first, true, skip_super, false);
+            }
         }
         if let Some(message) = input.key_non_modifier(code as i32, false) { out.push(message); }
         if let Some(km) = keymod { self.seed_present_modifiers(km, input); }
@@ -3848,5 +3880,33 @@ mod tests {
                 json!({"action":"kbd_press","key":0x41}),
             ]);
         }
+        // Local-first with remote whitelist: releasing an already-forwarded key before MOD_WAIT
+        // flushes remotely destined buffered modifiers so overlap (W↓ Shift↓ W↑ Shift↑) is kept,
+        // while a local Super tap across W↑ stays local.
+        let mut input = super::super::input::Input::new(false);
+        let mut router = ShortcutRouter::new();
+        let mut out = Vec::new();
+        let mut replayed = Vec::new();
+        router.handle_key_down(Scancode::W, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::LShift, Mod::LSHIFTMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up_with_mod(Scancode::W, Mod::LSHIFTMOD, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up_with_mod(Scancode::LShift, Mod::NOMOD, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_release","key":0x57}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        out.clear();
+        router.handle_key_down(Scancode::W, Mod::NOMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_down(Scancode::LGui, Mod::LGUIMOD, false, false, &[], &remote, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up_with_mod(Scancode::W, Mod::LGUIMOD, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up_with_mod(Scancode::LGui, Mod::NOMOD, false, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0x57}),
+            json!({"action":"kbd_release","key":0x57}),
+        ]);
+        assert_eq!(replayed, vec![Shortcut { mods: 0, key: Scancode::LGui }]);
     }
 }

@@ -478,7 +478,7 @@ impl Window {
         for &phys in &self.phys_keys {
             if let Some(eff)=shortcuts::mapped_modifier_for_scancode(phys,keymap) {
                 if !allow_super && matches!(eff,S::LGui|S::RGui) {continue;}
-                if let Some(m)=input.key_mapped(phys as i32,eff as i32,true) {out.push(m);}
+                if let Some(m)=input.press_nonrouted_modifier(phys as i32,eff as i32) {out.push(m);}
             }
         }
         for (scan,flag) in [
@@ -1284,7 +1284,7 @@ fn translate_actions_with_keymap(
                     // SDL_Keysym.mod is the event-time snapshot: restore it before the next key,
                     // without querying the final state of a whole polled batch or typing text.
                     match shortcuts::mapped_modifier_for_scancode(s,keymap) {
-                        Some(eff)=>input.key_mapped(s as i32,eff as i32,true),
+                        Some(eff)=>input.press_nonrouted_modifier(s as i32,eff as i32),
                         None=>{
                             messages.extend(sync_modifiers(input,keymod));
                             input.key_non_modifier(s as i32,true)
@@ -3053,6 +3053,33 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let (_,m17)=window.poll(&mut input);
         assert_eq!(m17,vec![json!({"action":"kbd_release","key":0xa0})]);
         assert!(!input.key_held(S::LShift as i32));
+        // Swallowed Shift-down while the control center is open, then mouse-close, C tap (creates
+        // Synthetic(LShift)), mouse click (transfers ownership to Physical(LShift)), and Shift-up.
+        window.chrome.menu.open=true;
+        ev.push_event(Event::KeyDown{timestamp:49,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::LSHIFTMOD,repeat:false}).unwrap();
+        let (_,m18)=window.poll(&mut input);
+        assert!(m18.is_empty() && !input.key_held(S::LShift as i32));
+        ev.push_event(Event::MouseButtonDown{timestamp:50,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:10,y:700}).unwrap();
+        ev.push_event(Event::MouseButtonUp{timestamp:51,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:10,y:700}).unwrap();
+        let (_,m19)=window.poll(&mut input);
+        assert!(!window.chrome.menu.open && m19.is_empty());
+        for e in [
+            Event::KeyDown{timestamp:52,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LSHIFTMOD,repeat:false},
+            Event::KeyUp{timestamp:53,window_id:id,keycode:None,scancode:Some(S::C),keymod:M::LSHIFTMOD,repeat:false},
+            Event::MouseButtonDown{timestamp:54,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::MouseButtonUp{timestamp:55,window_id:id,which:0,mouse_btn:MouseButton::Left,clicks:1,x:300,y:300},
+            Event::KeyUp{timestamp:56,window_id:id,keycode:None,scancode:Some(S::LShift),keymod:M::NOMOD,repeat:false},
+        ] { ev.push_event(e).unwrap(); }
+        let (_,m20)=window.poll(&mut input);
+        assert_eq!(m20,vec![
+            json!({"action":"kbd_press","key":0xa0}),
+            json!({"action":"kbd_press","key":0x43}),
+            json!({"action":"kbd_release","key":0x43}),
+            json!({"action":"mouse_press","button":1}),
+            json!({"action":"mouse_release","button":1}),
+            json!({"action":"kbd_release","key":0xa0}),
+        ]);
+        assert!(!input.key_held(S::LShift as i32) && input.release_all().is_empty());
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
     }

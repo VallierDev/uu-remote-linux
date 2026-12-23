@@ -92,6 +92,17 @@ impl Input {
         let eff_mod=(224..=231).contains(&eff_scan).then_some(eff_scan);
         self.key_with_mod(phys_scan,eff_scan,eff_mod,down)
     }
+    pub fn press_nonrouted_modifier(&mut self,phys_scan:i32,eff_scan:i32)->Option<Value> {
+        if self.view_only {return None}
+        let eff_mod=(224..=231).contains(&eff_scan).then_some(eff_scan);
+        let msg=self.key_with_mod(phys_scan,eff_scan,eff_mod,true);
+        if let Some(m)=eff_mod {
+            if self.keys.contains_key(&KeySlot::Physical(phys_scan)) {
+                self.keys.remove(&KeySlot::Synthetic(m));
+            }
+        }
+        msg
+    }
     fn key_with_mod(&mut self,phys_scan:i32,eff_scan:i32,eff_mod:Option<i32>,down:bool)->Option<Value> {
         if self.view_only {return None}
         if down {
@@ -124,7 +135,9 @@ impl Input {
             m==Some(eff_scan)&&matches!(slot,KeySlot::Physical(p) if p!=phys_scan)
         });
         let removed=if let Some(entry)=self.keys.remove(&KeySlot::Physical(phys_scan)) {
-            if still_depressed && !has_other_phys {
+            if !still_depressed || has_other_phys {
+                self.keys.remove(&KeySlot::Synthetic(eff_scan));
+            } else {
                 self.keys.entry(KeySlot::Synthetic(eff_scan)).or_insert(entry);
             }
             Some(entry)
