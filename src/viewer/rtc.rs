@@ -36,13 +36,13 @@ pub fn configuration(result:&Value)->Result<RTCConfiguration,String> {
 pub enum ReadyPolicy { EchoOnly, Explicit }
 #[derive(Clone,Debug,Default,PartialEq)]
 pub struct RectInfo { pub left:i32, pub top:i32, pub width:u32, pub height:u32, pub pixel_width:u32, pub pixel_height:u32 }
-#[derive(Clone,Debug,Default)]
+#[derive(Clone,Debug,Default,PartialEq)]
 pub struct ScreenInfo {
     pub id:u32, pub fps:u32, pub resolutions:Vec<RectInfo>, pub current:Option<RectInfo>,
     pub screen_type:u32, pub primary:bool, pub dpr:f64, pub resolution_type:u32,
-    pub video_track_index:i32, pub builtin_screen_type:u32,
+    pub video_track_index:i32, pub builtin_screen_type:u32, pub display_name:String,
 }
-#[derive(Clone,Debug,Default)]
+#[derive(Clone,Debug,Default,PartialEq)]
 pub struct ScreenSources { pub screens:Vec<ScreenInfo>, pub current_id:i32 }
 /// Pick the advertised screen resolution closest to the viewer's window size.
 pub fn select_resolution(src:&ScreenSources, w:u64, h:u64)->Option<(u32,RectInfo)> {
@@ -88,6 +88,7 @@ pub fn parse_screen_sources(data:&[u8])->Option<ScreenSources> {
                         (5,crate::protocol::WireValue::Varint(v))=>info.screen_type=*v as u32,
                         (7,crate::protocol::WireValue::Varint(v))=>info.primary=*v!=0,
                         (8,crate::protocol::WireValue::Fixed64(b))=>info.dpr=f64::from_le_bytes(*b),
+                        (10,crate::protocol::WireValue::Bytes(b))=>info.display_name=String::from_utf8_lossy(b).into_owned(),
                         (11,crate::protocol::WireValue::Varint(v))=>info.resolution_type=*v as u32,
                         (12,crate::protocol::WireValue::Varint(v))=>info.video_track_index=*v as i32,
                         (13,crate::protocol::WireValue::Varint(v))=>info.builtin_screen_type=*v as u32,
@@ -450,6 +451,7 @@ mod tests {
         wire::bytes(3,&rect(1728,972,3456,1944),&mut screen);
         wire::bytes(4,&rect(1600,900,3200,1800),&mut screen);
         screen.push(0x41); screen.extend_from_slice(&2.0f64.to_le_bytes()); // field 8 Double dpr=2.0
+        wire::bytes(10,b"first-output",&mut screen);
         wire::int(12,0,&mut screen);
         let mut src=Vec::new(); wire::bytes(1,&screen,&mut src); wire::int(2,7,&mut src);
         let mut msg=Vec::new(); wire::bytes(7,&src,&mut msg);
@@ -472,6 +474,7 @@ mod tests {
         assert_eq!(both.screens[0].id,9);
         assert_eq!(select_resolution(&both,1696,1200).unwrap().0,9);
         assert_eq!(parsed.screens[0].dpr,2.0);
+        assert_eq!(parsed.screens[0].display_name,"first-output");
     }
 
     #[test]
