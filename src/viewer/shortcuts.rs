@@ -902,7 +902,7 @@ pub struct ShortcutRouter {
     released_context_mods: Vec<ModRef>,
     remote_held: Vec<Scancode>,
     pending_release: Vec<PendingReleaseKey>,
-    local_super_mods: Vec<u8>,
+    local_menu_mods: Vec<u8>,
     remote_whitelist: Vec<Shortcut>,
     input_generation: u64,
     next_seq: u64,
@@ -917,7 +917,7 @@ pub struct ShortcutRouter {
 impl ShortcutRouter {
     pub fn new() -> Self {
         Self { held: Vec::new(), tap_mods: Vec::new(), released_context_mods: Vec::new(),
-            remote_held: Vec::new(), pending_release: Vec::new(), local_super_mods: Vec::new(),
+            remote_held: Vec::new(), pending_release: Vec::new(), local_menu_mods: Vec::new(),
             remote_whitelist: Vec::new(),
             input_generation: 0, next_seq: 0, local_binds: Vec::new(), active_submap: String::new(),
             binds_loaded: false, hyprland_live: false, suppress_remote: false,
@@ -939,7 +939,7 @@ impl ShortcutRouter {
     pub fn reset(&mut self) {
         let had_held_vk = self.pending_release.iter().any(|p| p.held_vk);
         self.held.clear(); self.tap_mods.clear(); self.released_context_mods.clear();
-        self.remote_held.clear(); self.pending_release.clear(); self.local_super_mods.clear();
+        self.remote_held.clear(); self.pending_release.clear(); self.local_menu_mods.clear();
         self.remote_whitelist.clear();
         if had_held_vk { release_all_local_holds(); }
     }
@@ -1353,7 +1353,7 @@ impl ShortcutRouter {
         }
     }
     fn flush_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>,
-                       remote_first: bool, only_unused: bool, skip_super: bool, mark_used: bool) {
+                       remote_first: bool, only_unused: bool, skip_mods: u8, mark_used: bool) {
         self.released_context_mods.clear();
         let mut raw_taps = std::mem::take(&mut self.tap_mods);
         let had_taps = !raw_taps.is_empty();
@@ -1361,7 +1361,7 @@ impl ShortcutRouter {
             if mark_used || had_taps {
                 for held in &mut self.held {
                     if only_unused && held.used { continue; }
-                    if skip_super && modifier_bit(held.eff) == Some(MOD_SUPER) { continue; }
+                    if modifier_bit(held.eff).is_some_and(|b| skip_mods & b != 0) { continue; }
                     held.used = true;
                 }
             }
@@ -1388,7 +1388,7 @@ impl ShortcutRouter {
                 if mark_used || had_taps { h.used = true; }
                 continue;
             }
-            if (only_unused && h.used) || (skip_super && modifier_bit(h.eff) == Some(MOD_SUPER)) {
+            if (only_unused && h.used) || modifier_bit(h.eff).is_some_and(|b| skip_mods & b != 0) {
                 continue;
             }
             steps.push((h.seq, 1, FlushStep::HeldPress(idx)));
@@ -1419,11 +1419,15 @@ impl ShortcutRouter {
             }
         }
     }
-    fn has_pending_blacklisted_super(&self) -> bool {
-        if !self.tap_mods.is_empty() || self.local_super_mods.is_empty() { return false; }
+    fn pending_blacklisted_menu_mods(&self) -> u8 {
+        if !self.tap_mods.is_empty() || self.local_menu_mods.is_empty() { return 0; }
         let held_bits = self.held_mod_bits();
-        (held_bits & MOD_SUPER) != 0
-            && self.local_super_mods.iter().any(|&m| (m & held_bits) == held_bits)
+        let menu_bits = held_bits & (MOD_SUPER | MOD_ALT);
+        if menu_bits != 0 && self.local_menu_mods.iter().any(|&m| (m & held_bits) == held_bits) {
+            held_bits
+        } else {
+            0
+        }
     }
     pub fn flush_expired(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         if self.suppress_remote { return; }
@@ -1434,16 +1438,16 @@ impl ShortcutRouter {
             return;
         }
         let now = Instant::now();
-        let skip_super = !remote_first || self.has_pending_blacklisted_super();
+        let skip_mods = if remote_first { self.pending_blacklisted_menu_mods() } else { MOD_SUPER };
         let mut has_pending = false;
         let all_held_expired = self.held.iter()
-            .filter(|h| !h.forward && !h.used && !(skip_super && modifier_bit(h.eff) == Some(MOD_SUPER)))
+            .filter(|h| !h.forward && !h.used && !modifier_bit(h.eff).is_some_and(|b| skip_mods & b != 0))
             .all(|h| { has_pending = true; now.duration_since(h.since) >= MOD_WAIT });
         let all_taps_expired = self.tap_mods.iter()
-            .filter(|t| !(skip_super && modifier_bit(t.eff) == Some(MOD_SUPER)))
+            .filter(|t| !modifier_bit(t.eff).is_some_and(|b| skip_mods & b != 0))
             .all(|t| { has_pending = true; now.duration_since(t.since) >= MOD_WAIT });
         if has_pending && all_held_expired && all_taps_expired {
-            self.flush_modifiers(input, out, remote_first, true, skip_super, false);
+            self.flush_modifiers(input, out, remote_first, true, skip_mods, false);
         }
     }
     pub fn needs_pointer_flush(&self, input: &super::input::Input, remote_first: bool) -> bool {
@@ -1457,7 +1461,7 @@ impl ShortcutRouter {
     }
     pub fn flush_before_pointer(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>, remote_first: bool) {
         self.reconcile_input(input);
-        self.flush_modifiers(input, out, remote_first, false, !remote_first, true);
+        self.flush_modifiers(input, out, remote_first, false, if remote_first { 0 } else { MOD_SUPER }, true);
     }
     pub fn cancel_modifiers(&mut self, input: &mut super::input::Input, out: &mut Vec<Value>) {
         self.reconcile_input(input);
@@ -1581,12 +1585,12 @@ impl ShortcutRouter {
                               input: &mut super::input::Input, out: &mut Vec<Value>,
                               replay: &mut dyn FnMut(ReplayOp) -> bool) {
         self.reconcile_input(input);
-        self.local_super_mods.clear();
+        self.local_menu_mods.clear();
         self.remote_whitelist.clear();
         if remote_first {
             for s in local_list {
-                if (s.mods & MOD_SUPER) != 0 && !self.local_super_mods.contains(&s.mods) {
-                    self.local_super_mods.push(s.mods);
+                if (s.mods & (MOD_SUPER | MOD_ALT)) != 0 && !self.local_menu_mods.contains(&s.mods) {
+                    self.local_menu_mods.push(s.mods);
                 }
             }
         } else {
@@ -1601,7 +1605,7 @@ impl ShortcutRouter {
                 }
                 self.released_context_mods.clear();
                 if !self.tap_mods.is_empty() {
-                    self.flush_modifiers(input, out, remote_first, false, !remote_first, true);
+                    self.flush_modifiers(input, out, remote_first, false, if remote_first { 0 } else { MOD_SUPER }, true);
                 }
                 let phys = keymod & phys_mod_mask();
                 if !phys.is_empty() {
@@ -1734,7 +1738,7 @@ impl ShortcutRouter {
             self.mark_used();
             return;
         }
-        self.flush_modifiers(input, out, remote_first, false, false, true);
+        self.flush_modifiers(input, out, remote_first, false, 0, true);
         self.mark_used();
         if !self.remote_held.contains(&code) { self.remote_held.push(code); }
         if let Some(message) = input.key_non_modifier(code as i32, true) { out.push(message); }
@@ -1910,7 +1914,8 @@ impl ShortcutRouter {
                 let super_active = modifier_bit(eff_mod) == Some(MOD_SUPER);
                 if allow_tap && !defer_for_local_bind {
                     if remote_first || (!super_active && !self.held.iter().any(|h| modifier_bit(h.eff) == Some(MOD_SUPER))) {
-                        self.flush_modifiers(input, out, remote_first, true, !remote_first, true);
+                        let skip_mods = if remote_first { self.pending_blacklisted_menu_mods() } else { MOD_SUPER };
+                        self.flush_modifiers(input, out, remote_first, true, skip_mods, true);
                     } else {
                         self.released_context_mods.clear();
                         let mut taps = std::mem::take(&mut self.tap_mods);
@@ -2057,8 +2062,8 @@ impl ShortcutRouter {
                     || (!is_official_system_chord(roll_chord) && !self.matches_local_bind(roll_chord))
             };
             if can_flush {
-                let skip_super = !remote_first || self.has_pending_blacklisted_super();
-                self.flush_modifiers(input, out, remote_first, true, skip_super, false);
+                let skip_mods = if remote_first { self.pending_blacklisted_menu_mods() } else { MOD_SUPER };
+                self.flush_modifiers(input, out, remote_first, true, skip_mods, false);
             }
         }
         if let Some(message) = input.key_non_modifier(code as i32, false) { out.push(message); }
@@ -3387,6 +3392,43 @@ mod tests {
         assert_eq!(out, vec![
             json!({"action":"kbd_press","key":0x5b}),
             json!({"action":"kbd_release","key":0x5b}),
+        ]);
+        // Blacklisted Alt+Tab also keeps Alt buffered past MOD_WAIT so Windows menu bars do not see Alt↓/Alt↑.
+        out.clear();
+        let alt_local = [parse("Alt+Tab")];
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &alt_local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        assert!(out.is_empty());
+        router.handle_key_down(Scancode::Tab, Mod::LALTMOD, false, true, &alt_local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::Tab, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(replayed, vec![parse("Alt+Tab")]);
+        // Non-blacklisted Alt+F and bare Alt release after MOD_WAIT still forward to the remote host.
+        replayed.clear();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &alt_local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        router.handle_key_down(Scancode::F, Mod::LALTMOD, false, true, &alt_local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::F, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa4}),
+            json!({"action":"kbd_press","key":0x46}),
+            json!({"action":"kbd_release","key":0x46}),
+            json!({"action":"kbd_release","key":0xa4}),
+        ]);
+        out.clear();
+        router.handle_key_down(Scancode::LAlt, Mod::LALTMOD, false, true, &alt_local, &[], &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        age_held(&mut router);
+        router.flush_expired(&mut input, &mut out, true);
+        router.handle_key_up(Scancode::LAlt, true, true, &mut input, &mut out, &mut |c| { replayed.push(c); true });
+        assert!(replayed.is_empty());
+        assert_eq!(out, vec![
+            json!({"action":"kbd_press","key":0xa4}),
+            json!({"action":"kbd_release","key":0xa4}),
         ]);
     }
     #[test] fn completed_tap_under_already_forwarded_modifier_expires_independently() {
