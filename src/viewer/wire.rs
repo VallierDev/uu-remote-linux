@@ -75,6 +75,15 @@ impl Shape {
         if h264_only {shape.decoders.retain(|d|d.codec==1);shape.codecs.retain(|c|c.video_codec==1);}
         shape
     }
+    /// UI codec preference: "h264", "h265", or anything else for auto (both codecs in host choice order).
+    pub fn video_preferences_for(&self,choice:&str)->Self {
+        let choice=choice.to_ascii_lowercase();
+        match choice.as_str() {
+            "h264"=>self.video_preferences(true),
+            "h265"=>{let mut shape=self.video_preferences(false);shape.decoders.retain(|d|d.codec==2);for c in &mut shape.codecs {c.video_codec=2;}shape},
+            _=>self.video_preferences(false),
+        }
+    }
     pub fn connect_options(&self, device:&str, clipboard:bool) -> Result<Vec<u8>,String> {
         self.validate()?;
         let mut out=Vec::new(); int(1,self.capture_type.into(),&mut out);
@@ -257,6 +266,15 @@ pub fn media_control(data:&[u8])->(Option<u32>,Option<u32>){
             assert_eq!(caps,if force{vec![(1,1),(1,3)]}else{vec![(2,1),(2,3),(1,1),(1,3)]});
             assert!(s.video_preferences(force).connect_options("synthetic-device",false).unwrap()==options);
         }
+    }
+    #[test] fn codec_preference_covers_auto_h264_h265(){
+        let original:Shape=serde_json::from_str(include_str!("../../tests/fixtures/viewer/session-shape.json")).unwrap();
+        let auto=original.video_preferences_for("auto");
+        assert!(auto.decoders.iter().any(|d|d.codec==1)&&auto.decoders.iter().any(|d|d.codec==2));
+        let h264=original.video_preferences_for("h264");
+        assert!(!h264.decoders.is_empty()&&h264.decoders.iter().all(|d|d.codec==1));
+        let h265=original.video_preferences_for("h265");
+        assert!(!h265.decoders.is_empty()&&h265.decoders.iter().all(|d|d.codec==2));
     }
     #[test] fn video_track_request_is_an_empty_rpc_15(){
         let message=request_video_track();

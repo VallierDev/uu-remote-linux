@@ -52,11 +52,16 @@ impl Desktop {
 /// `content` is the source picture size inside the (possibly padded) RGB canvas; None = full frame.
 pub struct Frame { pub width:u32, pub height:u32, pub rgb:Vec<u8>, pub content:Option<(u32,u32)> }
 pub trait Decoder { fn set_codec(&mut self,codec:super::media::Codec)->Result<(),String>; fn decode(&mut self, au:&[u8])->Result<Vec<Frame>,String>; fn reset(&mut self);
+    /// Select the video decoder backend when the implementation supports it:
+    /// 0 = auto (prefer hardware), 1 = hardware (VAAPI), 2 = software (FFmpeg).
+    fn set_decode_mode(&mut self,_mode:u8)->Result<(),String>{Ok(())}
     /// Explicit decoder evidence that startup parameters are missing, not merely slow output.
     fn missing_startup_parameters(&self)->bool {false}
     /// Frames finished since the last call, without new input; an asynchronous decoder
     /// returns a picture here instead of holding it until the next access unit arrives.
-    fn poll(&mut self)->Vec<Frame> {Vec::new()} }
+    fn poll(&mut self)->Vec<Frame> {Vec::new()}
+    /// True when the decoder is currently using hardware (VAAPI) decoding.
+    fn hardware_active(&self)->bool {false} }
 pub trait FrameSink { fn present(&mut self,frame:&Frame)->Result<(),String>; }
 pub const STARTUP_PARAMETERS_MISSING:&str="viewer startup video parameters missing";
 #[derive(Default)]

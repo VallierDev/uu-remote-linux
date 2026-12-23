@@ -137,10 +137,11 @@ pub struct Peer {
 fn media_engine(shape:&Shape)->Result<MediaEngine,String>{
     use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecParameters,RTCRtpCodecCapability};
     let mut engine=MediaEngine::default();
-    let mut codecs=vec![(RTPCodecType::Video,"video/H264",90000,0,"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",102),
-        (RTPCodecType::Audio,"audio/opus",48000,2,"minptime=10;useinbandfec=1",111)];
+    let mut codecs=Vec::new();
     // RFC 7798 single-layer non-interleaved mode: no sprop-max-don-diff, hence no DONL.
-    if shape.decoders.iter().any(|d|d.codec==2){codecs.insert(0,(RTPCodecType::Video,"video/H265",90000,0,"",104));}
+    if shape.decoders.iter().any(|d|d.codec==2){codecs.push((RTPCodecType::Video,"video/H265",90000,0,"",104));}
+    if shape.decoders.iter().any(|d|d.codec==1){codecs.push((RTPCodecType::Video,"video/H264",90000,0,"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",102));}
+    codecs.push((RTPCodecType::Audio,"audio/opus",48000,2,"minptime=10;useinbandfec=1",111));
     for (kind,mime,rate,channels,fmtp,payload) in codecs {
         engine.register_codec(RTCRtpCodecParameters{capability:RTCRtpCodecCapability{mime_type:mime.into(),clock_rate:rate,channels,sdp_fmtp_line:fmtp.into(),..Default::default()},payload_type:payload,..Default::default()},kind).map_err(|_|"Codec initialization failed")?;
     }Ok(engine)
@@ -511,4 +512,14 @@ pub fn with_max_message_size(sdp:&str)->String{
         assert_eq!(offer.sdp.contains("a=rtpmap:104 H265/90000"),!force);
         assert!(!offer.sdp.contains("sprop-max-don-diff"));pc.close().await.unwrap();
     }
+}
+#[cfg(test)] #[tokio::test] async fn offers_only_h265_when_forced(){
+    let shape:Shape=serde_json::from_str(include_str!("../../tests/fixtures/viewer/session-shape.json")).unwrap();
+    let shape=shape.video_preferences_for("h265");
+    let api=APIBuilder::new().with_media_engine(media_engine(&shape).unwrap()).build();
+    let pc=api.new_peer_connection(RTCConfiguration::default()).await.unwrap();
+    pc.add_transceiver_from_kind(RTPCodecType::Video,Some(RTCRtpTransceiverInit{direction:RTCRtpTransceiverDirection::Recvonly,send_encodings:vec![]})).await.unwrap();
+    let offer=pc.create_offer(None).await.unwrap();
+    assert!(offer.sdp.contains("a=rtpmap:104 H265/90000"));
+    assert!(!offer.sdp.contains("a=rtpmap:102 H264/90000"));pc.close().await.unwrap();
 }
