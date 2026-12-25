@@ -1,11 +1,11 @@
 use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session,shortcuts::{self,Shortcut,ShortcutRouter}};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
-pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
+pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, shortcut_settings:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     activate_modifiers_pending:bool, release_modifiers_pending:bool, phys_mods:sdl2::keyboard::Mod, phys_keys:Vec<sdl2::keyboard::Scancode>,
-    held_avoid_left:Vec<(u32,u8)>, deferred_events:Vec<Event>, replay_job:Option<ReplayJob> }
+    held_avoid_left:Vec<(u32,u8)>, deferred_events:Vec<Event>, replay_job:Option<ReplayJob>, last_prefs_raw:Option<String> }
 struct ReplayJob { op:shortcuts::ReplayOp, held_avoid:u8, tap_avoid:u8, keysyms:(u32,u32), prev_submap:String, stage:ReplayStage }
 enum ReplayStage { Wait(std::time::Instant), Inject(std::sync::mpsc::Receiver<(bool,Option<String>)>) }
 /// In-window chrome state (src/viewer/hud.rs): menu, network panel, loading screen.
@@ -86,14 +86,18 @@ impl Window {
         // invisible until the first decoded frame, which a stalled stream never delivers.
         canvas.set_draw_color(LOADING_BG);canvas.clear();canvas.present();
         let scale=std::env::var("UU_VIEWER_UI_SCALE").ok().and_then(|v|v.parse::<f32>().ok()).filter(|v|(0.5..=4.).contains(v)).unwrap_or(1.);
-        let mut state=hud::State::default();hud::load_prefs(&mut state);
+        let mut state=hud::State::default();
+        let last_prefs_raw=hud::read_prefs_raw();
+        if let Some(raw)=last_prefs_raw.as_deref() {
+            if let Ok(v)=serde_json::from_str::<serde_json::Value>(raw) { hud::apply_prefs(&mut state,&v); }
+        }
         if let Some(mac_shortcuts)=super::input::mac_shortcuts_env() { state.mac_shortcuts=mac_shortcuts; }
         let now=std::time::Instant::now();
         let chrome=Chrome{font:hud::load_font(),scale,state,menu:hud::Menu::default(),net:None,tab_hover:false,tab_down:false,commands:Vec::new(),started:now,last_loading:now-std::time::Duration::from_secs(1),
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
+        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,shortcut_settings:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None,last_prefs_raw})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -102,12 +106,42 @@ impl Window {
             self.follow_quality_pending=false;
             if !self.chrome.state.follow_remote && self.chrome.state.quality!=4 {
                 self.chrome.state.quality=4;
-                hud::save_prefs(&self.chrome.state);
+                self.persist_prefs();
             }
         } else if !mac { self.follow_quality_pending=false; }
         if self.grab_applied!=self.wants_keyboard_grab() || self.routing_active!=self.shortcut_routing_active() {
             self.sync_keyboard_grab();
         }
+    }
+    fn persist_prefs(&mut self){
+        hud::save_prefs(&self.chrome.state);
+        self.last_prefs_raw=hud::read_prefs_raw();
+    }
+    /// Reloads external `viewer.json` shortcut changes (from the GTK Settings / configurator window)
+    /// without restarting the remote desktop session.
+    pub fn reload_shortcut_prefs_if_changed(&mut self)->bool{
+        if self.replay_job.is_some() { return false; }
+        let raw=hud::read_prefs_raw();
+        if raw==self.last_prefs_raw { return false; }
+        self.last_prefs_raw=raw.clone();
+        let Some(text)=raw.as_deref() else { return false; };
+        let Ok(v)=serde_json::from_str::<serde_json::Value>(text) else { return false; };
+        let prev_grab=self.chrome.state.grab_keys;
+        if !hud::apply_shortcut_prefs(&mut self.chrome.state,&v) { return false; }
+        let was_routing=self.routing_active;
+        self.chrome.menu_cache=None;
+        self.sync_keyboard_grab();
+        if was_routing && self.routing_active && self.chrome.state.grab_keys!=prev_grab {
+            self.key_router.reset();
+            self.activate_modifiers_pending=true;
+        }
+        log::info!(
+            "Viewer shortcut preferences reloaded: grab_keys={} local={} remote={}",
+            self.chrome.state.grab_keys,
+            self.chrome.state.local_shortcuts.len(),
+            self.chrome.state.remote_shortcuts.len()
+        );
+        true
     }
     fn sync_cursor(&mut self,state:&super::cursor::State){
         let mouse=self.events.mouse_state();let(x,y)=(mouse.x() as f64,mouse.y() as f64);let v=self.viewport();
@@ -312,6 +346,15 @@ impl Window {
                 Event::Window{win_event:WindowEvent::FocusGained,..}=>{
                     drain_forward_with_keymap(&mut forward,input,viewport,&mut self.focused,&mut self.files,&mut quit,&mut messages,self.key_router.keymap());
                     self.focused=true;
+                    if self.reload_shortcut_prefs_if_changed() {
+                        if std::mem::take(&mut self.release_modifiers_pending) {
+                            self.key_router.cancel_modifiers(input,&mut messages);
+                        }
+                        if std::mem::take(&mut self.activate_modifiers_pending) && !self.routing_active {
+                            input.normalize_modifiers_for_router(|_|false);
+                        }
+                        redraw|=self.chrome.menu.open;
+                    }
                     self.key_router.refresh_active_submap_fast();
                     continue;
                 }
@@ -509,7 +552,11 @@ impl Window {
                 _=>None
             };
             if chord { if let Some(command)=command {
-                if !repeat { match command {None=>self.chrome.menu.open^=true,Some(c)=>self.command(c)} }
+                if !repeat {
+                    let _=self.reload_shortcut_prefs_if_changed();
+                    let command=if *code==Scancode::K {Some(hud::Command::GrabKeys(!self.chrome.state.grab_keys))} else {command};
+                    match command {None=>self.chrome.menu.open^=true,Some(c)=>self.command(c)}
+                }
                 return (true,true)
             }}
             if self.chrome.menu.open {
@@ -551,7 +598,7 @@ impl Window {
                     None|Some(hud::Hit::Tab)=>{self.chrome.menu.open=false;self.chrome.tab_down=true},
                     Some(hud::Hit::Category(i))=>match hud::category_command(i) {Some(c)=>{self.chrome.menu.open=false;self.command(c)},None=>self.chrome.menu.category=i},
                     Some(hud::Hit::Option(c,i))=>if let Some(command)=hud::option_command(&self.chrome.state,c,i) {
-                        if command==hud::Command::Files {self.chrome.menu.open=false;}
+                        if matches!(command,hud::Command::Files|hud::Command::ShortcutSettings) {self.chrome.menu.open=false;}
                         self.command(command);
                     },
                     Some(hud::Hit::Slider(a,len))=>{self.chrome.menu.dragging=true;self.command(hud::Command::Volume(hud::slider_value(x as f32-origin.0,a,len)))},
@@ -559,7 +606,7 @@ impl Window {
                 }
                 (true,true)
             },
-            Event::MouseButtonUp{..}=>{self.chrome.tab_down=false;if std::mem::take(&mut self.chrome.menu.dragging){hud::save_prefs(&self.chrome.state);}(true,true)},
+            Event::MouseButtonUp{..}=>{self.chrome.tab_down=false;if std::mem::take(&mut self.chrome.menu.dragging){let _=self.reload_shortcut_prefs_if_changed();self.persist_prefs();}(true,true)},
             Event::KeyUp{..} if !self.shortcut_routing_active()=>(true,false),
             Event::MouseButtonDown{..}|Event::MouseWheel{..}|Event::TextInput{..}=>(true,false),
             _=>(false,false),
@@ -567,12 +614,20 @@ impl Window {
     }
     /// Local effects happen here; remote ones are drained by `run` through `take_commands`.
     fn command(&mut self,command:hud::Command){
+        if matches!(command,
+            hud::Command::Quality(_)|hud::Command::Fps(_)|hud::Command::Chroma(_)|hud::Command::FollowRemote(_)
+            |hud::Command::OneToOne(_)|hud::Command::Stats(_)|hud::Command::HideTab(_)
+            |hud::Command::GrabKeys(_)|hud::Command::MacShortcuts(_)|hud::Command::FollowNaturalScroll(_)
+        ) {
+            let _=self.reload_shortcut_prefs_if_changed();
+        }
         let mut resync_grab=false;
+        let mut should_persist=false;
         {
             let st=&mut self.chrome.state;
             match command {
-                hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;hud::save_prefs(st)}, hud::Command::Fps(f)=>{st.fps=f;hud::save_prefs(st)},
-                hud::Command::Chroma(c)=>{st.chroma=c;hud::save_prefs(st)},
+                hud::Command::Quality(q)=>{st.quality=q;self.follow_quality_pending=false;should_persist=true}, hud::Command::Fps(f)=>{st.fps=f;should_persist=true},
+                hud::Command::Chroma(c)=>{st.chroma=c;should_persist=true},
                 hud::Command::FollowRemote(b)=>{
                     st.follow_remote=b;
                     self.resize_pending_at=None;
@@ -581,17 +636,18 @@ impl Window {
                     // Before platform detection, defer the override so a later explicit quality choice
                     // made while loading is not overwritten; `set_mac` applies it in command order.
                     if b { self.follow_quality_pending=false; }
-                    else if self.mac { st.quality=4; self.follow_quality_pending=false; hud::save_prefs(st); }
+                    else if self.mac { st.quality=4; self.follow_quality_pending=false; should_persist=true; }
                     else { self.follow_quality_pending=true; }
                 }, hud::Command::FollowLocalResize=>{},
                 hud::Command::Volume(v)=>st.volume=v,
                 hud::Command::AutoLock(b)=>st.auto_lock=b, hud::Command::HostMute(b)=>st.host_mute=b, hud::Command::Watch(b)=>st.watch=b,
-                hud::Command::OneToOne(b)=>{st.one_to_one=b;hud::save_prefs(st)},
-                hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
-                hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
-                hud::Command::GrabKeys(b)=>{st.grab_keys=b;hud::save_prefs(st);resync_grab=true},
-                hud::Command::MacShortcuts(b)=>{st.mac_shortcuts=b;hud::save_prefs(st)},
-                hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
+                hud::Command::OneToOne(b)=>{st.one_to_one=b;should_persist=true},
+                hud::Command::Stats(b)=>{st.stats=b;should_persist=true},
+                hud::Command::HideTab(b)=>{st.hide_tab=b;should_persist=true},
+                hud::Command::GrabKeys(b)=>{st.grab_keys=b;should_persist=true;resync_grab=true},
+                hud::Command::MacShortcuts(b)=>{st.mac_shortcuts=b;should_persist=true},
+                hud::Command::ShortcutSettings=>self.shortcut_settings=true,
+                hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;should_persist=true},
                 hud::Command::Fullscreen=>{
                     st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
                     let _=self.canvas.window_mut().set_fullscreen(mode);
@@ -600,6 +656,7 @@ impl Window {
                 hud::Command::Disconnect=>{},
             }
         }
+        if should_persist {self.persist_prefs();}
         if resync_grab {self.sync_keyboard_grab();}
         self.chrome.commands.push(command);
     }
@@ -1380,6 +1437,8 @@ fn follow_local_fields(mac:bool, quality:u64, screens:Option<&super::rtc::Screen
 pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super::desktop::Decoder,view_only:bool,device:&str)->Result<(),String>{
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
+    #[cfg(uu_gtk)]
+    let mut shortcut_ui:Option<std::process::Child>=None;
     let(tx,mut commands)=tokio::sync::mpsc::channel::<Command>(8);
     if std::env::var("UU_VIEWER_COMMANDS").as_deref()==Ok("1") {
         std::thread::spawn(move||{
@@ -1463,6 +1522,9 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if input.enabled() && session.peer.ready(super::rtc::ReadyPolicy::EchoOnly,false){session.peer.send_input(&Input::heartbeat()).await?;}
             },
             _=stats_tick.tick()=>{
+                if window.reload_shortcut_prefs_if_changed() && window.chrome.menu.open {
+                    window.redraw();
+                }
                 let o=&session.peer.observed;let s=&super::desktop::STATS;let r=std::sync::atomic::Ordering::Relaxed;
                 log::info!("Viewer desktop stats: control_open={} echo={} media_packets={} access_units={} presented={} decode_errors={}",
                     o.control_open.load(r),o.echo_received.load(r),o.media_packets.load(r),s[0].load(r),s[1].load(r),s[2].load(r));
@@ -1547,6 +1609,28 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                     }
                 }
                 window.poll_clipboard();
+                if std::mem::take(&mut window.shortcut_settings) {
+                    #[cfg(uu_gtk)] {
+                        let still_open=shortcut_ui.as_mut().is_some_and(|child|matches!(child.try_wait(),Ok(None)));
+                        if still_open {
+                            if let Some(child)=shortcut_ui.as_ref() {
+                                unsafe { let _=libc::kill(child.id() as i32,libc::SIGUSR1); }
+                            }
+                        } else if let Ok(exe)=std::env::current_exe() {
+                            match std::process::Command::new(exe).arg("shortcuts-ui")
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .spawn()
+                            {
+                                Ok(child)=>{ shortcut_ui=Some(child); }
+                                Err(e)=>log::warn!("Cannot open shortcut settings window: {e}"),
+                            }
+                        }
+                    }
+                    #[cfg(not(uu_gtk))] {
+                        log::warn!("Shortcut settings window requires GTK3");
+                    }
+                }
                 requested|=std::mem::take(&mut window.files);
                 #[cfg(uu_gtk)] {
                     if files.as_ref().is_some_and(|f|f.is_finished()){
@@ -3111,6 +3195,50 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             serde_json::json!({"action":"kbd_release","key":0}),
         ]);
         assert!(mac.release_all().is_empty());
+    }
+    #[cfg_attr(target_os="macos",ignore)]
+    #[test] fn live_reloads_shortcut_preferences_on_focus_and_preserves_lists_across_hud_saves(){
+        const CHILD:&str="UU_VIEWER_LIVE_SHORTCUT_RELOAD_CHILD";
+        if std::env::var_os(CHILD).is_none(){
+            let dir=std::env::temp_dir().join(format!("uu-viewer-live-shortcuts-{}-{}",std::process::id(),rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","viewer::sdl::tests::live_reloads_shortcut_preferences_on_focus_and_preserves_lists_across_hud_saves","--test-threads=1"])
+                .env("SDL_VIDEODRIVER","dummy")
+                .env("UU_CONFIG",dir.join("config.json"))
+                .env(CHILD,"1")
+                .output().unwrap();
+            let _=std::fs::remove_dir_all(&dir);
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use crate::viewer::shortcut_prefs::{self,ListKind,PRESET_OMARCHY_MAC};
+        let mut window=Window::new().unwrap();
+        assert!(!window.state().grab_keys && !window.routing_active);
+
+        let prefs_file=shortcut_prefs::prefs_path();
+        let mut ext=shortcut_prefs::load_from_path(&prefs_file);
+        ext.grab_keys=true;
+        ext.apply_preset("omarchy-mac").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+
+        // Regaining focus after closing the GTK configurator reloads mode & blacklist immediately.
+        let id=window.canvas.window().id();
+        let mut input=Input::new(false);
+        let ev=window._sdl.event().unwrap();
+        ev.push_event(Event::Window{timestamp:1,window_id:id,win_event:WindowEvent::FocusLost}).unwrap();
+        ev.push_event(Event::Window{timestamp:2,window_id:id,win_event:WindowEvent::FocusGained}).unwrap();
+        let _=window.poll(&mut input);
+        assert!(window.state().grab_keys && window.routing_active);
+        assert_eq!(window.state().local_shortcuts.len(),PRESET_OMARCHY_MAC.len());
+
+        // An external whitelist edit right before an in-window HUD save is picked up rather than overwritten.
+        ext.add_text(ListKind::RemoteWhitelist,"Super+Tab").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+        window.command(hud::Command::Quality(4));
+        let disk=shortcut_prefs::load_from_path(&prefs_file);
+        assert_eq!(disk.local_shortcuts.len(),PRESET_OMARCHY_MAC.len());
+        assert_eq!(disk.remote_shortcuts,vec!["Super+Tab".to_owned()]);
     }
 }
 

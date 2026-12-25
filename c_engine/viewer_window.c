@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include "i18n.h"
 #include "ui_theme.h"
+#include "viewer_shortcuts.h"
 
 static const char *CSS =
     ".sidebar { background-color: @theme_bg_color; border-right: 1px solid @uu_border; }\n"
@@ -703,7 +704,13 @@ static GtkWidget *settings_card(GtkWidget **rows, int n) {
 }
 static GtkWidget *settings_page(void) { GtkWidget *p = vbox(14); gtk_container_set_border_width(GTK_CONTAINER(p), 22); return p; }
 static gboolean settings_hidden(GtkWidget *w, GdkEvent *e, gpointer d) { (void)e; (void)d; gtk_widget_hide(w); return TRUE; }
-static gboolean settings_key(GtkWidget *w, GdkEventKey *e, gpointer d) { (void)d; if (e->keyval == GDK_KEY_Escape) { gtk_widget_hide(w); return TRUE; } return FALSE; }
+static gboolean settings_key(GtkWidget *w, GdkEventKey *e, gpointer d) {
+    (void)d;
+    if (uu_shortcuts_handle_key_press(e)) return TRUE;
+    GdkModifierType mods = e->state & gtk_accelerator_get_default_mod_mask();
+    if (e->keyval == GDK_KEY_Escape && mods == 0) { gtk_widget_hide(w); return TRUE; }
+    return FALSE;
+}
 // Compositors such as Hyprland draw no title bar, so windows carry their own (with a close button).
 static GtkHeaderBar *own_titlebar(GtkWidget *w, const char *title) {
     GtkWidget *bar = gtk_header_bar_new();
@@ -837,11 +844,12 @@ static void build_settings(void) {
     gtk_stack_add_titled(GTK_STACK(tabs), security, "security", L("安全", "Security"));
     // 键盘
     GtkWidget *keys = settings_page();
-    gtk_box_pack_start(GTK_BOX(keys), label(L("SDL 远控窗口快捷键", "SDL desktop shortcuts"), "h2"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(keys), uu_shortcuts_settings_widget(GTK_WINDOW(settings_window)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(keys), label(L("SDL 远控窗口固定快捷键", "Built-in SDL window shortcuts"), "group"), FALSE, FALSE, 0);
     GtkWidget *k1[] = {
         setting_row(L("切换控制中心", "Toggle control center"), NULL, label("Ctrl+Alt+M", "hint")),
         setting_row(L("切换网络状态", "Toggle network status"), NULL, label("Ctrl+Alt+G", "hint")),
-        setting_row(L("切换键盘捕获", "Toggle keyboard grab"), NULL, label("Ctrl+Alt+K", "hint")),
+        setting_row(L("切换键盘处理模式", "Toggle keyboard handling mode"), NULL, label("Ctrl+Alt+K", "hint")),
         setting_row(L("打开文件传输", "Open file transfer"), NULL, label("Ctrl+Alt+F", "hint")),
         setting_row(L("切换全屏", "Toggle fullscreen"), NULL, label("Ctrl+Alt+Enter", "hint")),
     };
@@ -868,6 +876,7 @@ static void open_settings_at(const char *page) {
     gboolean created = !settings_window;
     if (created) build_settings();
     refresh_account();
+    uu_shortcuts_request_refresh();
     if (!gtk_widget_get_visible(settings_window))
         gtk_window_set_focus_visible(GTK_WINDOW(settings_window), FALSE);
     // GtkStack can only select a visible page. Prepare the content before mapping the window.

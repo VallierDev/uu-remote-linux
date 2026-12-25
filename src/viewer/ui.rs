@@ -108,7 +108,9 @@ pub fn device_rows(devices: &[Value], current: Option<&str>) -> String {
 
 pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, String>) -> Result<(), String> {
     refresh_proxy_status(false);
+    let mut shortcut_ctl = super::shortcut_ui::Controller::new();
     if unsafe { uu_viewer_ui_start() } != 0 { return Err("Cannot open the window (GTK3 and a graphical session are required)".into()); }
+    shortcut_ctl.sync_from_disk(true);
     let exe = std::env::current_exe().map_err(|_| "Cannot locate executable")?;
     let server = exe.with_file_name("uuremote-server");
     let qr = std::env::temp_dir().join(format!("uu-viewer-qr-{}.png", std::process::id()));
@@ -127,6 +129,7 @@ pub async fn run(credentials: impl Fn() -> Result<crate::auth::Credentials, Stri
     };
     loop {
         if unsafe { uu_viewer_ui_closed() } != 0 { break; }
+        shortcut_ctl.tick();
         sessions.retain(|_,s| !s.task.is_finished());
         if Instant::now() >= next_host_refresh {
             refresh_host_status(&server);
