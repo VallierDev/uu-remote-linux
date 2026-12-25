@@ -458,6 +458,7 @@ systemctl --user restart uuremote-native.service
 | `UU_X11_OUTPUT` | X11 默认采集的显示器名称（`xrandr --listmonitors`），默认主显示器 |
 | `UU_WAYLAND_NO_VIRTUAL_KEYBOARD=1` | 原生 Wayland 不创建虚拟键盘（如 Denial 只把它给自己的输入法），键盘改走 uinput。合成器没有 wlr-virtual-pointer 时鼠标也自动改走 uinput（#72） |
 | `UU_INPUT_BACKEND` | `auto`（默认，Wayland 下可用时用 uinput）/ `uinput` / `native` |
+| `UU_KEY_REPEAT_DELAY_MS` | Wayland / uinput 高延迟防误连发（默认关闭，正整数毫秒如 `600`，范围 100–5000；#135）：非修饰键按 40 ms 短脉冲释放，避免 RTT 抖动延迟松键时触发合成器自动连发；超过该阈值仍按住则按 `UU_KEY_REPEAT_RATE`（默认 `20` 次/秒，范围 0–60，`0` 仅防误连发不连发）由主机合成短脉冲连发，避免与 `wl_keyboard.repeat_info` 叠加；修饰键不受影响 |
 | `UU_GAMEPAD` | 被控端虚拟手柄：默认开启；`=0` 时丢弃 `gpd_*` 输入。需 /dev/uinput 权限（上文 uaccess 规则），X11 桌面同样可用 |
 | `UU_GAMEPAD_RUMBLE` | 手柄震动回传：默认开启；`=0` 时虚拟手柄不注册力反馈，游戏显示为无震动 |
 | `UU_PORTAL_CURSOR_MODE` | 启动时的光标模式：`embedded` 让合成器把指针画进抓屏流，默认隐藏。运行中按客户端发来的相对/绝对位移自动切换；每次切换重建一次 portal 会话，画面和输入短暂中断 |

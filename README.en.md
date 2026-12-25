@@ -500,6 +500,7 @@ Common environment variables:
 | `UU_X11_OUTPUT` | Initial X11 monitor name (`xrandr --listmonitors`); default: the primary |
 | `UU_WAYLAND_NO_VIRTUAL_KEYBOARD=1` | Native Wayland skips the virtual keyboard (e.g. Denial reserves it for its input method); keys go through uinput. Without wlr-virtual-pointer the pointer also uses uinput (#72) |
 | `UU_INPUT_BACKEND` | `auto` (default: uinput on Wayland when accessible) / `uinput` / `native` |
+| `UU_KEY_REPEAT_DELAY_MS` | Wayland / uinput high-RTT repeat guard (default OFF; positive milliseconds such as `600`, clamped to 100–5000; #135): releases non-modifier keys after a 40 ms pulse so delayed key-up packets cannot trigger compositor auto-repeat; if still held past the delay, synthesizes 40 ms repeat pulses at `UU_KEY_REPEAT_RATE` (default `20` Hz, 0–60, `0` disables synthesized repeat) without stacking with `wl_keyboard.repeat_info`; modifiers are untouched |
 | `UU_GAMEPAD` | Host virtual gamepads: default ON; `=0` drops `gpd_*` input. Needs /dev/uinput access (the uaccess rule above); works on X11 sessions too |
 | `UU_GAMEPAD_RUMBLE` | Gamepad rumble forwarding: default ON; `=0` registers no force feedback on the virtual pads (games see no rumble) |
 | `UU_PORTAL_CURSOR_MODE` | Startup cursor mode: `embedded` draws the compositor pointer into the stream; hidden by default. The host switches at runtime as the viewer sends relative or absolute motion. A switch rebuilds the portal session and interrupts picture and input for a moment |

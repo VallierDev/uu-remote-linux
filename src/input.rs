@@ -133,7 +133,119 @@ fn mac_cmd_rewrite(controller: Controller, setting: Option<&str>) -> bool {
 #[derive(Default)]
 struct CmdState { held: bool, pending: bool, passthrough: bool, combos: std::collections::BTreeMap<i32, bool> }
 
-pub struct InputInjector { mac_controller: std::sync::atomic::AtomicBool, cmd: std::sync::Mutex<CmdState>, serial:std::sync::Mutex<()>, owner:std::sync::Mutex<DesktopOwner>, shortcuts: std::sync::Mutex<Shortcuts>, uinput: Option<crate::uinput::Devices>, gamepads: Option<crate::uinput::Gamepads>, gamepad_rumble: std::sync::Arc<crate::uinput::RumbleOut>, uinput_pointer: bool, screen: std::sync::Mutex<(u32,u32)>, portal_failures: std::sync::atomic::AtomicUsize, portal_outcomes: [std::sync::atomic::AtomicUsize; 3], portal:std::sync::Mutex<Option<std::sync::Arc<crate::portal::PortalSession>>>, backend: crate::desktop_backend::DesktopBackend, pending: std::sync::Mutex<PendingPointer>, held: std::sync::Mutex<HeldInput>, touch: std::sync::Mutex<TouchDrag>, pointer_wake: tokio::sync::Notify }
+/// Optional host-side key repeat guard for Wayland / uinput high-RTT links (#135).
+/// Wayland compositors repeat any key physically held longer than their `repeat_delay` (e.g. 250 ms),
+/// and uinput keyboards cannot override that per-device (`EV_REP` EINVAL, `EVIOCSREP` EBUSY).
+/// When `UU_KEY_REPEAT_DELAY_MS` is set (> 0), non-modifier keys are released after a short 40 ms
+/// pulse so a delayed `kbd_release` never triggers compositor repeat; if the key stays logically
+/// held past `delay_ms` and `rate > 0`, the host synthesizes 40 ms pulses at `rate` Hz (never long
+/// enough to stack with `wl_keyboard.repeat_info`). Modifiers and lock keys are never pulsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepeatGuardConfig {
+    delay: std::time::Duration,
+    interval: Option<std::time::Duration>,
+}
+const REPEAT_PULSE: std::time::Duration = std::time::Duration::from_millis(40);
+impl RepeatGuardConfig {
+    fn from_env() -> Option<Self> {
+        Self::parse(
+            std::env::var("UU_KEY_REPEAT_DELAY_MS").ok().as_deref(),
+            std::env::var("UU_KEY_REPEAT_RATE").ok().as_deref(),
+        )
+    }
+    fn parse(delay_str: Option<&str>, rate_str: Option<&str>) -> Option<Self> {
+        let delay_ms: u64 = delay_str?.trim().parse().ok()?;
+        if delay_ms == 0 { return None; }
+        let delay_ms = delay_ms.clamp(100, 5000);
+        let rate: u64 = rate_str.and_then(|s| s.trim().parse().ok()).unwrap_or(20).min(60);
+        // Ensure each pulse (40 ms) finishes before the next pulse starts so the compositor
+        // never sees a continuous hold.
+        let interval = (rate > 0).then(|| std::time::Duration::from_millis((1000 / rate).max(50)));
+        Some(Self { delay: std::time::Duration::from_millis(delay_ms), interval })
+    }
+}
+fn is_repeat_exempt_keysym(symbol: u64) -> bool {
+    matches!(symbol,
+        0xffe1..=0xffee // Shift, Control, Caps_Lock, Shift_Lock, Meta, Alt, Super, Hyper
+        | 0xfe03        // ISO_Level3_Shift (AltGr)
+        | 0xff7e        // Mode_switch
+        | 0xff7f        // Num_Lock
+        | 0xff14        // Scroll_Lock
+    )
+}
+#[derive(Clone, Copy, Debug)]
+struct GuardedKey {
+    physical_down: bool,
+    release_at: Option<std::time::Instant>,
+    next_repeat_at: Option<std::time::Instant>,
+}
+#[derive(Default)]
+struct KeyRepeatGuard {
+    config: Option<RepeatGuardConfig>,
+    keys: std::collections::BTreeMap<u64, GuardedKey>,
+}
+impl KeyRepeatGuard {
+    fn new(config: Option<RepeatGuardConfig>) -> Self {
+        Self { config, keys: std::collections::BTreeMap::new() }
+    }
+    fn enabled_for(&self, symbol: u64) -> bool {
+        self.config.is_some() && !is_repeat_exempt_keysym(symbol)
+    }
+    fn is_empty(&self) -> bool { self.keys.is_empty() }
+    fn clear(&mut self) { self.keys.clear(); }
+    fn press(&mut self, symbol: u64, now: std::time::Instant) -> Vec<(u64, bool)> {
+        let Some(cfg) = self.config else { return vec![(symbol, true)]; };
+        if is_repeat_exempt_keysym(symbol) { return vec![(symbol, true)]; }
+        if let Some(entry) = self.keys.get_mut(&symbol) {
+            // Viewer sent an explicit repeat press: emit a fresh short pulse if already released.
+            if !entry.physical_down {
+                entry.physical_down = true;
+                entry.release_at = Some(now + REPEAT_PULSE);
+                if let Some(interval) = cfg.interval { entry.next_repeat_at = Some(now + interval); }
+                return vec![(symbol, true)];
+            }
+            return Vec::new();
+        }
+        self.keys.insert(symbol, GuardedKey {
+            physical_down: true,
+            release_at: Some(now + REPEAT_PULSE),
+            next_repeat_at: cfg.interval.map(|_| now + cfg.delay),
+        });
+        vec![(symbol, true)]
+    }
+    fn release(&mut self, symbol: u64) -> Vec<(u64, bool)> {
+        let Some(entry) = self.keys.remove(&symbol) else {
+            return vec![(symbol, false)];
+        };
+        if entry.physical_down { vec![(symbol, false)] } else { Vec::new() }
+    }
+    fn tick(&mut self, now: std::time::Instant) -> Vec<(u64, bool)> {
+        let Some(cfg) = self.config else { return Vec::new(); };
+        let mut out = Vec::new();
+        for (&symbol, entry) in &mut self.keys {
+            if entry.physical_down {
+                if entry.release_at.is_some_and(|at| now >= at) {
+                    entry.physical_down = false;
+                    entry.release_at = None;
+                    out.push((symbol, false));
+                }
+            }
+            if !entry.physical_down {
+                if let (Some(interval), Some(next_at)) = (cfg.interval, entry.next_repeat_at) {
+                    if now >= next_at {
+                        entry.physical_down = true;
+                        entry.release_at = Some(now + REPEAT_PULSE);
+                        entry.next_repeat_at = Some(now + interval);
+                        out.push((symbol, true));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub struct InputInjector { mac_controller: std::sync::atomic::AtomicBool, cmd: std::sync::Mutex<CmdState>, serial:std::sync::Mutex<()>, owner:std::sync::Mutex<DesktopOwner>, shortcuts: std::sync::Mutex<Shortcuts>, repeat_guard: std::sync::Mutex<KeyRepeatGuard>, uinput: Option<crate::uinput::Devices>, gamepads: Option<crate::uinput::Gamepads>, gamepad_rumble: std::sync::Arc<crate::uinput::RumbleOut>, uinput_pointer: bool, screen: std::sync::Mutex<(u32,u32)>, portal_failures: std::sync::atomic::AtomicUsize, portal_outcomes: [std::sync::atomic::AtomicUsize; 3], portal:std::sync::Mutex<Option<std::sync::Arc<crate::portal::PortalSession>>>, backend: crate::desktop_backend::DesktopBackend, pending: std::sync::Mutex<PendingPointer>, held: std::sync::Mutex<HeldInput>, touch: std::sync::Mutex<TouchDrag>, pointer_wake: tokio::sync::Notify }
 
 fn active_output_count(json: &[u8]) -> Option<usize> {
     let data: serde_json::Value = serde_json::from_slice(json).ok()?;
@@ -181,7 +293,12 @@ impl InputInjector {
                 }
             }
         };
-        Self { mac_controller: std::sync::atomic::AtomicBool::new(false), cmd: std::sync::Mutex::new(CmdState::default()), serial:std::sync::Mutex::new(()), owner:std::sync::Mutex::new(DesktopOwner::default()), shortcuts: std::sync::Mutex::new(Shortcuts::default()), uinput, gamepads, gamepad_rumble, uinput_pointer, screen: std::sync::Mutex::new((0,0)), portal_failures: std::sync::atomic::AtomicUsize::new(0), portal_outcomes: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)), portal:std::sync::Mutex::new(None), backend, pending: std::sync::Mutex::new(PendingPointer::default()), held:std::sync::Mutex::new(HeldInput::default()), touch:std::sync::Mutex::new(TouchDrag::default()), pointer_wake: tokio::sync::Notify::new() }
+        let repeat_cfg = (backend != crate::desktop_backend::DesktopBackend::X11)
+            .then(RepeatGuardConfig::from_env).flatten();
+        if let Some(cfg) = repeat_cfg {
+            log::info!("Key repeat guard enabled: delay_ms={} interval_ms={:?}", cfg.delay.as_millis(), cfg.interval.map(|d| d.as_millis()));
+        }
+        Self { mac_controller: std::sync::atomic::AtomicBool::new(false), cmd: std::sync::Mutex::new(CmdState::default()), serial:std::sync::Mutex::new(()), owner:std::sync::Mutex::new(DesktopOwner::default()), shortcuts: std::sync::Mutex::new(Shortcuts::default()), repeat_guard: std::sync::Mutex::new(KeyRepeatGuard::new(repeat_cfg)), uinput, gamepads, gamepad_rumble, uinput_pointer, screen: std::sync::Mutex::new((0,0)), portal_failures: std::sync::atomic::AtomicUsize::new(0), portal_outcomes: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)), portal:std::sync::Mutex::new(None), backend, pending: std::sync::Mutex::new(PendingPointer::default()), held:std::sync::Mutex::new(HeldInput::default()), touch:std::sync::Mutex::new(TouchDrag::default()), pointer_wake: tokio::sync::Notify::new() }
     }
 
     pub fn bind_portal(&self,session:Option<std::sync::Arc<crate::portal::PortalSession>>) {
@@ -243,9 +360,11 @@ impl InputInjector {
     fn pointer_idle(&self) -> bool {
         let pending = self.pending.lock().unwrap();
         let touch = self.touch.lock().unwrap();
+        let guard = self.repeat_guard.lock().unwrap();
         pending.absolute.is_none() && pending.relative == (0,0)
             && pending.scroll.0 / 120 == 0 && pending.scroll.1 / 120 == 0
             && !touch.down && touch.finger == Finger::Up
+            && guard.is_empty()
     }
     pub fn discard_pointer(&self) { *self.pending.lock().unwrap() = PendingPointer::default(); }
     pub fn flush_pointer(&self) {
@@ -286,6 +405,14 @@ impl InputInjector {
             let button = if count > 0 { positive } else { negative };
             for _ in 0..count.unsigned_abs().min(100) {
                 self.inject_button(button,true); self.inject_button(button,false);
+            }
+        }
+        let key_steps = self.repeat_guard.lock().unwrap().tick(std::time::Instant::now());
+        for (symbol, pressed) in key_steps {
+            let result = self.inject_key(symbol, pressed);
+            if result == 0 {
+                let mut held = self.held.lock().unwrap();
+                if pressed { held.keys.insert(symbol); } else { held.keys.remove(&symbol); }
             }
         }
     }
@@ -528,7 +655,24 @@ impl InputInjector {
 
     fn key_symbol_event(&self, key: i32, is_press: bool) {
         if let Some(symbol) = crate::input_mapping::windows_vk_to_keysym(key) {
-            let result = self.inject_key(symbol,is_press);
+            let events = {
+                let mut guard = self.repeat_guard.lock().unwrap();
+                if guard.enabled_for(symbol) {
+                    let evs = if is_press { guard.press(symbol, std::time::Instant::now()) } else { guard.release(symbol) };
+                    if !guard.is_empty() { self.pointer_wake.notify_one(); }
+                    evs
+                } else {
+                    vec![(symbol, is_press)]
+                }
+            };
+            let mut result = 0;
+            for (sym, down) in events {
+                result = self.inject_key(sym, down);
+                if result == 0 {
+                    let mut held=self.held.lock().unwrap();
+                    if down {held.keys.insert(sym);} else {held.keys.remove(&sym);}
+                }
+            }
             static AUDIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if AUDIT.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 8 {
                 log::info!("Desktop keyboard injection outcome: result={result}");
@@ -540,10 +684,6 @@ impl InputInjector {
                 let (mut x,mut y,mut mask)=(0,0,0u32);
                 let state=unsafe { x11_pointer_state(&mut x,&mut y,&mut mask) };
                 log::info!("Desktop numpad key: result={result} numlock={}", state==0 && mask & 0x10 != 0);
-            }
-            if result == 0 {
-                let mut held=self.held.lock().unwrap();
-                if is_press {held.keys.insert(symbol);} else {held.keys.remove(&symbol);}
             }
         }
     }
@@ -593,6 +733,7 @@ impl InputInjector {
         PORTAL_INPUT_HELD.store(false,std::sync::atomic::Ordering::Relaxed);
         *self.shortcuts.lock().unwrap()=Shortcuts::default();
         *self.cmd.lock().unwrap()=CmdState::default();
+        self.repeat_guard.lock().unwrap().clear();
     }
     // Per-injector budgets cover missing bindings, locked sessions, stale handles
     // and D-Bus errors. Never include keys, coordinates, text or portal tokens.
@@ -1440,6 +1581,7 @@ impl InputInjector {
         Self { mac_controller:std::sync::atomic::AtomicBool::new(false),
             cmd:std::sync::Mutex::new(CmdState::default()), serial:std::sync::Mutex::new(()),
             owner:std::sync::Mutex::new(DesktopOwner::default()), shortcuts:std::sync::Mutex::new(Shortcuts::default()),
+            repeat_guard:std::sync::Mutex::new(KeyRepeatGuard::default()),
             uinput:None, gamepads:None, gamepad_rumble:std::sync::Arc::new(crate::uinput::RumbleOut::default()),
             uinput_pointer:false, screen:std::sync::Mutex::new((0,0)), portal_failures:std::sync::atomic::AtomicUsize::new(0),
             portal_outcomes:std::array::from_fn(|_|std::sync::atomic::AtomicUsize::new(0)),
@@ -1848,5 +1990,91 @@ mod clipboard_paste_text_tests {
         std::env::set_var("UU_WAYLAND_TEXT", "0");
         input.text_input("测试输入法文字");
         std::env::remove_var("UU_WAYLAND_TEXT");
+    }
+}
+
+#[cfg(test)]
+mod repeat_guard_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn config_parsing_handles_off_bounds_and_zero_rate() {
+        assert_eq!(RepeatGuardConfig::parse(None, None), None);
+        assert_eq!(RepeatGuardConfig::parse(Some("0"), None), None);
+        assert_eq!(RepeatGuardConfig::parse(Some("bad"), None), None);
+        let cfg = RepeatGuardConfig::parse(Some("600"), Some("20")).unwrap();
+        assert_eq!(cfg.delay, Duration::from_millis(600));
+        assert_eq!(cfg.interval, Some(Duration::from_millis(50)));
+        // Rate above 20 Hz still keeps interval >= 50 ms so 40 ms pulses never merge.
+        let fast = RepeatGuardConfig::parse(Some("50"), Some("60")).unwrap();
+        assert_eq!(fast.delay, Duration::from_millis(100));
+        assert_eq!(fast.interval, Some(Duration::from_millis(50)));
+        // Rate 0 disables synthesized repeat while keeping the 40 ms tap guard.
+        let tap_only = RepeatGuardConfig::parse(Some("600"), Some("0")).unwrap();
+        assert_eq!(tap_only.interval, None);
+    }
+
+    #[test]
+    fn modifiers_and_lock_keys_are_never_pulsed() {
+        let cfg = RepeatGuardConfig::parse(Some("600"), Some("20"));
+        let mut guard = KeyRepeatGuard::new(cfg);
+        let t0 = Instant::now();
+        for sym in [0xffe1u64, 0xffe2, 0xffe3, 0xffe4, 0xffe5, 0xffe9, 0xffeb, 0xff7f, 0xff14] {
+            assert!(!guard.enabled_for(sym));
+            assert_eq!(guard.press(sym, t0), vec![(sym, true)]);
+            assert!(guard.is_empty());
+            assert_eq!(guard.release(sym), vec![(sym, false)]);
+        }
+    }
+
+    #[test]
+    fn high_rtt_delayed_release_emits_only_one_short_pulse() {
+        let cfg = RepeatGuardConfig::parse(Some("600"), Some("20"));
+        let mut guard = KeyRepeatGuard::new(cfg);
+        let t0 = Instant::now();
+        assert_eq!(guard.press(0x66, t0), vec![(0x66, true)]); // 'f'
+        assert!(guard.tick(t0 + Duration::from_millis(39)).is_empty());
+        // Physical release fires at 40 ms, well under compositor repeat_delay (e.g. 250 ms).
+        assert_eq!(guard.tick(t0 + Duration::from_millis(40)), vec![(0x66, false)]);
+        // Network delays remote key-up to 450 ms: no extra presses or duplicate releases.
+        assert!(guard.tick(t0 + Duration::from_millis(450)).is_empty());
+        assert!(guard.release(0x66).is_empty());
+        assert!(guard.is_empty());
+    }
+
+    #[test]
+    fn quick_tap_and_long_hold_repeat_pulses_stay_bounded() {
+        let cfg = RepeatGuardConfig::parse(Some("600"), Some("20"));
+        let mut guard = KeyRepeatGuard::new(cfg);
+        let t0 = Instant::now();
+        // 1. Quick 15 ms tap releases immediately on remote key-up.
+        assert_eq!(guard.press(0x61, t0), vec![(0x61, true)]);
+        assert_eq!(guard.release(0x61), vec![(0x61, false)]);
+        assert!(guard.is_empty());
+
+        // 2. Genuine hold past 600 ms synthesizes 40 ms pulses every 50 ms.
+        assert_eq!(guard.press(0xff08, t0), vec![(0xff08, true)]); // Backspace
+        assert_eq!(guard.tick(t0 + Duration::from_millis(40)), vec![(0xff08, false)]);
+        assert!(guard.tick(t0 + Duration::from_millis(599)).is_empty());
+        assert_eq!(guard.tick(t0 + Duration::from_millis(600)), vec![(0xff08, true)]);
+        assert_eq!(guard.tick(t0 + Duration::from_millis(640)), vec![(0xff08, false)]);
+        assert_eq!(guard.tick(t0 + Duration::from_millis(650)), vec![(0xff08, true)]);
+        // Remote key-up during an active pulse releases immediately.
+        assert_eq!(guard.release(0xff08), vec![(0xff08, false)]);
+        assert!(guard.is_empty());
+        assert!(guard.tick(t0 + Duration::from_millis(1000)).is_empty());
+    }
+
+    #[test]
+    fn zero_rate_suppresses_repeat_and_clear_stops_active_holds() {
+        let cfg = RepeatGuardConfig::parse(Some("600"), Some("0"));
+        let mut guard = KeyRepeatGuard::new(cfg);
+        let t0 = Instant::now();
+        assert_eq!(guard.press(0x66, t0), vec![(0x66, true)]);
+        assert_eq!(guard.tick(t0 + Duration::from_millis(40)), vec![(0x66, false)]);
+        assert!(guard.tick(t0 + Duration::from_millis(2000)).is_empty());
+        guard.clear();
+        assert!(guard.is_empty());
     }
 }
