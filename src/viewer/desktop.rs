@@ -59,6 +59,9 @@ pub trait Decoder { fn set_codec(&mut self,codec:super::media::Codec)->Result<()
     fn poll(&mut self)->Vec<Frame> {Vec::new()} }
 pub trait FrameSink { fn present(&mut self,frame:&Frame)->Result<(),String>; }
 pub const STARTUP_PARAMETERS_MISSING:&str="viewer startup video parameters missing";
+/// The CONTROL channel never opened, so the echo handshake never completed either. The host
+/// starts a track for a session only after that handshake, so it cannot show a picture either.
+pub const CONTROL_STAYS_CLOSED:&str="viewer CONTROL channel stayed closed";
 #[derive(Default)]
 pub struct StartupRecovery { since:Option<std::time::Instant>, presented:bool }
 impl StartupRecovery {
@@ -66,6 +69,21 @@ impl StartupRecovery {
         self.presented|=presented;
         if self.presented||!ready||video_packets==0||!missing {self.since=None;return false}
         now.saturating_duration_since(*self.since.get_or_insert(now))>=std::time::Duration::from_secs(8)
+    }
+}
+/// Tracks a session whose CONTROL channel never opened. `StartupRecovery` deliberately ignores
+/// that case (`!ready` returns false), so it cannot notice it: the missing startup parameters
+/// are a *consequence* of the handshake that never completed, not the first symptom.
+#[derive(Default)]
+pub struct ControlRecovery { since:Option<std::time::Instant>, opened:bool }
+impl ControlRecovery {
+    /// True once the CONTROL channel stayed closed for `limit` and no picture was shown.
+    /// `opened` latches: once the channel opened, this tracker stops interfering and
+    /// `StartupRecovery` takes over.
+    pub fn stalled(&mut self,now:std::time::Instant,control_open:bool,presented:bool,limit:std::time::Duration)->bool {
+        if control_open||presented {self.opened=true;self.since=None;return false}
+        if self.opened {return false}
+        now.saturating_duration_since(*self.since.get_or_insert(now))>=limit
     }
 }
 /// Counts only (access units, presented frames, decode errors) for the periodic stats line.
@@ -169,6 +187,42 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         assert!(!r.stalled(start+std::time::Duration::from_secs(10),true,200,true,false));
         assert!(!r.stalled(start+std::time::Duration::from_secs(11),true,200,true,true));
         assert!(!r.stalled(start+std::time::Duration::from_secs(99),true,200,true,false));
+    }
+    #[test] fn control_recovery_fires_only_when_the_channel_stays_closed(){
+        let start=std::time::Instant::now();let mut r=super::ControlRecovery::default();
+        let limit=std::time::Duration::from_secs(30);
+        // A closed channel that stays closed long enough is a failure.
+        assert!(!r.stalled(start,false,false,limit));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(29),false,false,limit));
+        assert!(r.stalled(start+std::time::Duration::from_secs(30),false,false,limit));
+        // The channel opened: the tracker latches and never fires again, so a later close
+        // (for example after the picture is up) is left to the normal session handling.
+        let mut r=super::ControlRecovery::default();
+        assert!(!r.stalled(start,false,false,limit));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(5),true,false,limit));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(600),false,false,limit));
+    }
+    #[test] fn control_recovery_stops_once_a_picture_arrived(){
+        // A picture without an open CONTROL channel is unusual, but it must not trigger a
+        // reconnect: the picture is the evidence that the session works.
+        let start=std::time::Instant::now();let mut r=super::ControlRecovery::default();
+        assert!(!r.stalled(start+std::time::Duration::from_secs(600),false,true,std::time::Duration::from_secs(30)));
+        assert!(!r.stalled(start+std::time::Duration::from_secs(601),false,true,std::time::Duration::from_secs(30)));
+    }
+    #[test] fn control_recovery_and_startup_recovery_cover_disjoint_cases(){
+        // `StartupRecovery` deliberately ignores a session that is not ready, which is exactly
+        // the case `ControlRecovery` handles: the two must not overlap, or a closed channel
+        // would be reported as missing startup parameters.
+        let start=std::time::Instant::now();let limit=std::time::Duration::from_secs(30);
+        let mut startup=super::StartupRecovery::default();
+        let mut control=super::ControlRecovery::default();
+        // Both trackers are polled from the first stats tick, so both start their timer there.
+        assert!(!startup.stalled(start,false,200,true,false));
+        assert!(!control.stalled(start,false,false,limit));
+        // Not ready (CONTROL closed) and the decoder reports missing parameters.
+        let at=start+std::time::Duration::from_secs(31);
+        assert!(!startup.stalled(at,false,200,true,false));
+        assert!(control.stalled(at,false,false,limit));
     }
     #[test] fn key_frames_by_nal_type(){
         use crate::viewer::media::Codec;

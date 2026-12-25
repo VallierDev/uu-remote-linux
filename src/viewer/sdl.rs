@@ -1427,6 +1427,13 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let mut key_gate=super::desktop::KeyGate::new();
     let mut next_thumb=std::time::Instant::now()+std::time::Duration::from_secs(5);
     let mut startup=super::desktop::StartupRecovery::default();
+    // A session whose CONTROL channel never opened cannot show a picture: the host starts the
+    // track only after the echo handshake. `StartupRecovery` ignores that case on purpose,
+    // so it is tracked separately here.
+    let mut control_recovery=super::desktop::ControlRecovery::default();
+    // How long the CONTROL channel may stay closed. Measured with the official macOS host it
+    // can take 10-20 s, and the picture appears right after it opens, so the limit is generous.
+    let control_wait=std::env::var("UU_VIEWER_CONTROL_WAIT_MS").ok().and_then(|v|v.parse().ok()).unwrap_or(30_000u64);
     let result=async {
         loop {tokio::select!{
             command=commands.recv(),if command_open=>{
@@ -1468,6 +1475,13 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                     o.control_open.load(r),o.echo_received.load(r),o.media_packets.load(r),s[0].load(r),s[1].load(r),s[2].load(r));
                 if startup.stalled(std::time::Instant::now(),o.control_open.load(r)&&o.echo_received.load(r),o.video_received.load(r),decoder.missing_startup_parameters(),window.has_picture()) {
                     return Err(super::desktop::STARTUP_PARAMETERS_MISSING.into());
+                }
+                // The CONTROL channel never opened: no echo, and therefore no track on the host.
+                // The missing startup parameters above are a consequence of it, so this has to be
+                // checked separately or it is never reached.
+                if control_recovery.stalled(std::time::Instant::now(),o.control_open.load(r),window.has_picture(),std::time::Duration::from_millis(control_wait)) {
+                    log::warn!("CONTROL channel still closed after {control_wait} ms");
+                    return Err(super::desktop::CONTROL_STAYS_CLOSED.into());
                 }
                 // Network-status panel: per-second deltas of local counters plus the selected ICE pair.
                 let now=(s[1].load(r),o.media_bytes.load(r),o.video_received.load(r),o.video_expected.load(r),std::time::Instant::now());

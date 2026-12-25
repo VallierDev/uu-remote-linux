@@ -82,6 +82,21 @@ async fn run(args:&[String])->Result<(),String> {
         _=>Err(HELP.into()),
     }
 }
+/// Classify a failed desktop session into the failures that a fresh join can recover from.
+///
+/// A fresh join makes the host create a new track for this viewer, so both cases are worth
+/// retrying:
+///  - the CONTROL channel never opened, so the host started no track at all;
+///  - the decoder reported missing startup parameters, so the key frame never arrived.
+///
+/// The first case surfaces in two ways: the explicit tracker in `viewer::sdl`, or the echo
+/// timeout that `Session::run` raises when the handshake never completes. Both mean the same
+/// thing here, because the echo follows the CONTROL channel.
+fn recoverable_startup_failure(error:&str)->Option<bool> {
+    if error==viewer::desktop::STARTUP_PARAMETERS_MISSING {return Some(false)}
+    if error==viewer::desktop::CONTROL_STAYS_CLOSED||error=="CONTROL echo timed out" {return Some(true)}
+    None
+}
 async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> {
     let view_only=viewer::input::view_only(args.get(6).map(String::as_str),std::env::var("UU_VIEWER_VIEW_ONLY").ok().as_deref())?;
     let force=match args[2].as_str(){"true"=>true,"false"=>false,_=>return Err("force_join must be explicit true or false".into())};
@@ -137,22 +152,40 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
     let result=session.run().await;
     session.close().await;
     #[cfg(feature="viewer-sdl")]
-    if result.as_ref().is_err_and(|e|e==viewer::desktop::STARTUP_PARAMETERS_MISSING) {
-        let attempt=std::env::var("_UU_VIEWER_STARTUP_ATTEMPT").ok().and_then(|v|v.parse::<u8>().ok()).unwrap_or(0);
-        if retry_mac_startup&&attempt<3 {
-            log::warn!("Viewer startup recovery: missing video parameters for 8 seconds; reopening session attempt={}/3",attempt+1);
-            // Exec preserves the GTK parent's session process and pipes, while replacing all
-            // decoder/audio/clipboard tasks and the stdin reader. A new join obtains a fresh stream.
-            // Do not reconnect assistance: its one-time code was consumed from stdin.
-            drop(desktop);drop(session);
-            use std::os::unix::process::CommandExt;
-            let exe=std::env::current_exe().map_err(|_|i18n::s("无法定位用于启动恢复的控制端程序","Cannot locate viewer for startup recovery"))?;
-            log::logger().flush();
-            let error=std::process::Command::new(exe).args(args)
-                .env("_UU_VIEWER_STARTUP_ATTEMPT",(attempt+1).to_string()).exec();
-            return Err(crate::tr!("重新连接启动失败：{error}","Could not restart the viewer: {error}"));
+    {
+        // Two startup failures need a fresh session, and both are recovered the same way:
+        // a new join makes the host create a new track for this viewer.
+        //  - the CONTROL channel never opened (no echo, so the host started no track);
+        //  - the decoder reported missing startup parameters (the key frame never arrived).
+        // The first one surfaces either as the explicit tracker below, or as the echo timeout
+        // that `Session::run` raises when the handshake never completes. Both mean the same
+        // thing here: the host never opened the channel, so it never created a track either.
+        let missing_parameters=result.as_ref().is_err_and(|e|e==viewer::desktop::STARTUP_PARAMETERS_MISSING);
+        let control_closed=result.as_ref().is_err_and(|e|recoverable_startup_failure(e)==Some(true));
+        if missing_parameters||control_closed {
+            let attempt=std::env::var("_UU_VIEWER_STARTUP_ATTEMPT").ok().and_then(|v|v.parse::<u8>().ok()).unwrap_or(0);
+            if retry_mac_startup&&attempt<3 {
+                if control_closed {
+                    log::warn!("Viewer startup recovery: the CONTROL channel stayed closed; reopening session attempt={}/3",attempt+1);
+                } else {
+                    log::warn!("Viewer startup recovery: missing video parameters for 8 seconds; reopening session attempt={}/3",attempt+1);
+                }
+                // Exec preserves the GTK parent's session process and pipes, while replacing all
+                // decoder/audio/clipboard tasks and the stdin reader. A new join obtains a fresh stream.
+                // Do not reconnect assistance: its one-time code was consumed from stdin.
+                drop(desktop);drop(session);
+                use std::os::unix::process::CommandExt;
+                let exe=std::env::current_exe().map_err(|_|i18n::s("无法定位用于启动恢复的控制端程序","Cannot locate viewer for startup recovery"))?;
+                log::logger().flush();
+                let error=std::process::Command::new(exe).args(args)
+                    .env("_UU_VIEWER_STARTUP_ATTEMPT",(attempt+1).to_string()).exec();
+                return Err(crate::tr!("重新连接启动失败：{error}","Could not restart the viewer: {error}"));
+            }
+            if control_closed {
+                return Err(i18n::s("被控端始终未建立控制通道，请重新连接或检查被控端。","The remote host never opened the CONTROL channel; reconnect or check the remote host.").into());
+            }
+            return Err(i18n::s("未收到可解码的视频参数，请重新连接或检查被控端。","No decodable video parameters received; reconnect or check the remote host.").into());
         }
-        return Err(i18n::s("未收到可解码的视频参数，请重新连接或检查被控端。","No decodable video parameters received; reconnect or check the remote host.").into());
     }
     result
 }
@@ -353,4 +386,20 @@ async fn power_command(args:&[String])->Result<(),String>{
     session.close().await;
     if result.is_ok(){println!("{}",crate::i18n::s("电源指令已发送；未确认远端执行结果。","Power command sent; the result on the remote device is not confirmed."));}
     result
+}
+
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::recoverable_startup_failure;
+    #[test] fn classifies_the_two_recoverable_startup_failures(){
+        // A closed CONTROL channel: the explicit tracker and the echo timeout both mean it.
+        assert_eq!(recoverable_startup_failure("viewer CONTROL channel stayed closed"),Some(true));
+        assert_eq!(recoverable_startup_failure("CONTROL echo timed out"),Some(true));
+        // Missing startup parameters: a different case, also recoverable.
+        assert_eq!(recoverable_startup_failure("viewer startup video parameters missing"),Some(false));
+        // Everything else is a real failure and must not trigger a reconnect.
+        assert_eq!(recoverable_startup_failure("Connection request failed (error 2007)"),None);
+        assert_eq!(recoverable_startup_failure("Remote session released"),None);
+        assert_eq!(recoverable_startup_failure("CONTROL input send failed"),None);
+    }
 }
