@@ -251,8 +251,17 @@ mod cli_tests {
     use super::*;
     #[tokio::test]
     async fn invalid_commands_never_fall_through_to_login_or_host_service() {
-        for args in [vec!["invalid"],vec!["power"],vec!["power","device","logout"],vec!["power","device","reboot","extra"],vec!["type"],vec!["type","device","--delay-ms"],vec!["type","device","--delay-ms","x"],vec!["type","device","extra"],vec!["type","device","--omit-last"],vec!["type","device","--snapshot"],vec!["login","--invalid"],vec!["connect"],vec!["assist"],vec!["assist","id","forbidden-code-argument"],vec!["terminal"],vec!["terminal","device","extra"],vec!["terminal","device","0"],vec!["terminal","device","4294967296"],vec!["terminal-ui","device"],vec!["files","device","bad","path"],vec!["portmap","device","bad","host","80"],vec!["portmap","device","8000","host","0"],vec!["portmap","device","8000","host"],vec!["portmap","device","0","host","80"],vec!["portmap","device","8000","host","80","9000","host"],vec!["devices","DELETE","/data","/id","/name"],vec!["unbind"],vec!["unbind",""],vec!["unbind","device","--other"],vec!["unbind","device","--shared","extra"]] {
+        for args in [vec!["invalid"],vec!["power"],vec!["power","device","logout"],vec!["power","device","reboot","extra"],vec!["type"],vec!["type","device","--delay-ms"],vec!["type","device","--delay-ms","x"],vec!["type","device","extra"],vec!["type","device","--omit-last"],vec!["type","device","--snapshot"],vec!["login","--invalid"],vec!["connect"],vec!["assist"],vec!["assist","id","forbidden-code-argument"],vec!["terminal"],vec!["terminal","device","extra"],vec!["terminal","device","0"],vec!["terminal","device","4294967296"],vec!["terminal-ui","device"],vec!["files","device","bad","path"],vec!["portmap","device","bad","host","80"],vec!["portmap","device","8000","host","0"],vec!["portmap","device","8000","host"],vec!["portmap","device","8000","host","80","9000","host"],vec!["devices","DELETE","/data","/id","/name"],vec!["unbind"],vec!["unbind",""],vec!["unbind","device","--other"],vec!["unbind","device","--shared","extra"]] {
             assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
+        }
+    }
+    #[test]
+    fn portmap_parser_keeps_ephemeral_local_port_zero() {
+        let args:Vec<String>=["0","127.0.0.1","22","8080","localhost","80"].into_iter().map(str::to_owned).collect();
+        assert_eq!(parse_portmap_rules(&args).unwrap(),vec![(0,"127.0.0.1",22),(8080,"localhost",80)]);
+        for bad in [vec!["0","127.0.0.1","0"],vec!["0","   ","22"],vec!["bad","127.0.0.1","22"]] {
+            let bad:Vec<String>=bad.into_iter().map(str::to_owned).collect();
+            assert!(parse_portmap_rules(&bad).is_err());
         }
     }
     #[tokio::test]
@@ -289,18 +298,20 @@ mod cli_tests {
     }
 }
 
+fn parse_portmap_rules(args:&[String])->Result<Vec<(u16,&str,u16)>,String>{
+    args.chunks_exact(3).map(|c|{
+        let local=c[0].parse::<u16>().map_err(|_|"Invalid local port")?;
+        let port=c[2].parse::<u16>().map_err(|_|"Invalid target port")?;
+        if port==0||c[1].trim().is_empty(){return Err("Invalid forwarding target".into())}
+        Ok((local,c[1].as_str(),port))
+    }).collect()
+}
+
 async fn tool_command(args:&[String])->Result<(),String>{
     let capture=match args[0].as_str(){"terminal" if args.len()==2 || args.len()==3=>8,"terminal-ui" if args.len()==3=>8,"files" if (args.len()==4 && args[2]=="ls") || (args.len()==5 && ["get","put"].contains(&args[2].as_str()))=>5,"portmap" if args.len()>=5 && (args.len()-2)%3==0=>9,"files-ui" if args.len()==3=>5,"portmap-ui" if args.len()==3=>9,_=>return Err(HELP.into())};
     let terminal_session=if args[0]=="terminal" && args.len()==3{Some(args[2].parse::<u32>().ok().filter(|n|*n!=0).ok_or("Invalid terminal session id")?)}else{None};
     #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
-    let rules:Vec<(u16,&str,u16)>=if args[0]=="portmap"{
-        args[2..].chunks_exact(3).map(|c|{
-            let local=c[0].parse::<u16>().map_err(|_|"Invalid local port")?;
-            let port=c[2].parse::<u16>().map_err(|_|"Invalid target port")?;
-            if local==0||port==0||c[1].trim().is_empty(){return Err("Invalid forwarding target".into())}
-            Ok((local,c[1].as_str(),port))
-        }).collect::<Result<_,String>>()?
-    }else{Vec::new()};
+    let rules:Vec<(u16,&str,u16)>=if args[0]=="portmap"{parse_portmap_rules(&args[2..])?}else{Vec::new()};
     let mut shape:Shape=serde_json::from_str(DEFAULT_SHAPE).map_err(|_|"Invalid built-in tool shape")?;
     shape.capture_type=capture;shape.feature_flag.clear();
     if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
