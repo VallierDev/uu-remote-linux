@@ -65,9 +65,13 @@ pub async fn files(io:Transport,rx:mpsc::Receiver<Packet>,args:&[String])->Resul
     let result=tokio::select!{r=&mut operation=>r,_=tokio::signal::ctrl_c()=>{f.cancel();operation.await}};
     reporter.abort();result
 }
-pub async fn portmap(io:Transport,rx:mpsc::Receiver<Packet>,local:u16,host:&str,port:u16)->Result<(),String>{
-    let p=portmap::PortMap::new(io,rx);let id=p.add_rule("CLI",local,host,port).await?;
-    eprintln!("Listening on 127.0.0.1:{}",p.status()[0].local_port);
+pub async fn portmap(io:Transport,rx:mpsc::Receiver<Packet>,rules:&[(u16,&str,u16)])->Result<(),String>{
+    let p=portmap::PortMap::new(io,rx);
+    for &(local,host,port) in rules{
+        let id=p.add_rule(format!("{host}:{port}"),local,host,port).await?;
+        if let Some(st)=p.status().into_iter().find(|s|s.id==id){eprintln!("Listening on 127.0.0.1:{}",st.local_port);}
+    }
     let result=tokio::select!{r=tokio::signal::ctrl_c()=>r.map_err(|_|"Cannot watch interrupt".to_owned()),_=p.closed()=>Err("Forwarding transport closed".into())};
-    p.remove_rule(id).await?;result
+    for st in p.status(){let _=p.remove_rule(st.id).await;}
+    result
 }

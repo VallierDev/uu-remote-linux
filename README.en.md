@@ -797,7 +797,7 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
   beside the config and applies to new viewer connections and QR sign-in. Both the viewer CLI and the launcher read `env.conf` from the
   same directory on startup. `UU_USE_PROXY` in the process environment or `env.conf` takes precedence and makes the GUI choice read-only.
 - CLI: `connect DEVICE false - echo legacy [--view-only]` (desktop), `files DEVICE ls|get|put …`, `terminal DEVICE [SESSION]`,
-  `terminal-ui DEVICE NAME`, `portmap DEVICE LOCAL_PORT HOST PORT` (listens on 127.0.0.1 only), `power DEVICE reboot|shutdown`, `unbind DEVICE` (remove a device from the account; also under "More tools" in the launcher),
+  `terminal-ui DEVICE NAME`, `portmap DEVICE LOCAL_PORT HOST PORT [LOCAL_PORT HOST PORT ...]` (listens on 127.0.0.1 only; forwards multiple local ports over one session so sessions do not kick each other off), `power DEVICE reboot|shutdown`, `unbind DEVICE` (remove a device from the account; also under "More tools" in the launcher),
   `assist CONNECT_ID` (the code is read from one stdin line, never an argument). See `uuremote-viewer --help`.
 - **Secure `type` input** (inject keystrokes into an open desktop session — lock-screen PIN/password; never put secrets on argv):
   ```sh
