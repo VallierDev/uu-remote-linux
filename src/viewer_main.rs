@@ -82,6 +82,21 @@ async fn run(args:&[String])->Result<(),String> {
         _=>Err(HELP.into()),
     }
 }
+/// Classify a failed desktop session into the failures that a fresh join can recover from.
+///
+/// A fresh join makes the host create a new track for this viewer, so both cases are worth
+/// retrying:
+///  - the CONTROL channel never opened, so the host started no track at all;
+///  - the decoder reported missing startup parameters, so the key frame never arrived.
+///
+/// The first case surfaces in two ways: the explicit tracker in `viewer::sdl`, or the echo
+/// timeout that `Session::run` raises when the handshake never completes. Both mean the same
+/// thing here, because the echo follows the CONTROL channel.
+fn recoverable_startup_failure(error:&str)->Option<bool> {
+    if error==viewer::desktop::STARTUP_PARAMETERS_MISSING {return Some(false)}
+    if error==viewer::desktop::CONTROL_STAYS_CLOSED||error=="CONTROL echo timed out" {return Some(true)}
+    None
+}
 async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> {
     let view_only=viewer::input::view_only(args.get(6).map(String::as_str),std::env::var("UU_VIEWER_VIEW_ONLY").ok().as_deref())?;
     let force=match args[2].as_str(){"true"=>true,"false"=>false,_=>return Err("force_join must be explicit true or false".into())};
@@ -142,8 +157,11 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
         // a new join makes the host create a new track for this viewer.
         //  - the CONTROL channel never opened (no echo, so the host started no track);
         //  - the decoder reported missing startup parameters (the key frame never arrived).
+        // The first one surfaces either as the explicit tracker below, or as the echo timeout
+        // that `Session::run` raises when the handshake never completes. Both mean the same
+        // thing here: the host never opened the channel, so it never created a track either.
         let missing_parameters=result.as_ref().is_err_and(|e|e==viewer::desktop::STARTUP_PARAMETERS_MISSING);
-        let control_closed=result.as_ref().is_err_and(|e|e==viewer::desktop::CONTROL_STAYS_CLOSED);
+        let control_closed=result.as_ref().is_err_and(|e|recoverable_startup_failure(e)==Some(true));
         if missing_parameters||control_closed {
             let attempt=std::env::var("_UU_VIEWER_STARTUP_ATTEMPT").ok().and_then(|v|v.parse::<u8>().ok()).unwrap_or(0);
             if retry_mac_startup&&attempt<3 {
@@ -368,4 +386,20 @@ async fn power_command(args:&[String])->Result<(),String>{
     session.close().await;
     if result.is_ok(){println!("{}",crate::i18n::s("电源指令已发送；未确认远端执行结果。","Power command sent; the result on the remote device is not confirmed."));}
     result
+}
+
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::recoverable_startup_failure;
+    #[test] fn classifies_the_two_recoverable_startup_failures(){
+        // A closed CONTROL channel: the explicit tracker and the echo timeout both mean it.
+        assert_eq!(recoverable_startup_failure("viewer CONTROL channel stayed closed"),Some(true));
+        assert_eq!(recoverable_startup_failure("CONTROL echo timed out"),Some(true));
+        // Missing startup parameters: a different case, also recoverable.
+        assert_eq!(recoverable_startup_failure("viewer startup video parameters missing"),Some(false));
+        // Everything else is a real failure and must not trigger a reconnect.
+        assert_eq!(recoverable_startup_failure("Connection request failed (error 2007)"),None);
+        assert_eq!(recoverable_startup_failure("Remote session released"),None);
+        assert_eq!(recoverable_startup_failure("CONTROL input send failed"),None);
+    }
 }
