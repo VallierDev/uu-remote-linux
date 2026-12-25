@@ -48,6 +48,10 @@ fn note_capture_frame(installed: bool, frames: &std::sync::atomic::AtomicU64) {
 #[cfg(unix)]
 #[path = "portal_permissions.rs"]
 mod permissions;
+#[cfg(unix)]
+pub fn doctor_consent_summary() -> String { permissions::doctor_summary() }
+#[cfg(not(unix))]
+pub fn doctor_consent_summary() -> String { "unavailable".into() }
 
 #[cfg(all(target_os = "linux", feature = "portal"))]
 mod native {
@@ -356,6 +360,9 @@ mod native {
                     .or_else(|| take(super::permissions::pending_key(key))).or_else(|| take(key.to_owned()))
             });
             let token = taken.as_ref().and_then(|(_, value)| std::ffi::CString::new(value.as_str()).ok());
+            if token.is_none() {
+                log::info!("Portal authorization waiting for local confirmation (no cached grant)");
+            }
             let requested_key = if virtual_output { &virtual_key } else { wanted_key.as_deref().unwrap_or(key) };
             struct TokenCache { rotation: super::permissions::Rotation, virtual_key: Option<String>, fresh: bool }
             let mut cache = TokenCache {
@@ -1412,7 +1419,7 @@ fn open_then_install<T>(
 fn error(code: i32) -> String {
     let reason = match code {
         1 => "session bus unavailable", 2 => "RemoteDesktop/ScreenCast portal unavailable",
-        3 => "request failed", 4 => "permission cancelled or denied", 5 => "permission request timed out",
+        3 => "request failed", 4 => "permission cancelled or denied", 5 => "permission request timed out; confirm the dialog on the host desktop or wake the display",
         6 => "single monitor and keyboard/pointer permission required", 7 => "PipeWire connection failed",
         8 => "unsupported frame format or size", 9 => "session closed or stream lost",
         10 => "frame unavailable", 11 => "invalid input or frame buffer",

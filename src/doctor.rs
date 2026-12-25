@@ -196,6 +196,9 @@ pub async fn run() -> Result<(), String> {
             line(engine.file(), match load(engine) { Ok(()) => "loaded".to_owned(), Err(e) => e });
         }
     }
+    if selected.as_ref().is_ok_and(|b| *b == backend::DesktopBackend::Portal) && !backend::headless() {
+        line("portal consent cache", crate::portal::doctor_consent_summary());
+    }
 
     println!("-- input");
     line("/dev/uinput", writable("/dev/uinput"));

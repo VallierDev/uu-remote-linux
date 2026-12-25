@@ -39,6 +39,42 @@ pub fn exists(dir: &Path, key: &str) -> bool {
     dir.join(key).exists() || dir.join(pending_key(key)).exists()
 }
 
+/// Counts cached Portal restore-grant files for `desktop` without reading token contents.
+/// Symlinks, hidden temp files and non-secret `.clipboard` markers are excluded.
+pub fn cached_grants(dir: &Path, desktop: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0; };
+    let clipboard = clipboard_key(desktop);
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+        if name.starts_with('.') || name == clipboard { continue; }
+        let matches_desktop = name == desktop
+            || name == pending_key(desktop)
+            || name.starts_with(&format!("{desktop}@"))
+            || name.starts_with(&format!("{desktop}-"));
+        if !matches_desktop { continue; }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue; };
+        if meta.file_type().is_file() && meta.len() > 0 && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0 {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Redacted Portal consent cache summary for `uuremote-server doctor`.
+pub fn doctor_summary() -> String {
+    let desktop = desktop_key();
+    let Some(dir) = existing_directory() else {
+        return format!("missing ({desktop}; first desktop connection requires local confirmation)");
+    };
+    let grants = cached_grants(&dir, desktop);
+    if grants > 0 {
+        format!("present ({desktop}, {grants} cached grant{})", if grants == 1 { "" } else { "s" })
+    } else {
+        format!("missing ({desktop}; first desktop connection requires local confirmation)")
+    }
+}
+
 /// Non-secret desktop-wide Portal clipboard grant hint (`gnome.clipboard` / `kde.clipboard`).
 /// Used when a Mac viewer connects while locked and cannot wait for Portal to reopen.
 pub fn clipboard_key(desktop: &str) -> String { format!("{desktop}.clipboard") }
@@ -148,6 +184,23 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("gnome"), dir.join("kde")).unwrap();
         assert!(take(&dir, "kde").is_none());
         assert!(save(&dir, "gnome", &"x".repeat(4097)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_grants_counts_only_valid_private_grant_files() {
+        let dir = std::env::temp_dir().join(format!("uu-portal-grants-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(cached_grants(&dir, "kde"), 0);
+        save(&dir, "kde", "tok1").unwrap();
+        save(&dir, "kde@DP-1", "tok2").unwrap();
+        save(&dir, "kde.pending", "tok3").unwrap();
+        save_clipboard_granted(&dir, "kde", true).unwrap();
+        save(&dir, "gnome", "other").unwrap();
+        std::os::unix::fs::symlink(dir.join("kde"), dir.join("kde-link")).unwrap();
+        assert_eq!(cached_grants(&dir, "kde"), 3);
+        assert_eq!(cached_grants(&dir, "gnome"), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -133,6 +133,8 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 **前提**：锁屏冷连接能出图，要求已保存的 Portal 授权仍有效，或该调用方在 KDE 里已被永久授权；否则 Portal 会弹出授权框，而授权框在锁屏界面之后无人可点，只能收到黑帧（[#266](../../issues/266)）。xdg-desktop-portal 只从 `app-<id>.service` 形式的单元名推出调用方 app_id，默认的 `uuremote-native.service` 得到的是空串。已验证的做法：把服务以 `app-uu\x2dremote\x2dlinux.service` 单元名运行（app_id 为 `uu-remote-linux`），再执行 `flatpak permission-set kde-authorized remote-desktop uu-remote-linux yes`。也可以试设 `UU_PORTAL_APP_ID=uu-remote-linux`，主机通过 Portal Registry（xdg-desktop-portal ≥ 1.19）注册这个 app_id，尚未实机验证。改变 app_id 后，之前保存的 Portal 授权会失效，需要在本机重新授权一次。
 
+**无人值守 / SSH 主机的首次 Portal 授权**：Portal 授权框必须由桌面会话本机确认，之后才会写入恢复令牌（可用 `uuremote-server doctor` 的 `portal consent cache` 确认是否已有缓存，仅统计数量、不读取令牌内容）。KDE Plasma 上主机在发起授权/恢复前会尝试调用 `kscreen-doctor --dpms on` 点亮已熄灭的屏幕，防止授权框弹在黑屏上；等待默认 120 秒（可通过 `UU_PORTAL_CONSENT_TIMEOUT_SECONDS`，30–900 秒调整），超时后主机通过 `SystemMetrics` 上报拒绝并在日志中提示确认本机弹窗或唤醒显示器。终端 / 文件传输 / 端口映射等工具连接开着时，也可以直接响应客户端的「进入桌面」（`SimpleAction 4`）升级启动同一 Portal 桌面会话，不再需要关闭工具窗口重连；若升级时 Portal 授权超时或被拒，仅退回工具模式，不影响当前终端或文件传输。
+
 无需修改现有熄屏和锁屏设置。桌面会话存活期间，主机全程持有 GNOME 的 idle 抑制：空闲熄屏锁屏会终止 Portal 会话、掐断画面和输入，所以抑制随会话一直持有，锁屏、断开、初始化失败，或画面中断且重开失败时释放（健康判定看帧是否真的在送达，不只看 Portal 会话对象是否存活）。没有桌面会话时仍按原策略熄屏和锁屏，手动锁屏也继续生效。锁屏时停止 Portal 输入。KDE 下继续传输真实锁屏画面，GNOME 下隐藏真实画面并发黑帧。独立终端、文件传输和端口映射连接不依赖画面初始化，也不会因桌面重连被关闭。这一恢复路径已覆盖自动化协议与生命周期回归测试，锁屏冷连接后的自动解锁与采集恢复已用官方 Mac 和 iPhone 4.42.0 客户端在 GNOME 实机验证，熄屏等其余场景仍待验收；不支持从整机挂起或休眠状态通过现有控制通道唤醒。
 
 锁屏状态优先通过系统 D-Bus 读取 logind 的 `LockedHint` 并监听变化，正常监测不按秒启动 `loginctl`。尚无图形会话时保持未知并继续监听，登录后由信号触发重新读取。每 30 秒通过 D-Bus 校验会话；D-Bus 异常时每 30 秒重试并使用带超时的 `loginctl` 回退查询，命令路径只解析一次。回退期间状态通知可能延迟；无法读取时保持未知。锁屏程序仍需正确上报 logind 状态，这不改变睡眠、锁屏或远程连接策略。

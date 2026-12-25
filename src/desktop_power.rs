@@ -1,4 +1,4 @@
-//! Small GNOME-only display wake and idle-inhibition bridge.
+//! Display wake and idle-inhibition bridge for GNOME and KDE Portal sessions.
 
 #[cfg(all(target_os = "linux", feature = "portal"))]
 mod native {
@@ -35,10 +35,14 @@ mod native {
     }
 }
 
-/// Set GNOME's display power-save mode to on. This does not unlock the session or change
-/// lock-screen policy. Session-bus setup and each method call are bounded to three seconds.
+/// Wake the desktop display out of power-save mode. This does not unlock the session or change
+/// lock-screen policy. GNOME uses its D-Bus bridge; KDE uses `kscreen-doctor --dpms on` (both
+/// bounded to three seconds) so an unattended Portal consent dialog is not hidden on a dark display.
 pub fn wake() -> Result<(), String> {
     if crate::privacy_screen::active() { return Ok(()); }
+    if portal_desktop_is("kde") {
+        return wake_kde();
+    }
     if !gnome_portal_active() {
         return Ok(());
     }
@@ -49,6 +53,45 @@ pub fn wake() -> Result<(), String> {
     #[cfg(not(all(target_os = "linux", feature = "portal")))]
     {
         Ok(())
+    }
+}
+
+fn wake_kde() -> Result<(), String> {
+    wake_kde_with("kscreen-doctor")
+}
+
+fn wake_kde_with(program: &str) -> Result<(), String> {
+    let mut child = match std::process::Command::new(program)
+        .args(["--dpms", "on"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("KDE display wake failed to start: {}", error.kind())),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("KDE display wake exited with status {:?}", status.code()))
+                };
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("KDE display wake timed out".into());
+            }
+            Err(error) => return Err(format!("KDE display wake wait failed: {}", error.kind())),
+        }
     }
 }
 
@@ -105,4 +148,12 @@ fn error(operation: &str, code: i32) -> String {
         _ => "GNOME D-Bus operation failed",
     };
     format!("{operation}: {reason} (code {code})")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn missing_kscreen_doctor_is_not_an_error() {
+        assert!(super::wake_kde_with("uu-nonexistent-kscreen-doctor-binary").is_ok());
+    }
 }
