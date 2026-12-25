@@ -118,6 +118,46 @@ impl DesktopRole {
             }
         }
     }
+    /// Stops an active desktop promotion on a tool peer (for example, when Portal authorization
+    /// times out or is denied) while keeping the peer's tools open for a later retry.
+    fn stop_desktop(&self) {
+        self.active.send_replace(false);
+        if let Some(task) = self.stream_task.lock().unwrap().take() { task.abort(); }
+        if let Some(session) = self.input.lock().unwrap().take() { session.disconnected(); }
+    }
+}
+
+/// Outcome of preparing the Portal desktop session after a tool peer has been promoted.
+enum PortalActivation {
+    Ready(Arc<ScreenCapture>),
+    Demoted,
+    Unavailable,
+}
+
+async fn wait_portal_for_role(
+    portal: &crate::desktop_session::PortalDesktop,
+    role: &DesktopRole,
+    channel: &RTCDataChannel,
+) -> PortalActivation {
+    wait_portal_for_role_while(portal, role, || channel.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open).await
+}
+
+async fn wait_portal_for_role_while(
+    portal: &crate::desktop_session::PortalDesktop,
+    role: &DesktopRole,
+    is_open: impl FnMut() -> bool,
+) -> PortalActivation {
+    let mut updates = portal.subscribe();
+    let mut active = role.active.subscribe();
+    if !*active.borrow_and_update() { return PortalActivation::Demoted; }
+    tokio::select! {
+        biased;
+        _ = active.wait_for(|v| !*v) => PortalActivation::Demoted,
+        screen = crate::desktop_session::wait_ready_while(&mut updates, is_open) => match screen {
+            Some(screen) => PortalActivation::Ready(screen),
+            None => PortalActivation::Unavailable,
+        },
+    }
 }
 
 /// Live desktop video for one peer; a tool peer keeps it unstarted until it becomes a desktop.
@@ -221,6 +261,71 @@ async fn track_desktop_activity(
             end.await
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn portal_promotion_wait_handles_ready_demoted_and_unavailable() {
+    let (lock_tx, lock_rx) = tokio::sync::watch::channel(Some(false));
+    let _hold_lock = lock_tx;
+    let mut ready_screen = ScreenCapture::unavailable("synthetic".into());
+    ready_screen.backend = crate::desktop_backend::DesktopBackend::Portal;
+    ready_screen.init_error = None;
+    ready_screen.width = 1920;
+    ready_screen.height = 1080;
+    let ready_screen = Arc::new(ready_screen);
+
+    // 1. Demotion while waiting for Portal consent exits cleanly without reporting unavailable.
+    let portal = Arc::new(crate::desktop_session::PortalDesktop::with_lock_state(
+        Arc::new(ScreenCapture::unavailable("pending".into())), lock_rx.clone()));
+    let role = DesktopRole::new(false);
+    role.active.send_replace(true);
+    let waiter = tokio::spawn({
+        let portal = portal.clone();
+        let active = role.active.clone();
+        async move {
+            let role = DesktopRole { active, ..DesktopRole::new(false) };
+            wait_portal_for_role_while(&portal, &role, || true).await
+        }
+    });
+    tokio::task::yield_now().await;
+    role.stop_desktop();
+    assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap(), PortalActivation::Demoted));
+
+    // 2. Portal becoming ready wakes the promoted tool peer with the live screen.
+    let role = DesktopRole::new(false);
+    role.active.send_replace(true);
+    let waiter = tokio::spawn({
+        let portal = portal.clone();
+        let active = role.active.clone();
+        async move {
+            let role = DesktopRole { active, ..DesktopRole::new(false) };
+            wait_portal_for_role_while(&portal, &role, || true).await
+        }
+    });
+    tokio::task::yield_now().await;
+    portal.publish_test_screen(ready_screen.clone());
+    match tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap() {
+        PortalActivation::Ready(screen) => assert!(Arc::ptr_eq(&screen, &ready_screen)),
+        _ => panic!("expected PortalActivation::Ready"),
+    }
+
+    // 3. Terminal failure (e.g. consent timeout) returns Unavailable so the tool peer keeps running.
+    let failed_portal = Arc::new(crate::desktop_session::PortalDesktop::with_lock_state(
+        Arc::new(ScreenCapture::unavailable("pending".into())), lock_rx));
+    let role = DesktopRole::new(false);
+    role.active.send_replace(true);
+    let waiter = tokio::spawn({
+        let portal = failed_portal.clone();
+        let active = role.active.clone();
+        async move {
+            let role = DesktopRole { active, ..DesktopRole::new(false) };
+            wait_portal_for_role_while(&portal, &role, || true).await
+        }
+    });
+    tokio::task::yield_now().await;
+    failed_portal.publish_test_screen(Arc::new(ScreenCapture::unavailable("timed out".into())));
+    assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap(), PortalActivation::Unavailable));
 }
 
 #[cfg(test)]
@@ -1667,6 +1772,7 @@ impl WebRtcSession {
                                 let echo_request = last_echo_request.clone();
                                 let clipboard_ready = clipboard_ready.clone();
                                 let replay_echo = mac_portal_bridge.is_none();
+                                let role = role.clone();
                                 tokio::spawn(async move {
                                     let mut health = tokio::time::interval(std::time::Duration::from_millis(100));
                                     loop {
@@ -1677,6 +1783,7 @@ impl WebRtcSession {
                                                 continue;
                                             }
                                         }
+                                        if !role.is_desktop() { continue; }
                                         let state = updates.borrow_and_update().clone();
                                         let supported = state.ready()
                                             && state.screen.portal.as_ref().is_some_and(|portal| portal.clipboard_supported());
@@ -1691,40 +1798,42 @@ impl WebRtcSession {
                                                 timestamp, request_seq, true);
                                             let _ = channel.send(&bytes::Bytes::from(response)).await;
                                         }
-                                        if !state.waiting && state.screen.init_error.is_some() { break; }
+                                        if desktop && !state.waiting && state.screen.init_error.is_some() { break; }
                                     }
                                 });
                             }
-                            let screen = if let Some(portal) = &portal_desktop {
-                                if !cfg!(test) {
-                                    if let (Some(owner), Some(pc)) = (owner, pc) {
-                                        tokio::spawn(portal.clone().run(pc, channel.clone(), owner));
-                                    }
-                                }
-                                let snapshot = portal.snapshot();
-                                if !snapshot.ready() {
-                                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                    let message = crate::initialization::envelope(
-                                        sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
-                                        &init_actions.metrics_payload(desktop_sound, snapshot.permission(true)));
-                                    text_out.metrics(message.clone());
-                                    if channel.send(&bytes::Bytes::from(message)).await.is_err() { return; }
-                                    let mut updates = portal.subscribe();
-                                    match crate::desktop_session::wait_ready(&mut updates, &channel).await {
-                                        Some(screen) => screen,
-                                        None => {
-                                            if channel.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
-                                                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                                let message = crate::initialization::envelope(
-                                                    sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
-                                                    &init_actions.metrics_payload(desktop_sound, crate::system_metrics::Permission::Reject));
-                                                text_out.metrics(message.clone());
-                                                let _ = channel.send(&bytes::Bytes::from(message)).await;
-                                            }
-                                            return;
+                            let screen = if desktop {
+                                if let Some(portal) = &portal_desktop {
+                                    if !cfg!(test) {
+                                        if let (Some(owner), Some(pc)) = (owner, pc.clone()) {
+                                            tokio::spawn(portal.clone().run(pc, channel.clone(), owner));
                                         }
                                     }
-                                } else { snapshot.screen }
+                                    let snapshot = portal.snapshot();
+                                    if !snapshot.ready() {
+                                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                        let message = crate::initialization::envelope(
+                                            sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
+                                            &init_actions.metrics_payload(desktop_sound, snapshot.permission(true)));
+                                        text_out.metrics(message.clone());
+                                        if channel.send(&bytes::Bytes::from(message)).await.is_err() { return; }
+                                        let mut updates = portal.subscribe();
+                                        match crate::desktop_session::wait_ready(&mut updates, &channel).await {
+                                            Some(screen) => screen,
+                                            None => {
+                                                if channel.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
+                                                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                    let message = crate::initialization::envelope(
+                                                        sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
+                                                        &init_actions.metrics_payload(desktop_sound, crate::system_metrics::Permission::Reject));
+                                                    text_out.metrics(message.clone());
+                                                    let _ = channel.send(&bytes::Bytes::from(message)).await;
+                                                }
+                                                return;
+                                            }
+                                        }
+                                    } else { snapshot.screen }
+                                } else { screen }
                             } else { screen };
                             let next_seq = || sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             // Default file-transfer folder: the desktop user's home directory.
@@ -1732,59 +1841,117 @@ impl WebRtcSession {
                             let (mut desktop, mut promoted, mut lock_reported) = (desktop, false, desktop);
                             let mut privacy_reported = false;
                             let mut screen = screen;
+                            let mut need_initial_send = true;
                             loop {
                             loop {
-                                let timestamp = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                // Tool peers are permitted without a desktop; the port-mapping viewer aborts on Reject.
-                                let desktop_permission=if screen.init_error.is_none() || !desktop {
-                                    crate::system_metrics::Permission::Allow
-                                } else { crate::system_metrics::Permission::Reject };
-                                // Without a desktop (headless/portal before consent) the port-mapping tool still waits
-                                // for ScreenSources/CaptureChange and aborts otherwise: tool peers get a nominal screen.
-                                let screen_size=crate::wayland::input_size(if screen.init_error.is_none() { (screen.width, screen.height) } else { (1920, 1080) });
-                                let messages = [
-                                    (8, crate::initialization::encode_capture_change(next_seq(), timestamp, 0, crate::wayland::selected() as i32, "Linux desktop")),
-                                    (13, Ok(crate::initialization::envelope(next_seq(), timestamp, 13, &init_actions.metrics_payload(desktop_sound, desktop_permission)))),
-                                    (26, Ok(crate::initialization::envelope(next_seq(), timestamp, 26,
-                                        &crate::system_metrics::remote_download_path(&home)))),
-                                    (18, Ok(crate::initialization::envelope(next_seq(), timestamp, 18,
-                                        &crate::capture_setting::codec_negotiation(screen_size, crate::video::display_fps(), init_track.supports(crate::capture_setting::VideoCodec::H265))))),
-                                    (7, crate::capture_setting::screen_sources(next_seq(), timestamp, screen_size, init_video.borrow().output, "Linux desktop")),
-                                ];
-                                if desktop && screen.init_error.is_none() {
-                                    let codec = crate::capture_setting::preferred_codec_for(init_track.supports(crate::capture_setting::VideoCodec::H264),
-                                        init_track.supports(crate::capture_setting::VideoCodec::H265), open_selection);
-                                    init_video.send_if_modified(|current| if current.codec != codec {
-                                        log::info!("Desktop codec selected: {:?}", codec); current.codec = codec; true } else { false });
-                                }
-                                for (field, message) in messages {
-                                    if early_desktop_selection && field == 8 { continue; }
-                                    if promoted && field == 26 { continue; }
-                                    if (!desktop || screen.init_error.is_some()) && field == 18 { continue; }
-                                    if desktop && screen.init_error.is_some() && matches!(field,7|8) { continue; }
-                                    let message = match message {
-                                        Ok(message) => message,
-                                        Err(e) => { log::error!("CONTROL initialization encode failed: {}", e); return; }
-                                    };
-                                    if field == 13 { text_out.metrics(message.clone()); }
-                                    if let Err(e) = channel.send(&bytes::Bytes::from(message)).await {
-                                        log::error!("CONTROL initialization field {} failed: {}", field, e);
-                                        return;
+                                if need_initial_send {
+                                    need_initial_send = false;
+                                    let timestamp = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                    // Tool peers are permitted without a desktop; the port-mapping viewer aborts on Reject.
+                                    let desktop_permission=if screen.init_error.is_none() || !desktop {
+                                        crate::system_metrics::Permission::Allow
+                                    } else { crate::system_metrics::Permission::Reject };
+                                    // Without a desktop (headless/portal before consent) the port-mapping tool still waits
+                                    // for ScreenSources/CaptureChange and aborts otherwise: tool peers get a nominal screen.
+                                    let screen_size=crate::wayland::input_size(if screen.init_error.is_none() { (screen.width, screen.height) } else { (1920, 1080) });
+                                    let messages = [
+                                        (8, crate::initialization::encode_capture_change(next_seq(), timestamp, 0, crate::wayland::selected() as i32, "Linux desktop")),
+                                        (13, Ok(crate::initialization::envelope(next_seq(), timestamp, 13, &init_actions.metrics_payload(desktop_sound, desktop_permission)))),
+                                        (26, Ok(crate::initialization::envelope(next_seq(), timestamp, 26,
+                                            &crate::system_metrics::remote_download_path(&home)))),
+                                        (18, Ok(crate::initialization::envelope(next_seq(), timestamp, 18,
+                                            &crate::capture_setting::codec_negotiation(screen_size, crate::video::display_fps(), init_track.supports(crate::capture_setting::VideoCodec::H265))))),
+                                        (7, crate::capture_setting::screen_sources(next_seq(), timestamp, screen_size, init_video.borrow().output, "Linux desktop")),
+                                    ];
+                                    if desktop && screen.init_error.is_none() {
+                                        let codec = crate::capture_setting::preferred_codec_for(init_track.supports(crate::capture_setting::VideoCodec::H264),
+                                            init_track.supports(crate::capture_setting::VideoCodec::H265), open_selection);
+                                        init_video.send_if_modified(|current| if current.codec != codec {
+                                            log::info!("Desktop codec selected: {:?}", codec); current.codec = codec; true } else { false });
                                     }
-                                    log::info!("CONTROL initialization field {} sent", field);
+                                    for (field, message) in messages {
+                                        if early_desktop_selection && field == 8 { continue; }
+                                        if promoted && field == 26 { continue; }
+                                        if (!desktop || screen.init_error.is_some()) && field == 18 { continue; }
+                                        if desktop && screen.init_error.is_some() && matches!(field,7|8) { continue; }
+                                        let message = match message {
+                                            Ok(message) => message,
+                                            Err(e) => { log::error!("CONTROL initialization encode failed: {}", e); return; }
+                                        };
+                                        if field == 13 { text_out.metrics(message.clone()); }
+                                        if let Err(e) = channel.send(&bytes::Bytes::from(message)).await {
+                                            log::error!("CONTROL initialization field {} failed: {}", field, e);
+                                            return;
+                                        }
+                                        log::info!("CONTROL initialization field {} sent", field);
+                                    }
+                                    if desktop { break; }
                                 }
-                                if desktop { break; }
-                                // The viewer opened the desktop on this tool connection (#99): repeat the
-                                // desktop initialization once the host has started its video and input.
-                                if !role.wait_desktop(&channel).await { return; }
-                                (desktop, promoted) = (true, true);
-                                screen = role.screen_or(&screen);
-                                replay_clipboard_echo(channel.clone(), sequence.clone(), replay.clone(), role.clone());
+                                // The viewer opened the desktop on this tool connection (#99/#274):
+                                // repeat the desktop initialization once the host has started its video and input.
+                                'promote: loop {
+                                    if !role.wait_desktop(&channel).await { return; }
+                                    if let Some(portal) = &portal_desktop {
+                                        if !lock_reported {
+                                            lock_reported = true;
+                                            let state = portal.lock_state();
+                                            tokio::spawn(crate::session_lock::report_states(channel.clone(), sequence.clone(), state.clone()));
+                                            tokio::spawn(crate::session_lock::local_unlock_fallback(channel.clone(), state, open_unlock_attempted.clone()));
+                                        }
+                                        if !cfg!(test) {
+                                            if let (Some(owner), Some(pc)) = (role.input(), pc.clone()) {
+                                                let portal_run = portal.clone();
+                                                let run_channel = channel.clone();
+                                                let mut active = role.active.subscribe();
+                                                tokio::spawn(async move {
+                                                    portal_run.run_until(owner, async move {
+                                                        tokio::select! {
+                                                            _ = crate::desktop_session::closed(&pc, &run_channel) => {},
+                                                            _ = active.wait_for(|v| !*v) => {},
+                                                        }
+                                                    }).await;
+                                                });
+                                            }
+                                        }
+                                        let snapshot = portal.snapshot();
+                                        if snapshot.ready() {
+                                            screen = snapshot.screen;
+                                        } else {
+                                            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                            let message = crate::initialization::envelope(
+                                                next_seq(), ts, 13,
+                                                &init_actions.metrics_payload(desktop_sound, snapshot.permission(true)));
+                                            text_out.metrics(message.clone());
+                                            if channel.send(&bytes::Bytes::from(message)).await.is_err() { return; }
+                                            match wait_portal_for_role(portal, &role, &channel).await {
+                                                PortalActivation::Ready(ready_screen) => { screen = ready_screen; }
+                                                PortalActivation::Demoted => continue 'promote,
+                                                PortalActivation::Unavailable => {
+                                                    role.stop_desktop();
+                                                    if channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open { return; }
+                                                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                    let message = crate::initialization::envelope(
+                                                        next_seq(), ts, 13,
+                                                        &init_actions.metrics_payload(desktop_sound, crate::system_metrics::Permission::Reject));
+                                                    text_out.metrics(message.clone());
+                                                    if channel.send(&bytes::Bytes::from(message)).await.is_err() { return; }
+                                                    continue 'promote;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        screen = role.screen_or(&screen);
+                                    }
+                                    (desktop, promoted, need_initial_send) = (true, true, true);
+                                    replay_clipboard_echo(channel.clone(), sequence.clone(), replay.clone(), role.clone());
+                                    break 'promote;
+                                }
                             }
                             if !lock_reported {
                                 lock_reported = true;
-                                let state = crate::session_lock::watch_locked();
+                                let state = portal_desktop.as_ref().map_or_else(
+                                    crate::session_lock::watch_locked, |desktop| desktop.lock_state());
                                 tokio::spawn(crate::session_lock::report_states(channel.clone(), sequence.clone(), state.clone()));
                                 tokio::spawn(crate::session_lock::local_unlock_fallback(channel.clone(), state, open_unlock_attempted.clone()));
                             }
@@ -1850,9 +2017,8 @@ impl WebRtcSession {
                                 }
                             }
                             // A newer desktop took over this promoted tool peer; wait for capture_desktop again.
-                            if !role.wait_desktop(&channel).await { return; }
-                            screen = role.screen_or(&screen);
-                            replay_clipboard_echo(channel.clone(), sequence.clone(), replay.clone(), role.clone());
+                            desktop = false;
+                            if channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open { return; }
                             }
                           });
                         })
@@ -1862,11 +2028,13 @@ impl WebRtcSession {
 
                 d.on_message(Box::new(move |msg: DataChannelMessage| {
                     // Keep the whole state: a cached screen waiting for a closed Portal is not ready for input.
-                    let (screen, desktop_ready) = portal_desktop.as_ref().map_or_else(|| (channel_role.screen_or(&screen), true), |desktop| {
-                        let state = desktop.snapshot();
-                        let ready = state.ready();
-                        (state.screen, ready)
-                    });
+                    let (screen, desktop_ready) = if channel_role.is_desktop() {
+                        portal_desktop.as_ref().map_or_else(|| (channel_role.screen_or(&screen), true), |desktop| {
+                            let state = desktop.snapshot();
+                            let ready = state.ready();
+                            (state.screen, ready)
+                        })
+                    } else { (channel_role.screen_or(&screen), true) };
                     let channel_name = lbl.clone();
                     let input_worker = inp.clone();
                     let message_input_session=channel_role.input();
@@ -2165,6 +2333,7 @@ impl WebRtcSession {
                                                 crate::control_protocol::simple_action_name(action).unwrap_or("?"), value, sa::args_shape(&args));
                                             let (actions, input, chan, seq_out) = (actions.clone(), input_worker.clone(), reply_chan.clone(), out_sequence.clone());
                                             let settings_portal = portal_for_message.clone();
+                                            let is_desktop = message_role.is_desktop();
                                             let text_out = text_out.clone();
                                             tokio::spawn(async move {
                                                 let worker = actions.clone();
@@ -2177,7 +2346,7 @@ impl WebRtcSession {
                                                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                                                     let permission = settings_portal.as_ref().map_or(
                                                         crate::system_metrics::Permission::Allow,
-                                                        |manager| manager.snapshot().permission(desktop));
+                                                        |manager| manager.snapshot().permission(is_desktop));
                                                     let message = crate::initialization::envelope(seq_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13, &actions.metrics_payload(desktop_sound, permission));
                                                     text_out.metrics(message.clone());
                                                     if let Err(e) = chan.send(&bytes::Bytes::from(message)).await { log::warn!("Settings report failed: {}", e); }
@@ -2412,9 +2581,7 @@ impl WebRtcSession {
     /// keep the connection's tools. capture_desktop on it promotes it again.
     pub fn demote(&self) {
         if self.desktop || !self.role.is_desktop() { return; }
-        self.role.active.send_replace(false);
-        if let Some(task) = self.role.stream_task.lock().unwrap().take() { task.abort(); }
-        if let Some(session) = self.role.input.lock().unwrap().take() { session.disconnected(); }
+        self.role.stop_desktop();
         log::info!("Desktop on a tool connection stopped: a newer desktop took over");
     }
 

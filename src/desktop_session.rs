@@ -465,10 +465,14 @@ pub async fn closed(pc: &RTCPeerConnection, channel: &RTCDataChannel) {
 }
 
 pub async fn wait_ready(state: &mut watch::Receiver<State>, channel: &RTCDataChannel) -> Option<Arc<ScreenCapture>> {
+    wait_ready_while(state, || channel.ready_state() == RTCDataChannelState::Open).await
+}
+
+pub async fn wait_ready_while(state: &mut watch::Receiver<State>, mut is_open: impl FnMut() -> bool) -> Option<Arc<ScreenCapture>> {
     loop {
         let current = state.borrow_and_update().clone();
         if current.ready() { return Some(current.screen); }
-        if !current.waiting || channel.ready_state() != RTCDataChannelState::Open { return None; }
+        if !current.waiting || !is_open() { return None; }
         tokio::select! {
             changed = state.changed() => if changed.is_err() { return None; },
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
