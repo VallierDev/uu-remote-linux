@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=UU Remote login screen
+Name[zh_CN]=UU 远程登录界面
+Exec=/usr/local/libexec/uuremote-gdm publish
+NoDisplay=true
+X-GNOME-AutoRestart=true
