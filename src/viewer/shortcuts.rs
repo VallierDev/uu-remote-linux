@@ -1672,10 +1672,13 @@ impl ShortcutRouter {
         let chord = Shortcut { mods: mods_from_sdl(keymod), key: code };
         if !remote_first || self.binds_loaded { self.refresh_active_submap_fast(); }
         if repeat {
-            if self.pending_release.iter().any(|p| p.scan == code)
-                || self.remote_held.contains(&code)
-                || input.physical_held(code as i32)
-            {
+            if self.pending_release.iter().any(|p| p.scan == code) {
+                return;
+            }
+            if self.remote_held.contains(&code) || input.physical_held(code as i32) {
+                if !self.suppress_remote {
+                    if let Some(m) = input.key_repeat(code as i32) { out.push(m); }
+                }
                 return;
             }
             if remote_first {

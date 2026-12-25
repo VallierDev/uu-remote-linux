@@ -168,19 +168,19 @@ pub fn stats_layer(font: Option<&FontVec>, lines: &[String], scale: f32) -> Laye
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Command {
     Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), FollowLocalResize, OneToOne(bool), Volume(u8),
-    AutoLock(bool), HostMute(bool), GrabKeys(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
+    AutoLock(bool), HostMute(bool), GrabKeys(bool), MacShortcuts(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
 }
 /// What the menu shows as selected. The host does not report remote settings back; quality, frame
 /// rate and color are saved and sent again when the next session's CONTROL is ready.
 #[derive(Clone, PartialEq)]
 pub struct State {
     pub quality: u64, pub fps: u32, pub chroma: u32, pub follow_remote: bool, pub one_to_one: bool, pub volume: u8,
-    pub auto_lock: bool, pub host_mute: bool, pub grab_keys: bool, pub follow_natural_scroll: bool, pub watch: bool, pub stats: bool, pub hide_tab: bool, pub fullscreen: bool,
+    pub auto_lock: bool, pub host_mute: bool, pub grab_keys: bool, pub mac_shortcuts: bool, pub follow_natural_scroll: bool, pub watch: bool, pub stats: bool, pub hide_tab: bool, pub fullscreen: bool,
     pub local_shortcuts: Vec<Shortcut>, pub remote_shortcuts: Vec<Shortcut>,
 }
 impl Default for State {
     fn default() -> Self { Self { quality: 5, fps: 60, chroma: 1, follow_remote: true, one_to_one: false, volume: 100, auto_lock: false,
-        host_mute: false, grab_keys: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
+        host_mute: false, grab_keys: false, mac_shortcuts: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
         local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
 }
 
@@ -207,6 +207,7 @@ fn options(cat: usize, st: &State) -> Vec<Opt> {
         5 => vec![Header(s("键盘处理模式（Ctrl+Alt+K 切换）", "Keyboard handling (Ctrl+Alt+K)")),
                   Radio(s("本地优先（保留本机系统快捷键）", "Local first (keep local shortcuts)"), !st.grab_keys, Command::GrabKeys(false)),
                   Radio(s("远端优先（发送系统快捷键）", "Remote first (send system shortcuts)"), st.grab_keys, Command::GrabKeys(true)),
+                  Check(s("Mac 主机编辑快捷键（Ctrl → Cmd）", "Mac editing shortcuts (Ctrl → Cmd)"), st.mac_shortcuts, Command::MacShortcuts(!st.mac_shortcuts), ""),
                   Header(s("黑名单/白名单见 viewer.json", "Exception lists in viewer.json")),
                   Header(s("鼠标与触摸板", "Mouse and touchpad")), Check(s("跟随本机自然滚动", "Follow local natural scrolling"), st.follow_natural_scroll, Command::FollowNaturalScroll(!st.follow_natural_scroll), "")],
         6 => vec![Action(s("文件传输", "File transfer"), Command::Files, "Ctrl+Alt+F"), Check(s("观看模式", "Watch mode"), st.watch, Command::Watch(!st.watch), "")],
@@ -392,6 +393,7 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
     if let Some(f) = v["fps"].as_u64().filter(|f| [30, 60, 90, 144].contains(f)) { st.fps = f as u32; }
     if let Some(c) = v["chroma"].as_u64().filter(|c| [1, 3].contains(c)) { st.chroma = c as u32; }
     if let Some(b) = v["grab_keys"].as_bool() { st.grab_keys = b; }
+    if let Some(b) = v["mac_shortcuts"].as_bool() { st.mac_shortcuts = b; }
     let mut invalid = 0;
     if !v["local_shortcuts"].is_null() {
         let (list, bad) = shortcuts::parse_shortcut_list(&v["local_shortcuts"]);
@@ -405,7 +407,8 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
 }
 pub fn prefs_json(st: &State) -> serde_json::Value {
     serde_json::json!({"stats": st.stats, "hide_tab_fullscreen": st.hide_tab, "one_to_one": st.one_to_one, "volume": st.volume,
-        "quality": st.quality, "fps": st.fps, "chroma": st.chroma, "grab_keys": st.grab_keys, "follow_natural_scroll": st.follow_natural_scroll,
+        "quality": st.quality, "fps": st.fps, "chroma": st.chroma, "grab_keys": st.grab_keys, "mac_shortcuts": st.mac_shortcuts,
+        "follow_natural_scroll": st.follow_natural_scroll,
         "local_shortcuts": shortcuts::shortcut_list_json(&st.local_shortcuts), "remote_shortcuts": shortcuts::shortcut_list_json(&st.remote_shortcuts)})
 }
 pub fn save_prefs(st: &State) {
@@ -514,9 +517,16 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         let mut st=State::default();
         assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
         assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
+        assert_eq!(option_command(&st,5,3),Some(Command::MacShortcuts(true)));
         st.grab_keys=true;
+        st.mac_shortcuts=true;
         assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
         assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
+        assert_eq!(option_command(&st,5,3),Some(Command::MacShortcuts(false)));
+        let v=prefs_json(&st);
+        let mut loaded=State::default();
+        apply_prefs(&mut loaded,&v);
+        assert!(loaded.mac_shortcuts);
     }
     /// `UU_HUD_PREVIEW=dir cargo test render_preview -- --ignored` writes the chrome as PNGs (visual check).
     #[test] #[ignore] fn render_preview(){

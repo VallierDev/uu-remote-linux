@@ -87,6 +87,7 @@ impl Window {
         canvas.set_draw_color(LOADING_BG);canvas.clear();canvas.present();
         let scale=std::env::var("UU_VIEWER_UI_SCALE").ok().and_then(|v|v.parse::<f32>().ok()).filter(|v|(0.5..=4.).contains(v)).unwrap_or(1.);
         let mut state=hud::State::default();hud::load_prefs(&mut state);
+        if let Some(mac_shortcuts)=super::input::mac_shortcuts_env() { state.mac_shortcuts=mac_shortcuts; }
         let now=std::time::Instant::now();
         let chrome=Chrome{font:hud::load_font(),scale,state,menu:hud::Menu::default(),net:None,tab_hover:false,tab_down:false,commands:Vec::new(),started:now,last_loading:now-std::time::Duration::from_secs(1),
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
@@ -448,7 +449,7 @@ impl Window {
             if let Err(e)=self.draw(&frame){log::warn!("Viewer redraw failed: {e}");}
             self.last_frame=Some(frame);
         }else{self.loading_frame(true);}}
-        (quit,messages)
+        (quit,input.rewrite_mac_shortcuts(messages))
     }
     fn needs_inactive_pointer_flush(&self,input:&Input)->bool{
         use sdl2::keyboard::{Mod as M,Scancode as S};
@@ -589,6 +590,7 @@ impl Window {
                 hud::Command::Stats(b)=>{st.stats=b;hud::save_prefs(st)},
                 hud::Command::HideTab(b)=>{st.hide_tab=b;hud::save_prefs(st)},
                 hud::Command::GrabKeys(b)=>{st.grab_keys=b;hud::save_prefs(st);resync_grab=true},
+                hud::Command::MacShortcuts(b)=>{st.mac_shortcuts=b;hud::save_prefs(st)},
                 hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;hud::save_prefs(st)},
                 hud::Command::Fullscreen=>{
                     st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
@@ -1291,6 +1293,12 @@ fn translate_actions_with_keymap(
                         }
                     }
                 },
+                Event::KeyDown{scancode:Some(s),repeat:true,..}=>{
+                    match shortcuts::mapped_modifier_for_scancode(s,keymap) {
+                        Some(_)=>None,
+                        None=>input.key_repeat(s as i32),
+                    }
+                },
                 Event::KeyUp{scancode:Some(s),keymod,..}=>{
                     match shortcuts::mapped_modifier_for_scancode(s,keymap) {
                         Some(eff)=>input.release_nonrouted_modifier(s as i32,eff as i32,keymod.intersects(mod_flag_for_scancode(eff))),
@@ -1404,7 +1412,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let mut type_job:Option<TypeJob>=None;
     let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
     let mut audio=super::audio::Playback::new(&window._sdl,session.peer.audio.clone());
-    let mut input=Input::new(view_only);input.set_mac(window.mac);input.set_follow_natural_scroll(window.state().follow_natural_scroll);
+    let mut input=Input::new(view_only);input.set_mac(window.mac);input.set_follow_natural_scroll(window.state().follow_natural_scroll);let _=input.set_mac_shortcuts(window.state().mac_shortcuts);
     let mut tick=tokio::time::interval(std::time::Duration::from_millis(8));
     let mut heartbeat=super::input::heartbeat_interval();
     let mut stats_tick=tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1525,6 +1533,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Volume(v)=>{if let Some(playback)=audio.as_mut(){playback.volume=v;}None},
                         hud::Command::Watch(on)=>{messages.extend(input.release_all());input.set_view_only(on||view_only);None},
                         hud::Command::FollowNaturalScroll(on)=>{input.set_follow_natural_scroll(on);None},
+                        hud::Command::MacShortcuts(on)=>{messages.extend(input.set_mac_shortcuts(on));None},
                         hud::Command::Disconnect=>return Ok(()),
                         _=>None,
                     };
@@ -3082,6 +3091,26 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         assert!(!input.key_held(S::LShift as i32) && input.release_all().is_empty());
         let _=std::fs::remove_dir_all(&dir);
         std::env::remove_var("UU_CONFIG");
+    }
+    #[test] fn mac_target_forwards_os_key_repeats_while_non_mac_drops_them(){
+        use sdl2::keyboard::{Mod,Scancode};
+        let vp=Viewport::fit((800,600),(1920,1080));
+        let down=|scan,repeat| Event::KeyDown{timestamp:0,window_id:1,keycode:None,scancode:Some(scan),keymod:Mod::NOMOD,repeat};
+        let up=|scan| Event::KeyUp{timestamp:0,window_id:1,keycode:None,scancode:Some(scan),keymod:Mod::NOMOD,repeat:false};
+        // Non-Mac host: OS repeats are dropped so host-side repeat never doubles.
+        let mut pc=Input::default();let mut focused=true;
+        let (_,out)=translate([down(Scancode::A,false),down(Scancode::A,true),down(Scancode::A,true),up(Scancode::A)],&mut pc,vp,&mut focused);
+        assert_eq!(out,vec![serde_json::json!({"action":"kbd_press","key":0x41}),serde_json::json!({"action":"kbd_release","key":0x41})]);
+        // Mac host: OS repeats on held regular keys re-send kbd_press; modifiers never repeat.
+        let mut mac=Input::default();mac.set_mac(true);
+        let (_,out)=translate([down(Scancode::A,false),down(Scancode::A,true),down(Scancode::A,true),up(Scancode::A)],&mut mac,vp,&mut focused);
+        assert_eq!(out,vec![
+            serde_json::json!({"action":"kbd_press","key":0}),
+            serde_json::json!({"action":"kbd_press","key":0}),
+            serde_json::json!({"action":"kbd_press","key":0}),
+            serde_json::json!({"action":"kbd_release","key":0}),
+        ]);
+        assert!(mac.release_all().is_empty());
     }
 }
 

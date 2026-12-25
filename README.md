@@ -733,8 +733,7 @@ SDL 远程画面窗口关闭本地输入法的文本组合，按物理键转发�
 
 控制中心按实际字体字号绘制，菜单正文默认 16 像素；中文字体也保持可读大小。需要进一步放大时，可用 `UU_VIEWER_UI_SCALE=1.5 uuremote-viewer ui`，同时放大菜单、控制按钮和点击区域。
 
-Mac 目标使用 macOS 原生键码，Windows / Linux 目标保留 Windows VK。键盘按物理键位置转发，不自动把 Ctrl 改成 Command；
-控制 Mac 时，PC 键盘的 Super / Win 键对应 Command。仅接受已验证的目标平台值 1（Windows / 本项目 Linux 主机）和 4（Mac），
+Mac 目标使用 macOS 原生键码，Windows / Linux 目标保留 Windows VK。连接 Mac 主机时，长按普通键会跟随本机按键重复重发 `kbd_press`（因为 macOS 合成按键事件不做硬件自动连发；Windows / Linux 主机仍由远端自身处理连发，不会双份连发）。键盘默认按物理键位置转发，不自动把 Ctrl 改成 Command，PC 键盘的 Super / Win 键对应 Command；如需在控制 Mac 时使用 Linux/Windows 习惯的复制粘贴，可在 **控制中心 → 外设 → Mac 主机编辑快捷键（Ctrl → Cmd）**（`viewer.json` 的 `mac_shortcuts`，或 `UU_VIEWER_MAC_SHORTCUTS=1`）开启可选映射，仅把 `Ctrl(+Shift)+A/C/F/V/X/Z` 改写为 `Cmd`，其余 `Ctrl` 组合（如终端中断以外的控制键、`Ctrl+Alt+*`）保持原始 Control。仅接受已验证的目标平台值 1（Windows / 本项目 Linux 主机）和 4（Mac），
 未知值会报错，不猜测键码。账号连接缺少平台字段时查询目标设备；远程协助必须由连接响应提供平台。只看模式不需要此识别。
 媒体键和部分 JIS 专用键尚未映射；远程协助的 Mac 平台识别及 ISO / JIS 键盘尚未实机验收。
 

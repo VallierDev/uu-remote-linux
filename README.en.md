@@ -769,7 +769,7 @@ Desktop connections to the official Linux host use the same keyboard codes as Wi
 terminal emulator (`TERMINAL` selects one). From source: `sudo apt install libsdl2-dev`, then
 `cargo build --release --locked --features native-viewer,viewer-sdl --bin uuremote-viewer`.
 
-Key combinations use the left/right modifier state attached to each SDL key event. Focus loss releases remote keys; after focus returns, the next non-modifier key restores any still-held Shift/Ctrl/Alt/Win (Command on Mac). This is built in, with no adapter or setting required.
+Key combinations use the left/right modifier state attached to each SDL key event. Focus loss releases remote keys; after focus returns, the next non-modifier key restores any still-held Shift/Ctrl/Alt/Win (Command on Mac). When controlling an official Mac host, holding a regular key forwards OS repeat events as repeated `kbd_press` messages (macOS synthetic `CGEvent` injection does not auto-repeat; Windows/Linux hosts still handle repeat on the host side so they never double-repeat). Keys default to physical-position forwarding (`Super`/`Win` maps to `Command` on Mac) so raw terminal `Ctrl` chords stay intact; enable **Control center → Peripherals → Mac editing shortcuts (Ctrl → Cmd)** (`mac_shortcuts` in `viewer.json`, or `UU_VIEWER_MAC_SHORTCUTS=1`) to optionally map `Ctrl(+Shift)+A/C/F/V/X/Z` to `Command` while leaving other `Ctrl` and `Ctrl+Alt+*` chords unchanged. This is built in, with no adapter required.
 
 Control-center text uses actual font em sizes, with 16 px menu labels so CJK fonts remain readable. To enlarge the controls further, launch with `UU_VIEWER_UI_SCALE=1.5 uuremote-viewer ui`; menu geometry and hit targets scale together.
 

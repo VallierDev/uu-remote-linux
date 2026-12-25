@@ -67,19 +67,192 @@ impl Viewport {
 }
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 enum KeySlot { Physical(i32), Synthetic(i32) }
+/// Optional Ctrl → Command editing-chord rewriter for a Linux viewer controlling a Mac host (#162).
+/// Rewrites only pure Ctrl(+Shift) + A/C/F/V/X/Z (matching the host-side `mac_cmd` set) on the
+/// wire after physical/shortcut routing, leaving raw Control chords (e.g. Ctrl+D, Ctrl+Alt+*)
+/// and non-Mac hosts untouched.
 #[derive(Default)]
-pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, keys:BTreeMap<KeySlot,(Option<i32>,i32)>, buttons:BTreeSet<i32>, generation:u64 }
+struct MacShortcutRewriter {
+    ctrl_held: BTreeSet<i32>,
+    alt_held: BTreeSet<i32>,
+    cmd_held: BTreeSet<i32>,
+    suppressed_ctrl: BTreeSet<i32>,
+    active_edits: BTreeSet<i32>,
+    synthetic_cmd: bool,
+}
+impl MacShortcutRewriter {
+    const LCTRL: i32 = 59;
+    const RCTRL: i32 = 62;
+    const LALT: i32 = 58;
+    const RALT: i32 = 61;
+    const LCMD: i32 = 55;
+    const RCMD: i32 = 54;
+    fn is_ctrl(key: i32) -> bool { matches!(key, Self::LCTRL | Self::RCTRL) }
+    fn is_alt(key: i32) -> bool { matches!(key, Self::LALT | Self::RALT) }
+    fn is_cmd(key: i32) -> bool { matches!(key, Self::LCMD | Self::RCMD) }
+    /// Mac native keycodes for A(0), C(8), F(3), V(9), X(7), Z(6).
+    fn is_edit_key(key: i32) -> bool { matches!(key, 0 | 3 | 6 | 7 | 8 | 9) }
+    fn press(key: i32) -> Value { json!({"action":"kbd_press","key":key}) }
+    fn release(key: i32) -> Value { json!({"action":"kbd_release","key":key}) }
+    fn end_synthetic(&mut self, out: &mut Vec<Value>, restore_ctrl: bool) {
+        if self.synthetic_cmd {
+            self.synthetic_cmd = false;
+            if !self.cmd_held.contains(&Self::LCMD) {
+                out.push(Self::release(Self::LCMD));
+            }
+        }
+        let suppressed = std::mem::take(&mut self.suppressed_ctrl);
+        if restore_ctrl {
+            for ctrl in suppressed {
+                if self.ctrl_held.contains(&ctrl) {
+                    out.push(Self::press(ctrl));
+                }
+            }
+        }
+    }
+    fn reset(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.end_synthetic(&mut out, false);
+        self.ctrl_held.clear();
+        self.alt_held.clear();
+        self.cmd_held.clear();
+        self.active_edits.clear();
+        out
+    }
+    fn apply(&mut self, enabled: bool, events: Vec<Value>) -> Vec<Value> {
+        let mut out = Vec::with_capacity(events.len());
+        if !enabled {
+            if self.synthetic_cmd || !self.suppressed_ctrl.is_empty() || !self.active_edits.is_empty() {
+                self.end_synthetic(&mut out, true);
+                self.active_edits.clear();
+            }
+        }
+        for event in events {
+            let action = event.get("action").and_then(Value::as_str);
+            let key = event.get("key").and_then(Value::as_i64).map(|k| k as i32);
+            match (action, key) {
+                (Some("kbd_press"), Some(k)) => {
+                    if Self::is_ctrl(k) {
+                        self.ctrl_held.insert(k);
+                        if enabled && self.synthetic_cmd {
+                            self.suppressed_ctrl.insert(k);
+                        } else {
+                            out.push(event);
+                        }
+                    } else if Self::is_alt(k) {
+                        self.alt_held.insert(k);
+                        if self.synthetic_cmd {
+                            self.end_synthetic(&mut out, true);
+                        }
+                        out.push(event);
+                    } else if Self::is_cmd(k) {
+                        self.cmd_held.insert(k);
+                        if self.synthetic_cmd {
+                            self.synthetic_cmd = false;
+                            let suppressed = std::mem::take(&mut self.suppressed_ctrl);
+                            for ctrl in suppressed {
+                                if self.ctrl_held.contains(&ctrl) { out.push(Self::press(ctrl)); }
+                            }
+                            if k != Self::LCMD {
+                                out.push(Self::release(Self::LCMD));
+                                out.push(event);
+                            }
+                        } else {
+                            out.push(event);
+                        }
+                    } else if enabled && Self::is_edit_key(k)
+                        && !self.ctrl_held.is_empty() && self.alt_held.is_empty() && self.cmd_held.is_empty()
+                    {
+                        if !self.synthetic_cmd {
+                            for &ctrl in &self.ctrl_held {
+                                if self.suppressed_ctrl.insert(ctrl) {
+                                    out.push(Self::release(ctrl));
+                                }
+                            }
+                            out.push(Self::press(Self::LCMD));
+                            self.synthetic_cmd = true;
+                        }
+                        self.active_edits.insert(k);
+                        out.push(event);
+                    } else {
+                        if self.synthetic_cmd && !self.active_edits.contains(&k) {
+                            self.end_synthetic(&mut out, true);
+                        }
+                        out.push(event);
+                    }
+                }
+                (Some("kbd_release"), Some(k)) => {
+                    if Self::is_ctrl(k) {
+                        self.ctrl_held.remove(&k);
+                        let was_suppressed = self.suppressed_ctrl.remove(&k);
+                        if !was_suppressed {
+                            out.push(event);
+                        }
+                        if self.ctrl_held.is_empty() && self.synthetic_cmd {
+                            self.end_synthetic(&mut out, false);
+                        }
+                    } else if Self::is_alt(k) {
+                        self.alt_held.remove(&k);
+                        out.push(event);
+                    } else if Self::is_cmd(k) {
+                        self.cmd_held.remove(&k);
+                        out.push(event);
+                    } else if self.active_edits.remove(&k) {
+                        out.push(event);
+                        if self.active_edits.is_empty() && self.synthetic_cmd {
+                            self.end_synthetic(&mut out, true);
+                        }
+                    } else {
+                        out.push(event);
+                    }
+                }
+                _ => out.push(event),
+            }
+        }
+        out
+    }
+}
+#[derive(Default)]
+pub struct Input { view_only:bool, mac:bool, follow_natural_scroll:bool, mac_shortcuts:bool, mac_rewriter:MacShortcutRewriter, keys:BTreeMap<KeySlot,(Option<i32>,i32)>, buttons:BTreeSet<i32>, generation:u64 }
 pub fn view_only(argument:Option<&str>,environment:Option<&str>)->Result<bool,String> {
     match argument {None=>Ok(environment==Some("1")),Some("--view-only")=>Ok(true),_=>Err("Expected --view-only".into())}
+}
+pub fn mac_shortcuts_env()->Option<bool> {
+    match std::env::var("UU_VIEWER_MAC_SHORTCUTS").ok().as_deref() {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    }
 }
 impl Input {
     pub fn new(view_only:bool)->Self {Self{view_only,..Default::default()}}
     pub fn set_mac(&mut self,mac:bool){self.mac=mac;}
     pub fn set_follow_natural_scroll(&mut self,follow:bool){self.follow_natural_scroll=follow;}
+    pub fn set_mac_shortcuts(&mut self,enabled:bool)->Vec<Value>{
+        self.mac_shortcuts=enabled;
+        if !enabled { self.mac_rewriter.apply(false, Vec::new()) } else { Vec::new() }
+    }
+    pub fn mac_shortcuts(&self)->bool {self.mac_shortcuts}
+    pub fn rewrite_mac_shortcuts(&mut self,events:Vec<Value>)->Vec<Value>{
+        let enabled=self.mac && self.mac_shortcuts && !self.view_only;
+        self.mac_rewriter.apply(enabled,events)
+    }
     pub fn enabled(&self)->bool {!self.view_only}
     pub fn set_view_only(&mut self,view_only:bool){self.view_only=view_only;}
     pub fn can_encode(&self,scan:i32)->bool {
         if self.mac{mac_keycode(scan).is_some()}else{windows_vk(scan).is_some()}
+    }
+    /// Official Mac hosts inject keys with CGEventPost and do not auto-repeat held keys;
+    /// official Mac viewers re-send `kbd_press` on OS key repeats (`ControlEventManager+Keyboard.swift`,
+    /// `repairRepeatedNormalKeyDownIfNeeded` skips release when `isRepeat == true`, then
+    /// `handleNormalKeyEvent` sends `kbd_press`). Only emit repeats for held non-modifier keys
+    /// on Mac targets so Windows/Linux hosts that generate their own repeat do not double-repeat.
+    pub fn key_repeat(&mut self,phys_scan:i32)->Option<Value> {
+        if self.view_only || !self.mac {return None}
+        match self.keys.get(&KeySlot::Physical(phys_scan)) {
+            Some(&(None,vk))=>Some(json!({"action":"kbd_press","key":vk})),
+            _=>None,
+        }
     }
     pub fn key(&mut self,scan:i32,down:bool)->Option<Value> {
         let eff_mod=(224..=231).contains(&scan).then_some(scan);
@@ -227,8 +400,11 @@ impl Input {
     pub fn pointer_held(&self)->bool {!self.buttons.is_empty()}
     pub fn release_all(&mut self)->Vec<Value> {
         self.generation=self.generation.wrapping_add(1);
-        let mut out=Vec::new();
-        for key in std::mem::take(&mut self.keys).into_values().map(|(_,vk)|vk).collect::<BTreeSet<_>>() {out.push(json!({"action":"kbd_release","key":key}));}
+        let mut out=self.mac_rewriter.reset();
+        let mut released:BTreeSet<i32>=out.iter().filter_map(|v|v.get("key").and_then(Value::as_i64).map(|k|k as i32)).collect();
+        for key in std::mem::take(&mut self.keys).into_values().map(|(_,vk)|vk).collect::<BTreeSet<_>>() {
+            if released.insert(key) { out.push(json!({"action":"kbd_release","key":key})); }
+        }
         for button in std::mem::take(&mut self.buttons) {out.push(json!({"action":"mouse_release","button":button}));}
         out
     }
@@ -370,5 +546,101 @@ assert!(i.release_all().is_empty());
         assert_eq!(abs(960.)["abs_x"],0.5);
         assert_eq!(abs(1824.)["abs_x"],1.0);
         assert_eq!(abs(0.)["abs_x"],0.0); // padding is clamped to the screen edge
+    }
+    #[test] fn mac_repeat_resends_only_held_non_modifier_keys_on_mac_targets(){
+        let mut input=Input::default();
+        // Non-Mac hosts repeat on the host side; never re-send kbd_press.
+        assert_eq!(input.key(4,true).unwrap(),json!({"action":"kbd_press","key":65}));
+        assert!(input.key_repeat(4).is_none());
+        input.release_all();
+        // Mac target: held normal keys re-send kbd_press on repeat, modifiers and unheld keys do not.
+        input.set_mac(true);
+        assert!(input.key_repeat(4).is_none());
+        assert_eq!(input.key(4,true).unwrap(),json!({"action":"kbd_press","key":0}));
+        assert_eq!(input.key_repeat(4).unwrap(),json!({"action":"kbd_press","key":0}));
+        assert_eq!(input.key(42,true).unwrap(),json!({"action":"kbd_press","key":51})); // Backspace
+        assert_eq!(input.key_repeat(42).unwrap(),json!({"action":"kbd_press","key":51}));
+        assert_eq!(input.key(225,true).unwrap(),json!({"action":"kbd_press","key":56})); // LShift
+        assert!(input.key_repeat(225).is_none());
+        assert_eq!(input.key(4,false).unwrap(),json!({"action":"kbd_release","key":0}));
+        assert!(input.key_repeat(4).is_none());
+        // View-only blocks repeats.
+        input.set_view_only(true);
+        assert!(input.key_repeat(42).is_none());
+    }
+    #[test] fn mac_editing_shortcuts_rewrite_ctrl_chords_cleanly_in_both_release_orders(){
+        let mut input=Input::default();
+        input.set_mac(true);
+        input.set_mac_shortcuts(true);
+        let key=|i:&mut Input, scan:i32, down:bool| {
+            let evs:Vec<Value>=i.key(scan,down).into_iter().collect();
+            i.rewrite_mac_shortcuts(evs)
+        };
+        let repeat=|i:&mut Input, scan:i32| {
+            let evs:Vec<Value>=i.key_repeat(scan).into_iter().collect();
+            i.rewrite_mac_shortcuts(evs)
+        };
+        // 1. Ctrl+C, release C then release Ctrl (and repeat C in between).
+        let p_ctrl=key(&mut input, 224, true);
+        assert_eq!(p_ctrl, vec![json!({"action":"kbd_press","key":59})]);
+        let p_c=key(&mut input, 6, true);
+        assert_eq!(p_c, vec![
+            json!({"action":"kbd_release","key":59}),
+            json!({"action":"kbd_press","key":55}),
+            json!({"action":"kbd_press","key":8}),
+        ]);
+        let rep_c=repeat(&mut input, 6);
+        assert_eq!(rep_c, vec![json!({"action":"kbd_press","key":8})]);
+        let r_c=key(&mut input, 6, false);
+        assert_eq!(r_c, vec![
+            json!({"action":"kbd_release","key":8}),
+            json!({"action":"kbd_release","key":55}),
+            json!({"action":"kbd_press","key":59}),
+        ]);
+        let r_ctrl=key(&mut input, 224, false);
+        assert_eq!(r_ctrl, vec![json!({"action":"kbd_release","key":59})]);
+
+        // 2. Ctrl+V, release Ctrl first then V (no duplicate Ctrl release, no stuck Command).
+        let _=key(&mut input, 228, true); // RCtrl (62)
+        let p_v=key(&mut input, 25, true);
+        assert_eq!(p_v, vec![
+            json!({"action":"kbd_release","key":62}),
+            json!({"action":"kbd_press","key":55}),
+            json!({"action":"kbd_press","key":9}),
+        ]);
+        let r_rctrl=key(&mut input, 228, false);
+        assert_eq!(r_rctrl, vec![json!({"action":"kbd_release","key":55})]);
+        let r_v=key(&mut input, 25, false);
+        assert_eq!(r_v, vec![json!({"action":"kbd_release","key":9})]);
+
+        // 3. Ctrl+Shift+Z becomes Cmd+Shift+Z; Ctrl+Alt+C stays raw Control+Alt+C.
+        let mut seq=Vec::new();
+        seq.extend(input.key(224,true));
+        seq.extend(input.key(225,true)); // LShift (56)
+        seq.extend(input.key(29,true));  // Z (6)
+        assert_eq!(input.rewrite_mac_shortcuts(seq), vec![
+            json!({"action":"kbd_press","key":59}),
+            json!({"action":"kbd_press","key":56}),
+            json!({"action":"kbd_release","key":59}),
+            json!({"action":"kbd_press","key":55}),
+            json!({"action":"kbd_press","key":6}),
+        ]);
+        // Focus loss releases synthetic Command cleanly without leaving stuck keys.
+        let released=input.release_all();
+        assert!(released.contains(&json!({"action":"kbd_release","key":55})));
+        assert!(released.contains(&json!({"action":"kbd_release","key":6})));
+        assert!(released.contains(&json!({"action":"kbd_release","key":56})));
+
+        let mut alt_seq=Vec::new();
+        alt_seq.extend(input.key(224,true));
+        alt_seq.extend(input.key(226,true)); // LAlt (58)
+        alt_seq.extend(input.key(6,true));   // C (8)
+        let alt_out=input.rewrite_mac_shortcuts(alt_seq);
+        assert_eq!(alt_out, vec![
+            json!({"action":"kbd_press","key":59}),
+            json!({"action":"kbd_press","key":58}),
+            json!({"action":"kbd_press","key":8}),
+        ]);
+        input.release_all();
     }
 }
