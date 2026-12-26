@@ -168,6 +168,53 @@ static void verify_supported_security_controls(void) {
     g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
 }
 
+static GtkWidget *button_with_label(GtkWidget *w, const char *label_text) {
+    if (GTK_IS_BUTTON(w) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(w)), label_text)) return w;
+    if (!GTK_IS_CONTAINER(w)) return NULL;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(w));
+    GtkWidget *found = NULL;
+    for (GList *c = children; c && !found; c = c->next) found = button_with_label(c->data, label_text);
+    g_list_free(children);
+    return found;
+}
+
+static void verify_shortcut_recorder_tab_switch(GtkWidget *keys) {
+    const char *rec_idle = L("● 按键录入", "● Record key");
+    char scmd[200];
+    while (uu_shortcuts_ui_take_command(scmd, sizeof scmd)) {}
+
+    gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), "keys");
+    GtkWidget *rec_btn = button_with_label(keys, rec_idle);
+    g_assert_nonnull(rec_btn);
+    GtkStyleContext *rec_ctx = gtk_widget_get_style_context(rec_btn);
+    g_assert_false(gtk_style_context_has_class(rec_ctx, "recording"));
+
+    // Recording on the Keyboard tab captures the pressed shortcut and resets button state.
+    gtk_button_clicked(GTK_BUTTON(rec_btn));
+    g_assert_true(gtk_style_context_has_class(rec_ctx, "recording"));
+    GdkEventKey key_ev;
+    memset(&key_ev, 0, sizeof key_ev);
+    key_ev.type = GDK_KEY_PRESS;
+    key_ev.window = gtk_widget_get_window(settings_window);
+    key_ev.keyval = GDK_KEY_Up;
+    key_ev.hardware_keycode = 111; // Linux evdev KEY_UP (103) + 8
+    g_assert_true(settings_key(settings_window, &key_ev, NULL));
+    g_assert_false(gtk_style_context_has_class(rec_ctx, "recording"));
+    g_assert_true(uu_shortcuts_ui_take_command(scmd, sizeof scmd));
+    g_assert_true(g_str_has_prefix(scmd, "record\tlocal\t111\t0\t"));
+    g_assert_false(uu_shortcuts_ui_take_command(scmd, sizeof scmd));
+
+    // Switching away from the Keyboard tab cancels active recording so keys on other pages
+    // are neither swallowed nor written into the hidden shortcut list.
+    gtk_button_clicked(GTK_BUTTON(rec_btn));
+    g_assert_true(gtk_style_context_has_class(rec_ctx, "recording"));
+    gtk_stack_set_visible_child_name(GTK_STACK(settings_tabs), "general");
+    g_assert_false(gtk_style_context_has_class(rec_ctx, "recording"));
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(rec_btn)), ==, rec_idle);
+    g_assert_false(settings_key(settings_window, &key_ev, NULL));
+    g_assert_false(uu_shortcuts_ui_take_command(scmd, sizeof scmd));
+}
+
 static void verify_proxy_control(void) {
     GtkWidget *network = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "network");
     GtkWidget *proxy = named_control(network, GTK_TYPE_COMBO_BOX, L("代理设置", "Proxy"));
@@ -270,6 +317,14 @@ static void verify_local_cards(void) {
     g_assert_false(uu_viewer_ui_take_command(command, sizeof command));
     verify_supported_security_controls();
     verify_proxy_control();
+    GtkWidget *keys = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "keys");
+    g_assert_nonnull(keys);
+    char scmd[200];
+    while (uu_shortcuts_ui_take_command(scmd, sizeof scmd)) {}
+    uu_shortcuts_request_refresh();
+    g_assert_true(uu_shortcuts_ui_take_command(scmd, sizeof scmd));
+    g_assert_cmpstr(scmd, ==, "refresh");
+    verify_shortcut_recorder_tab_switch(keys);
     GtkWidget *general = gtk_stack_get_child_by_name(GTK_STACK(settings_tabs), "general");
     GtkWidget *language = named_control(general, GTK_TYPE_COMBO_BOX, L("语言", "Language"));
     g_assert_nonnull(language);

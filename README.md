@@ -693,7 +693,7 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   `~/.config/uuremote/config.json`（可用 `UU_CONFIG` 另指定），因此**不能用同一身份连接本机上的主机**；控制其他设备不受影响。
 - `uuremote-viewer ui`：启动窗口，列出账号下的设备，可进入桌面、只看模式、文件传输、终端、端口映射、重启/关机、远程协助。
   「全部设备」和「远程协助」中的本机卡片可打开正在运行的主机窗口。被控服务停用时，点「前往设置」可在「安全」里主动启用。
-  「设置 → 安全」也可打开主机窗口，在那里管理是否允许协助、验证方式和验证码。设置中的键盘页列出 SDL 远控窗口的现有快捷键。
+  「设置 → 安全」也可打开主机窗口，在那里管理是否允许协助、验证方式和验证码。设置中的「键盘」页可配置键盘处理模式、可视化录入黑白名单快捷键并应用预设模板，同时列出 SDL 远控窗口的固定快捷键。
 - 「设置 → 网络」默认直连，也可选择使用代理环境变量。此选项保存在配置文件旁的 `viewer-proxy`，应用于控制端的新连接和扫码登录。
   控制端的命令行与启动窗口都会在启动时读取同一目录的 `env.conf`。实际环境或 `env.conf` 中的 `UU_USE_PROXY` 优先，设置页此时只显示生效的选项。
 - 命令行：`connect DEVICE false - echo legacy [--view-only]`（桌面）、`files DEVICE ls|get|put …`、`terminal DEVICE [SESSION]`、
@@ -712,7 +712,7 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   **布局**：字符按 **US QWERTY** 物理键位映射（非美式布局的符号/字母可能对不上）。
   **Windows 数字 PIN**：输满位数后系统常会自动提交，一般不必再发 `{Enter}`；若只想填入、不登录，用 `--omit-last N` 省略最后 N 个字符。
   日志与 `--dry-run` 输出只含长度/事件数，不含明文。复用会话时，发送约 1 秒后会保存一帧 PNG（默认写在 `$XDG_RUNTIME_DIR/uu-viewer-type/`，权限 0600），路径打在日志并打印 `snapshot=…`。
-- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 在「本地优先 / 远端优先」之间切换键盘处理模式（控制中心 → 外设 → 键盘里也可设置）。`viewer.json` 可为两种模式配置快捷键例外（重开远控窗口生效）：
+- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 在「本地优先 / 远端优先」之间切换键盘处理模式（控制中心 → 外设 → 键盘里也可设置）。可在启动窗口「设置 → 键盘」、远控窗口「控制中心 → 外设 → 配置快捷键黑/白名单…」（或命令行 `uuremote-viewer shortcuts-ui`）中可视化按键录入、手动增删或应用预设模板（如 **Omarchy 远控 Mac 推荐** 黑名单与 **常用远端切窗 / Mac 常用 Cmd** 白名单），保存后对已打开的远控窗口即时生效（配置保存在 `viewer.json`）：
   - **远端优先**（`"grab_keys": true`）：默认抓取键盘并通过 `zwp_keyboard_shortcuts_inhibit_manager_v1` 抑制合成器全局快捷键，把系统快捷键发送到被控端（例如本机 Super+Tab → Mac 的 Cmd+Tab）；黑名单 `"local_shortcuts": ["Super+F", "Super+L"]` 里的快捷键留在本机执行，不发送到被控端。
   - **本地优先**（`"grab_keys": false`）：默认把官方 Linux 固定系统快捷键（Meta/Super 组合、Alt+Tab、Alt+Shift+Tab、Alt+Esc、Alt+F4、Ctrl+Esc、Ctrl+Shift+Esc、PrintScreen）以及 Hyprland 下从 `hyprctl binds` 读取的本地绑定留在本机；白名单 `"remote_shortcuts": ["Super+Tab"]` 里的快捷键改为捕获并发送到被控端。白名单为空时不抓取键盘。
   - 快捷键写法为 `修饰键+按键`，修饰键支持 `Ctrl`/`Alt`/`Shift`/`Super`（`Meta`/`Cmd`/`Win` 同义），按键支持字母、数字、`F1`–`F24`、`Tab`/`Return`/`Escape`/`Space`/方向键等。`Ctrl+Alt+F/M/G/K` 等查看器自身快捷键始终本地处理，不参与列表。命中本地快捷键时通过 Wayland 虚拟键盘（`zwp_virtual_keyboard_v1`）回放，需要合成器支持（Hyprland 已验证）。列表分别只作用于对应模式。

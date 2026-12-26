@@ -22,7 +22,7 @@ printf '[Settings]\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=fa
 for ui in HOST VIEWER TOOLS; do
     # pkg-config output is intentionally split into compiler arguments.
     cc -std=gnu11 -Wall -Wextra -Werror -Wno-deprecated-declarations \
-        -D"UI_$ui" tests/gtk_ui_smoke.c c_engine/ui_theme.c \
+        -D"UI_$ui" tests/gtk_ui_smoke.c c_engine/ui_theme.c c_engine/viewer_shortcuts.c \
         $(pkg-config --cflags --libs gtk+-3.0) -ldl -lpthread -o "$work/$ui"
     for lang in en zh; do
         for theme in light dark system; do

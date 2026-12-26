@@ -168,7 +168,7 @@ pub fn stats_layer(font: Option<&FontVec>, lines: &[String], scale: f32) -> Laye
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Command {
     Quality(u64), Fps(u32), Chroma(u32), FollowRemote(bool), FollowLocalResize, OneToOne(bool), Volume(u8),
-    AutoLock(bool), HostMute(bool), GrabKeys(bool), MacShortcuts(bool), FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
+    AutoLock(bool), HostMute(bool), GrabKeys(bool), MacShortcuts(bool), ShortcutSettings, FollowNaturalScroll(bool), Files, Watch(bool), Stats(bool), HideTab(bool), Fullscreen, Disconnect,
 }
 /// What the menu shows as selected. The host does not report remote settings back; quality, frame
 /// rate and color are saved and sent again when the next session's CONTROL is ready.
@@ -208,7 +208,7 @@ fn options(cat: usize, st: &State) -> Vec<Opt> {
                   Radio(s("本地优先（保留本机系统快捷键）", "Local first (keep local shortcuts)"), !st.grab_keys, Command::GrabKeys(false)),
                   Radio(s("远端优先（发送系统快捷键）", "Remote first (send system shortcuts)"), st.grab_keys, Command::GrabKeys(true)),
                   Check(s("Mac 主机编辑快捷键（Ctrl → Cmd）", "Mac editing shortcuts (Ctrl → Cmd)"), st.mac_shortcuts, Command::MacShortcuts(!st.mac_shortcuts), ""),
-                  Header(s("黑名单/白名单见 viewer.json", "Exception lists in viewer.json")),
+                  Action(s("配置快捷键黑/白名单…", "Configure shortcut lists…"), Command::ShortcutSettings, ""),
                   Header(s("鼠标与触摸板", "Mouse and touchpad")), Check(s("跟随本机自然滚动", "Follow local natural scrolling"), st.follow_natural_scroll, Command::FollowNaturalScroll(!st.follow_natural_scroll), "")],
         6 => vec![Action(s("文件传输", "File transfer"), Command::Files, "Ctrl+Alt+F"), Check(s("观看模式", "Watch mode"), st.watch, Command::Watch(!st.watch), "")],
         7 => vec![Check(s("显示网络状态", "Show network status"), st.stats, Command::Stats(!st.stats), "Ctrl+Alt+G"),
@@ -377,23 +377,20 @@ pub fn option_command(st: &State, cat: usize, index: usize) -> Option<Command> {
 pub fn category_command(cat: usize) -> Option<Command> { match cat { 8 => Some(Command::Fullscreen), 9 => Some(Command::Disconnect), _ => None } }
 pub fn slider_value(x: f32, a: f32, len: f32) -> u8 { (((x - a) / len).clamp(0., 1.) * 100.).round() as u8 }
 
+pub fn read_prefs_raw() -> Option<String> {
+    std::fs::read_to_string(prefs_path()).ok()
+}
 /// Viewer preferences that outlive a session (`viewer.json` next to config.json).
 pub fn load_prefs(st: &mut State) {
-    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return };
+    let Some(text) = read_prefs_raw() else { return };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
     apply_prefs(st, &v);
 }
-pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
-    if let Some(b) = v["stats"].as_bool() { st.stats = b; }
-    if let Some(b) = v["hide_tab_fullscreen"].as_bool() { st.hide_tab = b; }
-    if let Some(b) = v["one_to_one"].as_bool() { st.one_to_one = b; }
-    if let Some(b) = v["follow_natural_scroll"].as_bool() { st.follow_natural_scroll = b; }
-    if let Some(n) = v["volume"].as_u64() { st.volume = n.min(100) as u8; }
-    if let Some(q) = v["quality"].as_u64().filter(|q| (2..=5).contains(q)) { st.quality = q; }
-    if let Some(f) = v["fps"].as_u64().filter(|f| [30, 60, 90, 144].contains(f)) { st.fps = f as u32; }
-    if let Some(c) = v["chroma"].as_u64().filter(|c| [1, 3].contains(c)) { st.chroma = c as u32; }
+pub fn apply_shortcut_prefs(st: &mut State, v: &serde_json::Value) -> bool {
+    let prev_grab = st.grab_keys;
+    let prev_local = st.local_shortcuts.clone();
+    let prev_remote = st.remote_shortcuts.clone();
     if let Some(b) = v["grab_keys"].as_bool() { st.grab_keys = b; }
-    if let Some(b) = v["mac_shortcuts"].as_bool() { st.mac_shortcuts = b; }
     let mut invalid = 0;
     if !v["local_shortcuts"].is_null() {
         let (list, bad) = shortcuts::parse_shortcut_list(&v["local_shortcuts"]);
@@ -404,6 +401,19 @@ pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
         st.remote_shortcuts = list; invalid += bad;
     }
     if invalid > 0 { log::warn!("Ignored invalid shortcut entries in viewer preferences: invalid={invalid}"); }
+    st.grab_keys != prev_grab || st.local_shortcuts != prev_local || st.remote_shortcuts != prev_remote
+}
+pub fn apply_prefs(st: &mut State, v: &serde_json::Value) {
+    if let Some(b) = v["stats"].as_bool() { st.stats = b; }
+    if let Some(b) = v["hide_tab_fullscreen"].as_bool() { st.hide_tab = b; }
+    if let Some(b) = v["one_to_one"].as_bool() { st.one_to_one = b; }
+    if let Some(b) = v["follow_natural_scroll"].as_bool() { st.follow_natural_scroll = b; }
+    if let Some(b) = v["mac_shortcuts"].as_bool() { st.mac_shortcuts = b; }
+    if let Some(n) = v["volume"].as_u64() { st.volume = n.min(100) as u8; }
+    if let Some(q) = v["quality"].as_u64().filter(|q| (2..=5).contains(q)) { st.quality = q; }
+    if let Some(f) = v["fps"].as_u64().filter(|f| [30, 60, 90, 144].contains(f)) { st.fps = f as u32; }
+    if let Some(c) = v["chroma"].as_u64().filter(|c| [1, 3].contains(c)) { st.chroma = c as u32; }
+    let _ = apply_shortcut_prefs(st, v);
 }
 pub fn prefs_json(st: &State) -> serde_json::Value {
     serde_json::json!({"stats": st.stats, "hide_tab_fullscreen": st.hide_tab, "one_to_one": st.one_to_one, "volume": st.volume,
@@ -413,8 +423,15 @@ pub fn prefs_json(st: &State) -> serde_json::Value {
 }
 pub fn save_prefs(st: &State) {
     let path = prefs_path();
-    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = std::fs::write(path, prefs_json(st).to_string());
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| match v { serde_json::Value::Object(m) => Some(m), _ => None })
+        .unwrap_or_default();
+    if let serde_json::Value::Object(fresh) = prefs_json(st) {
+        for (k, v) in fresh { obj.insert(k, v); }
+    }
+    let _ = crate::viewer::shortcut_prefs::write_json_atomic(&path, &serde_json::Value::Object(obj));
 }
 fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_else(|| "viewer.json".into(), |d| d.join("viewer.json")) }
 
@@ -518,6 +535,7 @@ fn prefs_path() -> std::path::PathBuf { crate::config::path().parent().map_or_el
         assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
         assert_eq!(option_command(&st,5,2),Some(Command::GrabKeys(true)));
         assert_eq!(option_command(&st,5,3),Some(Command::MacShortcuts(true)));
+        assert_eq!(option_command(&st,5,4),Some(Command::ShortcutSettings));
         st.grab_keys=true;
         st.mac_shortcuts=true;
         assert_eq!(option_command(&st,5,1),Some(Command::GrabKeys(false)));
