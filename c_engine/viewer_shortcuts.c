@@ -33,6 +33,7 @@ static char *cached_local;
 static char *cached_remote;
 
 static GtkWindow *owner_window;
+static GtkWidget *shortcuts_root;
 static GtkWidget *mode_combo;
 static gulong mode_handler;
 static GtkWidget *feedback_label;
@@ -61,7 +62,8 @@ static GdkSeat *grabbed_seat;
 // Standalone window state (`uuremote-viewer shortcuts-ui`)
 static GtkWidget *standalone_win;
 static atomic_int standalone_closed;
-static int standalone_started, standalone_init;
+static atomic_int standalone_init;
+static int standalone_started;
 static pthread_mutex_t standalone_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t standalone_cond = PTHREAD_COND_INITIALIZER;
 
@@ -250,6 +252,10 @@ static guint unshifted_keyval(GdkEventKey *e) {
 
 gboolean uu_shortcuts_handle_key_press(GdkEventKey *e) {
     if (rec_target == REC_NONE) return FALSE;
+    if (!shortcuts_root || !gtk_widget_get_mapped(shortcuts_root)) {
+        uu_shortcuts_cancel_recording();
+        return FALSE;
+    }
     GdkDisplay *display = e->window ? gdk_window_get_display(e->window) : gdk_display_get_default();
     GdkModifierType state = e->state;
     if (display) gdk_keymap_add_virtual_modifiers(gdk_keymap_get_for_display(display), &state);
@@ -292,6 +298,10 @@ gboolean uu_shortcuts_handle_key_press(GdkEventKey *e) {
 
 gboolean uu_shortcuts_handle_key_release(GdkEventKey *e) {
     if (rec_target == REC_NONE) return FALSE;
+    if (!shortcuts_root || !gtk_widget_get_mapped(shortcuts_root)) {
+        uu_shortcuts_cancel_recording();
+        return FALSE;
+    }
     GdkDisplay *display = e->window ? gdk_window_get_display(e->window) : gdk_display_get_default();
     GdkModifierType state = e->state;
     if (display) gdk_keymap_add_virtual_modifiers(gdk_keymap_get_for_display(display), &state);
@@ -556,9 +566,22 @@ static gboolean on_owner_focus_out(GtkWidget *w, GdkEventFocus *e, gpointer d) {
     uu_shortcuts_cancel_recording();
     return FALSE;
 }
-static void on_owner_unmap(GtkWidget *w, gpointer d) {
+static void on_widget_unmap(GtkWidget *w, gpointer d) {
     (void)w; (void)d;
     uu_shortcuts_cancel_recording();
+}
+static void on_shortcuts_destroy(GtkWidget *w, gpointer d) {
+    (void)d;
+    uu_shortcuts_cancel_recording();
+    if (feedback_timer) { g_source_remove(feedback_timer); feedback_timer = 0; }
+    if (shortcuts_root == w) {
+        shortcuts_root = NULL;
+        widgets_ready = 0;
+        mode_combo = NULL;
+        feedback_label = NULL;
+        memset(&sec_local, 0, sizeof sec_local);
+        memset(&sec_remote, 0, sizeof sec_remote);
+    }
 }
 
 GtkWidget *uu_shortcuts_settings_widget(GtkWindow *owner) {
@@ -570,10 +593,14 @@ GtkWidget *uu_shortcuts_settings_widget(GtkWindow *owner) {
     if (owner) {
         g_signal_connect(owner, "key-release-event", G_CALLBACK(on_owner_key_release), NULL);
         g_signal_connect(owner, "focus-out-event", G_CALLBACK(on_owner_focus_out), NULL);
-        g_signal_connect(owner, "unmap", G_CALLBACK(on_owner_unmap), NULL);
+        g_signal_connect(owner, "unmap", G_CALLBACK(on_widget_unmap), NULL);
     }
 
     GtkWidget *box = mk_vbox(14);
+    shortcuts_root = box;
+    g_signal_connect(box, "unmap", G_CALLBACK(on_widget_unmap), NULL);
+    g_signal_connect(box, "hide", G_CALLBACK(on_widget_unmap), NULL);
+    g_signal_connect(box, "destroy", G_CALLBACK(on_shortcuts_destroy), NULL);
 
     // Card 1: default keyboard priority mode
     GtkWidget *mode_card = mk_vbox(8);
@@ -665,6 +692,7 @@ static gboolean on_standalone_key_press(GtkWidget *w, GdkEventKey *e, gpointer d
 static void on_standalone_destroy(GtkWidget *w, gpointer d) {
     (void)w; (void)d;
     uu_shortcuts_cancel_recording();
+    standalone_win = NULL;
     atomic_store(&standalone_closed, 1);
     gtk_main_quit();
 }
@@ -699,7 +727,7 @@ static void *standalone_thread(void *arg) {
         apply_cached_state();
     }
     pthread_mutex_lock(&standalone_lock);
-    standalone_init = ok ? 1 : -1;
+    atomic_store(&standalone_init, ok ? 1 : -1);
     pthread_cond_signal(&standalone_cond);
     pthread_mutex_unlock(&standalone_lock);
     if (ok) gtk_main();
@@ -708,15 +736,15 @@ static void *standalone_thread(void *arg) {
 }
 
 int uu_shortcuts_window_start(void) {
-    if (standalone_started) return standalone_init == 1 ? 0 : -1;
+    if (standalone_started) return atomic_load(&standalone_init) == 1 ? 0 : -1;
     standalone_started = 1;
     atomic_store(&standalone_closed, 0);
     pthread_t t;
     if (pthread_create(&t, NULL, standalone_thread, NULL) != 0) return -1;
     pthread_detach(t);
     pthread_mutex_lock(&standalone_lock);
-    while (!standalone_init) pthread_cond_wait(&standalone_cond, &standalone_lock);
-    int res = standalone_init;
+    while (!atomic_load(&standalone_init)) pthread_cond_wait(&standalone_cond, &standalone_lock);
+    int res = atomic_load(&standalone_init);
     pthread_mutex_unlock(&standalone_lock);
     return res == 1 ? 0 : -1;
 }
@@ -729,7 +757,7 @@ static gboolean present_standalone_idle(gpointer d) {
 }
 
 void uu_shortcuts_window_present(void) {
-    if (standalone_started && standalone_init == 1 && !atomic_load(&standalone_closed))
+    if (standalone_started && atomic_load(&standalone_init) == 1 && !atomic_load(&standalone_closed))
         g_idle_add(present_standalone_idle, NULL);
 }
 

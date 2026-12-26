@@ -216,13 +216,128 @@ impl Controller {
     }
 }
 
+pub const IPC_ENV: &str = "UU_VIEWER_COMMANDS";
+
+#[cfg(any(test, feature = "viewer-sdl"))]
+pub struct StandaloneChild {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(any(test, feature = "viewer-sdl"))]
+impl StandaloneChild {
+    pub fn spawn_command(mut cmd: std::process::Command) -> std::io::Result<Self> {
+        let mut child = cmd
+            .env(IPC_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        if let Some(ref pipe) = stdin {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        Ok(Self { child, stdin })
+    }
+
+    #[cfg(feature = "viewer-sdl")]
+    pub fn spawn_self() -> std::io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("shortcuts-ui");
+        Self::spawn_command(cmd)
+    }
+
+    pub fn reap_if_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Requests an already-running `shortcuts-ui` child to raise its window over a non-blocking
+    /// stdin pipe. Safe even before the child finishes `exec` or GTK initialization.
+    pub fn try_present(&mut self) -> bool {
+        if self.reap_if_exited() {
+            return false;
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        use std::io::Write;
+        match stdin.write(b"present\n") {
+            Ok(_) => true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                true
+            }
+            Err(_) => {
+                self.stdin = None;
+                let _ = self.child.try_wait();
+                false
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "viewer-sdl"))]
+impl Drop for StandaloneChild {
+    fn drop(&mut self) {
+        self.stdin = None;
+        let _ = self.child.try_wait();
+    }
+}
+
+#[cfg(feature = "viewer-sdl")]
+pub fn present_or_spawn(slot: &mut Option<StandaloneChild>) {
+    if slot.as_mut().is_some_and(StandaloneChild::try_present) {
+        return;
+    }
+    *slot = None;
+    match StandaloneChild::spawn_self() {
+        Ok(child) => *slot = Some(child),
+        Err(e) => log::warn!("Cannot open shortcut settings window: {e}"),
+    }
+}
+
 pub async fn run_standalone() -> Result<(), String> {
+    // Register SIGUSR1 before GTK initialization so external signals during startup never trigger
+    // the default termination disposition.
+    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+    let mut present_rx = (std::env::var(IPC_ENV).as_deref() == Ok("1")).then(|| {
+        let (present_tx, present_rx) = tokio::sync::mpsc::channel::<()>(4);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut input = std::io::stdin().lock();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while input.read(&mut byte).ok() == Some(1) {
+                if byte[0] == b'\n' {
+                    if line.as_slice() == b"present" {
+                        let _ = present_tx.try_send(());
+                    }
+                    line.clear();
+                } else if line.len() < 32 {
+                    line.push(byte[0]);
+                } else {
+                    while byte[0] != b'\n' && input.read(&mut byte).ok() == Some(1) {}
+                    line.clear();
+                }
+            }
+        });
+        present_rx
+    });
     let mut ctl = Controller::new();
     if unsafe { uu_shortcuts_window_start() } != 0 {
         return Err("Cannot open the shortcut settings window (GTK3 and a graphical session are required)".into());
     }
     ctl.sync_from_disk(true);
-    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
     loop {
         if unsafe { uu_shortcuts_window_closed() } != 0 {
             break;
@@ -230,6 +345,21 @@ pub async fn run_standalone() -> Result<(), String> {
         ctl.tick();
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            msg = async {
+                match present_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match msg {
+                Some(()) => {
+                    if let Some(rx) = present_rx.as_mut() {
+                        while rx.try_recv().is_ok() {}
+                    }
+                    ctl.sync_from_disk(true);
+                    unsafe { uu_shortcuts_window_present(); }
+                }
+                None => present_rx = None,
+            },
             _ = async {
                 match usr1.as_mut() {
                     Some(sig) => { let _ = sig.recv().await; }
@@ -290,5 +420,22 @@ mod tests {
         assert_eq!(v["quality"], 3);
         assert_eq!(v["volume"], 80);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn present_during_child_startup_queues_over_stdin_without_killing_child() {
+        // Simulates `shortcuts-ui` still inside startup / GTK init (default SIGUSR1 disposition
+        // would terminate it) when the user clicks "Configure shortcut lists…" a second time.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "test \"$UU_VIEWER_COMMANDS\" = 1 && sleep 0.12 && IFS= read -r line && test \"$line\" = present",
+        ]);
+        let mut handle = StandaloneChild::spawn_command(cmd).unwrap();
+        assert!(handle.try_present(), "present must succeed while child is still starting");
+        let status = handle.child.wait().unwrap();
+        assert!(status.success(), "child should receive present command and exit cleanly: {status:?}");
+        assert!(handle.reap_if_exited());
+        assert!(!handle.try_present(), "exited child must report not-running so caller respawns");
     }
 }

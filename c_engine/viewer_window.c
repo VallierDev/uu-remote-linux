@@ -791,6 +791,10 @@ static void on_language(GtkComboBox *c, gpointer d) {
 }
 static void confirm_logout(void);
 static void on_sign_out(GtkButton *b, gpointer d) { (void)b; (void)d; if (logged_in) confirm_logout(); }
+static void on_settings_tab(GObject *stack, GParamSpec *pspec, gpointer d) {
+    (void)stack; (void)pspec; (void)d;
+    uu_shortcuts_cancel_recording();
+}
 static void build_settings(void) {
     settings_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(settings_window), L("设置", "Settings"));
@@ -800,6 +804,7 @@ static void build_settings(void) {
     g_signal_connect(settings_window, "key-press-event", G_CALLBACK(settings_key), NULL);
     own_titlebar(settings_window, L("设置", "Settings"));
     GtkWidget *root = vbox(0), *tabs = settings_tabs = gtk_stack_new(), *switcher = gtk_stack_switcher_new();
+    g_signal_connect(tabs, "notify::visible-child", G_CALLBACK(on_settings_tab), NULL);
     add_class(switcher, "settings-tabs");
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(tabs));
     gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER); gtk_widget_set_margin_top(switcher, 10); gtk_widget_set_margin_bottom(switcher, 6);

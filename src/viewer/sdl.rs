@@ -133,6 +133,8 @@ impl Window {
         self.sync_keyboard_grab();
         if was_routing && self.routing_active && self.chrome.state.grab_keys!=prev_grab {
             self.key_router.reset();
+            self.held_avoid_left.clear();
+            self.release_modifiers_pending=true;
             self.activate_modifiers_pending=true;
         }
         log::info!(
@@ -350,8 +352,12 @@ impl Window {
                         if std::mem::take(&mut self.release_modifiers_pending) {
                             self.key_router.cancel_modifiers(input,&mut messages);
                         }
-                        if std::mem::take(&mut self.activate_modifiers_pending) && !self.routing_active {
-                            input.normalize_modifiers_for_router(|_|false);
+                        if std::mem::take(&mut self.activate_modifiers_pending) {
+                            if self.routing_active && self.focused {
+                                self.key_router.activate_from_physical_state(&self.phys_keys,self.phys_mods,input,&mut messages);
+                            } else {
+                                input.normalize_modifiers_for_router(|_|false);
+                            }
                         }
                         redraw|=self.chrome.menu.open;
                     }
@@ -1438,7 +1444,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
     #[cfg(uu_gtk)]
-    let mut shortcut_ui:Option<std::process::Child>=None;
+    let mut shortcut_ui:Option<super::shortcut_ui::StandaloneChild>=None;
     let(tx,mut commands)=tokio::sync::mpsc::channel::<Command>(8);
     if std::env::var("UU_VIEWER_COMMANDS").as_deref()==Ok("1") {
         std::thread::spawn(move||{
@@ -1522,6 +1528,10 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if input.enabled() && session.peer.ready(super::rtc::ReadyPolicy::EchoOnly,false){session.peer.send_input(&Input::heartbeat()).await?;}
             },
             _=stats_tick.tick()=>{
+                #[cfg(uu_gtk)]
+                if shortcut_ui.as_mut().is_some_and(super::shortcut_ui::StandaloneChild::reap_if_exited) {
+                    shortcut_ui=None;
+                }
                 if window.reload_shortcut_prefs_if_changed() && window.chrome.menu.open {
                     window.redraw();
                 }
@@ -1611,21 +1621,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 window.poll_clipboard();
                 if std::mem::take(&mut window.shortcut_settings) {
                     #[cfg(uu_gtk)] {
-                        let still_open=shortcut_ui.as_mut().is_some_and(|child|matches!(child.try_wait(),Ok(None)));
-                        if still_open {
-                            if let Some(child)=shortcut_ui.as_ref() {
-                                unsafe { let _=libc::kill(child.id() as i32,libc::SIGUSR1); }
-                            }
-                        } else if let Ok(exe)=std::env::current_exe() {
-                            match std::process::Command::new(exe).arg("shortcuts-ui")
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .spawn()
-                            {
-                                Ok(child)=>{ shortcut_ui=Some(child); }
-                                Err(e)=>log::warn!("Cannot open shortcut settings window: {e}"),
-                            }
-                        }
+                        super::shortcut_ui::present_or_spawn(&mut shortcut_ui);
                     }
                     #[cfg(not(uu_gtk))] {
                         log::warn!("Shortcut settings window requires GTK3");
