@@ -1163,12 +1163,19 @@ impl WebRtcSession {
         // passwordless local fallback stands down for the rest of the connection, so a wrong
         // password cannot be answered with a free unlock.
         let unlock_attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // One file-transfer session per peer. The viewer may send FileTransferFtp RPCs on CONTROL,
-        // but it receives file traffic only through streamerDidReceiveFileData, so every reply and
-        // host-initiated request goes out on FILE_DATA_CHANNEL.
+        // One file-transfer session per peer. Official hosts send FTP control responses and
+        // download `file_ask`/`complete` over TEXT_DATA_CHANNEL while streaming `file_block`
+        // payloads over FILE_DATA_CHANNEL. Older viewers sending on CONTROL keep receiving all
+        // file traffic on FILE_DATA_CHANNEL.
         let file_channel: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(std::sync::Mutex::new(None));
+        let text_channel: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(std::sync::Mutex::new(None));
         let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let peer_files = crate::file_trans::FileSession::new(file_tx, control_sequence.clone());
+        let (file_control_tx, mut file_control_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let peer_files = crate::file_trans::FileSession::with_control_channel(
+            file_tx,
+            file_control_tx,
+            control_sequence.clone(),
+        );
         // Mac 4.43: streamerDidReceiveTextData (0x1001f56b4, arm64) reaches
         // the metrics/RPC dispatcher at 0x1003a8560; CONTROL does not.
         // Keep CONTROL metrics for other viewers; privacy replies use TEXT.
@@ -1201,6 +1208,36 @@ impl WebRtcSession {
                 }
             });
         }
+        {
+            let text_slot = text_channel.clone();
+            let file_slot = file_channel.clone();
+            tokio::spawn(async move {
+                while let Some(message) = file_control_rx.recv().await {
+                    let mut channel = text_slot.lock().unwrap().clone();
+                    for _ in 0..100 {
+                        if channel.is_some() { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        channel = text_slot.lock().unwrap().clone();
+                    }
+                    let (label, channel) = match channel {
+                        Some(ch) => ("TEXT_DATA_CHANNEL", ch),
+                        None => match file_slot.lock().unwrap().clone() {
+                            Some(ch) => {
+                                log::warn!("File transfer control falling back to FILE_DATA_CHANNEL: TEXT_DATA_CHANNEL unavailable");
+                                ("FILE_DATA_CHANNEL", ch)
+                            }
+                            None => {
+                                log::warn!("File transfer control message dropped: no TEXT_DATA_CHANNEL or FILE_DATA_CHANNEL");
+                                continue;
+                            }
+                        },
+                    };
+                    if let Err(e) = channel.send(&bytes::Bytes::from(message)).await {
+                        log::warn!("{} file-control send failed: {}", label, e);
+                    }
+                }
+            });
+        }
 
         // Settings arrive on CONTROL or TEXT; serialize both queues for this peer.
         let settings_serial=Arc::new(Mutex::new(()));
@@ -1228,6 +1265,7 @@ impl WebRtcSession {
             let peer_files = peer_files.clone();
             let text_out = text_tx.clone();
             let text_rx = text_rx.clone();
+            let peer_text_channel = text_channel.clone();
             let peer_port_mapping = port_mapping.clone();
             let peer_video_settings = video_settings.clone();
             let peer_video_track = control_video_track.clone();
@@ -1592,8 +1630,12 @@ impl WebRtcSession {
                     let open_screen = screen.clone();
                     let open_selection = peer_selection;
                     let open_text_out = text_out.clone();
+                    let open_text_channel = peer_text_channel.clone();
                     let open_unlock_attempted = unlock_attempted.clone();
                     d.on_open(Box::new(move || {
+                        if channel.label() == "TEXT_DATA_CHANNEL" {
+                            *open_text_channel.lock().unwrap() = Some(channel.clone());
+                        }
                         if let Some(start_drain) = open_drain { tokio::spawn(start_drain()); }
                         let init_actions = open_actions.clone();
                         let init_video = open_video.clone();
@@ -2160,7 +2202,7 @@ impl WebRtcSession {
                         }
                         if let Some(files) = &file_worker {
                             if let Some(fields) = proto_fields.as_deref() {
-                                if files.handle(fields) {
+                                if files.handle_on(fields, &channel_name) {
                                     static ROUTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                                     if ROUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                                         log::info!("File transfer RPC received on {}", channel_name);
