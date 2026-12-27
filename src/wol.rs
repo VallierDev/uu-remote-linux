@@ -1,16 +1,25 @@
-//! Experimental Wake-on-LAN helper (`UU_WOL_HELPER=1`, off by default).
+//! Experimental Wake-on-LAN support (`UU_WOL_HELPER=1` / `UU_WOL_TARGET=1`, both off by default).
 //!
-//! The official Windows host (GameViewerServer: LoginManager::reportLanInfo, PushMessageHandler::wakeOnLan,
-//! wake_on_lan.cpp host::send_wol) reports its LAN address to `api-ipv4…/api/v1/device/wake_on_lan/info`
-//! after sign-in (logged as "mac / ip / subnet_mask", response carries `turn_on_wol`), and on a
-//! `wake_on_lan` cloud push with a `target_device` {mac, ip, subnet_mask} it sends a magic packet to that
-//! subnet's broadcast address, waking another PC of the account on the same LAN. The exact request and
-//! push field names come from the official log strings only; nothing here is verified end to end yet.
-//! Addresses are sent to NetEase only when the helper is enabled and are never logged.
+//! - `UU_WOL_HELPER=1`: reports LAN identity to `api-ipv4…/api/v1/device/wake_on_lan/info` and answers
+//!   `wake_on_lan` cloud pushes by broadcasting a magic packet for `target_device`.
+//! - `UU_WOL_TARGET=1`: additionally enables remote boot on this host (`POST /api/v1/device/set_support_wol`
+//!   with `{"support_wol": true}`) and probes the default gateway's UU router plugin
+//!   (`http://<gateway>:16363/router`) so cooperative routers (e.g. Xiaomi AX3600) can wake this host.
+//! Addresses and router serial numbers are sent to NetEase only when enabled and are never logged.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
 
 pub fn enabled() -> bool { std::env::var("UU_WOL_HELPER").is_ok_and(|v| v == "1") }
+pub fn target_enabled() -> bool { std::env::var("UU_WOL_TARGET").is_ok_and(|v| v == "1") }
+pub fn should_report() -> bool { enabled() || target_enabled() }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UuRouter {
+    kind: String,
+    sn: String,
+    model: String,
+}
 
 /// `aa:bb:cc:dd:ee:ff` / `aa-bb-…` / `aabbcc…` → 6 bytes.
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
@@ -55,12 +64,53 @@ pub fn handle_push(data: &serde_json::Value) -> Result<usize, String> {
     Ok(sent)
 }
 
+/// Parse `/proc/net/route` default IPv4 route entry: `(iface, gateway)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_default_route(routes: &str) -> Option<(String, Option<Ipv4Addr>)> {
+    let fields = routes.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|f| f.len() > 2 && f[1] == "00000000")?;
+    let gateway = u32::from_str_radix(fields[2], 16).ok().filter(|&raw| raw != 0)
+        .map(|raw| Ipv4Addr::from(raw.to_ne_bytes()));
+    Some((fields[0].to_string(), gateway))
+}
+
+/// Parse key-value response from `http://<gateway>:16363/router` (`type:`, `sn:`, `model:`).
+fn parse_uu_router(text: &str) -> Option<UuRouter> {
+    let (mut kind, mut sn, mut model) = (String::new(), String::new(), String::new());
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue; };
+        let value = v.trim();
+        match k.trim() {
+            "type" => kind = value.to_owned(),
+            "sn" => sn = value.to_owned(),
+            "model" => model = value.to_owned(),
+            _ => {}
+        }
+    }
+    (!kind.is_empty() && !sn.is_empty() && !model.is_empty()).then_some(UuRouter { kind, sn, model })
+}
+
+#[cfg(target_os = "linux")]
+fn default_gateway() -> Option<Ipv4Addr> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_route(&routes)?.1
+}
+#[cfg(not(target_os = "linux"))]
+fn default_gateway() -> Option<Ipv4Addr> { None }
+
+/// Query the cooperative UU router plugin on the default gateway (`http://<gw>:16363/router`).
+async fn discover_uu_router(gateway: Ipv4Addr) -> Option<UuRouter> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().ok()?;
+    let resp = client.get(format!("http://{gateway}:16363/router")).send().await.ok()?;
+    if !resp.status().is_success() { return None; }
+    parse_uu_router(&resp.text().await.ok()?)
+}
+
 /// This host's LAN identity on the default IPv4 route: (mac, ip, subnet mask).
 #[cfg(target_os = "linux")]
 pub fn lan_info() -> Option<(String, String, String)> {
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
-    let iface = routes.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>())
-        .find(|f| f.len() > 2 && f[1] == "00000000")?.first()?.to_string();
+    let (iface, _) = parse_default_route(&routes)?;
     let mac = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?.trim().to_owned();
     parse_mac(&mac)?;
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -83,26 +133,42 @@ pub fn lan_info() -> Option<(String, String, String)> {
 #[cfg(not(target_os = "linux"))]
 pub fn lan_info() -> Option<(String, String, String)> { None }
 
-/// Body of the helper registration request (same address as `inner_ip` and `ip`: this host has one LAN address).
-fn report_body(mac: &str, ip: &str, subnet_mask: &str) -> serde_json::Value {
-    serde_json::json!({ "mac": mac, "inner_ip": ip, "ip": ip, "subnet_mask": subnet_mask })
+/// Body of the WOL LAN registration request (same address as `inner_ip` and `ip`: this host has one LAN address).
+fn report_body(mac: &str, ip: &str, subnet_mask: &str, uu_router: Option<&UuRouter>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "mac": mac, "inner_ip": ip, "ip": ip, "subnet_mask": subnet_mask });
+    if let Some(router) = uu_router {
+        body["uu_router"] = serde_json::json!({ "type": router.kind, "sn": router.sn, "model": router.model });
+    }
+    body
 }
 
 const DEFAULT_WOL_BASE_URL: &str = "https://api-ipv4.nrd.nie.163.com";
 
-/// Report this host's LAN identity like the official host after sign-in.
-/// The server rejects the report (HTTP 422, code 1001) unless `inner_ip` is present; the official macOS
-/// client sends `inner_ip`, `ip`, `mac` and `subnet_mask`. Verified live: with `inner_ip` the helper is
-/// accepted (HTTP 200) and the cloud forwards `wake_on_lan` pushes to this host.
+/// Report this host's LAN identity (and optionally enable `support_wol` for this host) after sign-in.
+/// The server rejects the report (HTTP 422, code 1001) unless `inner_ip` is present; cooperative UU
+/// routers are associated by including `uu_router` discovered from `http://<gateway>:16363/router`.
 pub async fn report(auth: &crate::auth::UUAuthClient) {
-    let Some((mac, ip, subnet_mask)) = lan_info() else { log::warn!("WOL helper: no IPv4 default-route interface"); return; };
-    let body = report_body(&mac, &ip, &subnet_mask);
+    let Some((mac, ip, subnet_mask)) = lan_info() else { log::warn!("WOL: no IPv4 default-route interface"); return; };
+    if target_enabled() {
+        match auth.post_json("/api/v1/device/set_support_wol", &serde_json::json!({ "support_wol": true })).await {
+            Ok((status, value)) => log::info!("WOL target: set_support_wol status={status} code={:?}",
+                value.get("code").and_then(serde_json::Value::as_i64)),
+            Err(error) => log::warn!("WOL target: set_support_wol failed: {error}"),
+        }
+    }
+    let uu_router = match default_gateway() {
+        Some(gw) => discover_uu_router(gw).await,
+        None => None,
+    };
+    let body = report_body(&mac, &ip, &subnet_mask, uu_router.as_ref());
     let base = auth.creds.base_url.as_deref().unwrap_or(DEFAULT_WOL_BASE_URL);
     match auth.post_json_url(base, "/api/v1/device/wake_on_lan/info", &body).await {
-        Ok((status, value)) => log::info!("WOL helper: LAN info reported: status={status} code={:?} turn_on_wol={:?}",
+        Ok((status, value)) => log::info!("WOL: LAN info reported: status={status} code={:?} support_wol={:?} uu_router={}",
             value.get("code").and_then(serde_json::Value::as_i64),
-            value.get("data").and_then(|d| d.get("turn_on_wol")).or_else(|| value.get("turn_on_wol"))),
-        Err(error) => log::warn!("WOL helper: LAN info report failed: {error}"),
+            value.get("data").and_then(|d| d.get("support_wol").or_else(|| d.get("turn_on_wol")))
+                .or_else(|| value.get("support_wol").or_else(|| value.get("turn_on_wol"))),
+            uu_router.is_some()),
+        Err(error) => log::warn!("WOL: LAN info report failed: {error}"),
     }
 }
 
@@ -121,11 +187,35 @@ mod tests {
     }
     #[test]
     fn report_body_has_inner_ip() {
-        let body = report_body("aa:bb:cc:dd:ee:01", "192.168.2.29", "255.255.255.0");
+        let body = report_body("aa:bb:cc:dd:ee:01", "192.168.2.29", "255.255.255.0", None);
         assert_eq!(body["inner_ip"], "192.168.2.29");
         assert_eq!(body["ip"], "192.168.2.29");
         assert_eq!(body["mac"], "aa:bb:cc:dd:ee:01");
         assert_eq!(body["subnet_mask"], "255.255.255.0");
+        assert!(body.get("uu_router").is_none());
+    }
+    #[test]
+    fn report_body_includes_uu_router_when_present() {
+        let router = UuRouter { kind: "xiaomi-coop".into(), sn: "12345/TESTSN".into(), model: "R3600".into() };
+        let body = report_body("aa:bb:cc:dd:ee:01", "192.168.31.10", "255.255.255.0", Some(&router));
+        assert_eq!(body["uu_router"]["type"], "xiaomi-coop");
+        assert_eq!(body["uu_router"]["sn"], "12345/TESTSN");
+        assert_eq!(body["uu_router"]["model"], "R3600");
+    }
+    #[test]
+    fn parse_uu_router_response() {
+        let ok = "type:xiaomi-coop\r\nsn:12345/TESTSN\r\nmodel:R3600\r\n";
+        assert_eq!(parse_uu_router(ok), Some(UuRouter { kind: "xiaomi-coop".into(), sn: "12345/TESTSN".into(), model: "R3600".into() }));
+        assert_eq!(parse_uu_router("type:xiaomi-coop\nmodel:R3600\n"), None);
+        assert_eq!(parse_uu_router(""), None);
+    }
+    #[test]
+    fn parse_proc_net_route_default_gateway() {
+        let gw_hex = format!("{:08X}", u32::from_ne_bytes([192, 168, 31, 1]));
+        let sample = format!("Iface\tDestination\tGateway\tFlags\neth0\t00000000\t{gw_hex}\t0003\neth0\t001FA8C0\t00000000\t0001\n");
+        assert_eq!(parse_default_route(&sample), Some(("eth0".into(), Some(Ipv4Addr::new(192, 168, 31, 1)))));
+        let no_gw = "Iface\tDestination\tGateway\tFlags\nppp0\t00000000\t00000000\t0003\n";
+        assert_eq!(parse_default_route(no_gw), Some(("ppp0".into(), None)));
     }
 
     #[test]
