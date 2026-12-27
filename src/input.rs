@@ -1014,13 +1014,19 @@ impl InputInjector {
         typed
     }
     fn type_uinput_text(&self, text: &str) -> usize {
+        let mode = wayland_text_mode_env();
         self.type_uinput_text_when(text, || {
-            uinput_layout_types_ascii(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), gnome_layout_types_ascii)
+            ascii_typing_allowed(
+                mode,
+                session_locked_for_text,
+                fcitx5_is_active,
+                || uinput_layout_types_ascii(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), gnome_layout_types_ascii),
+            )
         })
     }
     fn type_uinput_text_when(&self, text: &str, layout_allowed: impl FnOnce() -> bool) -> usize {
         if self.uinput.is_none() || !self.held.lock().unwrap().keys.is_empty() { return 0; }
-        // XKB can still report US while IBus consumes physical keys for composition.
+        // XKB can still report US while IBus or fcitx5 consumes physical keys for composition.
         // Leave committed text intact for the existing native/clipboard fallback.
         if !layout_allowed() { return 0; }
         self.emit_uinput_text(&crate::uinput::text_plan(text))
@@ -1031,22 +1037,29 @@ impl InputInjector {
     /// method composes as pinyin, so "hello" would become candidates instead of text. uinput stays
     /// as the fallback when the keymap path is unavailable. Portal and other Wayland environments
     /// inject via clipboard paste (Shift+Insert).
-    /// Set UU_WAYLAND_TEXT=0 to disable Wayland text injection.
+    /// Set UU_WAYLAND_TEXT=0 to disable Wayland text injection, or UU_WAYLAND_TEXT=paste to force
+    /// clipboard paste on unlocked Wayland/Portal desktops.
     pub fn text_input(&self, text: &str) {
         let _serial=self.serial.lock().unwrap();
         if self.backend != crate::desktop_backend::DesktopBackend::X11 {
-            if std::env::var("UU_WAYLAND_TEXT").is_ok_and(|v| v == "0") { return; }
-            if self.backend == crate::desktop_backend::DesktopBackend::Wayland
+            let mode = wayland_text_mode_env();
+            if mode == WaylandTextMode::Disabled { return; }
+            let force_paste = mode == WaylandTextMode::PasteOnly && !session_locked_for_text();
+            if !force_paste
+                && self.backend == crate::desktop_backend::DesktopBackend::Wayland
                 && crate::wayland::type_utf8(text) >= 0 {
                 log::info!("Desktop text input: chars={} result=keysyms", text.chars().count());
                 return;
             }
-            let typed = self.type_uinput_text(text);
-            if typed > 0 { log::info!("Desktop text input (uinput): chars={typed}"); }
-            if typed == text.len() { return; }
-            // The uinput planner consumes ASCII only, so the character count is also a byte offset.
-            let rest = &text[typed..];
-            return self.desktop_text_input(rest);
+            if !force_paste {
+                let typed = self.type_uinput_text(text);
+                if typed > 0 { log::info!("Desktop text input (uinput): chars={typed}"); }
+                if typed == text.len() { return; }
+                // The uinput planner consumes ASCII only, so the character count is also a byte offset.
+                let rest = &text[typed..];
+                return self.desktop_text_input(rest);
+            }
+            return self.desktop_text_input(text);
         }
         self.desktop_text_input(text);
     }
@@ -1057,13 +1070,18 @@ impl InputInjector {
             log::info!("Desktop text input: chars={} result={}", text.chars().count(), typed);
         } else if self.backend==crate::desktop_backend::DesktopBackend::Wayland {
             // Escape hatch: disable Wayland text typing/pasting entirely without rebuilding.
-            if std::env::var("UU_WAYLAND_TEXT").is_ok_and(|v|v=="0") { return; }
-            let typed=crate::wayland::type_utf8(text);
-            if typed>=0 {
-                log::info!("Desktop text input: chars={} result={}", text.chars().count(), typed);
-                return;
+            let mode = wayland_text_mode_env();
+            if mode == WaylandTextMode::Disabled { return; }
+            let force_paste = mode == WaylandTextMode::PasteOnly && !session_locked_for_text();
+            if !force_paste {
+                let typed=crate::wayland::type_utf8(text);
+                if typed>=0 {
+                    log::info!("Desktop text input: chars={} result={}", text.chars().count(), typed);
+                    return;
+                }
             }
-            // Fallback to clipboard paste if keymap has no spare keycodes or native typing failed
+            // Fallback to clipboard paste if keymap has no spare keycodes, paste mode is forced,
+            // or native typing failed
             if self.paste_text_via_clipboard(text) {
                 log::info!("Desktop text input (Wayland clipboard paste fallback): chars={} result=ok", text.chars().count());
                 return;
@@ -1073,7 +1091,8 @@ impl InputInjector {
                 log::warn!("Mobile text input unavailable on the Wayland backend (native and clipboard fallback failed)");
             }
         } else if self.backend==crate::desktop_backend::DesktopBackend::Portal {
-            if std::env::var("UU_WAYLAND_TEXT").is_ok_and(|v|v=="0") { return; }
+            let mode = wayland_text_mode_env();
+            if mode == WaylandTextMode::Disabled { return; }
             // Shift+Insert pastes the PRIMARY selection in VTE terminals, not the clipboard just set:
             // type what the active layout has as keys and paste only the rest.
             let typed=self.type_portal_keysyms(text);
@@ -1104,10 +1123,12 @@ impl InputInjector {
         }
     }
     /// Types `text` as portal keysyms when it is all printable ASCII (or newline/tab) and GNOME's
-    /// active input source is a Latin xkb layout; returns how many characters were typed.
+    /// active input source is a Latin xkb layout without an active composing IME; returns how many
+    /// characters were typed.
     fn type_portal_keysyms(&self, text: &str) -> usize {
         let Some(symbols)=ascii_keysyms(text) else { return 0 };
-        if !gnome_layout_types_ascii() { return 0; }
+        let mode = wayland_text_mode_env();
+        if !ascii_typing_allowed(mode, session_locked_for_text, fcitx5_is_active, gnome_layout_types_ascii) { return 0; }
         if self.virtual_uinput() { return self.type_uinput_ascii(&symbols); }
         let Some(portal)=self.portal.lock().unwrap().clone() else { return 0 };
         symbols.iter().take_while(|&&symbol| portal.type_keysym(symbol).is_ok()).count()
@@ -1607,6 +1628,150 @@ fn first_source_types_ascii(sources: &str) -> bool {
     const NON_LATIN: &[&str]=&["af","am","ara","bd","bg","bt","by","eg","et","ge","gr","il","in","iq","ir","kg","kh","kz","la","lk","mk","mm","mn","mv","np","ru","sy","th","tj","ua"];
     kind=="xkb" && !NON_LATIN.contains(&base) && !variant.contains("cyrillic") && (base!="rs" || variant.contains("latin"))
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandTextMode {
+    Auto,
+    Disabled,
+    PasteOnly,
+}
+
+fn parse_wayland_text_mode(value: Option<&str>) -> WaylandTextMode {
+    match value.map(str::trim) {
+        Some("0") => WaylandTextMode::Disabled,
+        Some(v) if v.eq_ignore_ascii_case("paste") => WaylandTextMode::PasteOnly,
+        _ => WaylandTextMode::Auto,
+    }
+}
+
+fn wayland_text_mode_env() -> WaylandTextMode {
+    parse_wayland_text_mode(std::env::var("UU_WAYLAND_TEXT").ok().as_deref())
+}
+
+fn session_locked_for_text() -> bool {
+    #[cfg(test)]
+    { false }
+    #[cfg(not(test))]
+    { *crate::session_lock::watch_locked().borrow() == Some(true) }
+}
+
+/// Whether mobile ASCII text may be typed as keys instead of pasted via clipboard.
+/// When an external IME such as fcitx5 is active (or `UU_WAYLAND_TEXT=paste` is set),
+/// typing physical keys or keysyms gets intercepted for composition or full-width punctuation;
+/// keep key typing on a locked session because lock screens reject clipboard paste.
+fn ascii_typing_allowed(
+    mode: WaylandTextMode,
+    locked: impl FnOnce() -> bool,
+    fcitx5_active: impl FnOnce() -> bool,
+    layout_ok: impl FnOnce() -> bool,
+) -> bool {
+    match mode {
+        WaylandTextMode::Disabled => false,
+        WaylandTextMode::PasteOnly => locked() && layout_ok(),
+        WaylandTextMode::Auto => {
+            if fcitx5_active() && !locked() {
+                return false;
+            }
+            layout_ok()
+        }
+    }
+}
+
+const FCITX5_SERVICE: &str = "org.fcitx.Fcitx5";
+const FCITX5_PATH: &str = "/controller";
+const FCITX5_INTERFACE: &str = "org.fcitx.Fcitx.Controller1";
+const FCITX5_STATE_ACTIVE: i32 = 2;
+
+/// Queries fcitx5's session D-Bus controller (`org.fcitx.Fcitx.Controller1.State`).
+/// Per fcitx5's dbusmodule specification: 0 = Closed, 1 = Inactive (direct/English), 2 = Active.
+#[cfg_attr(test, allow(dead_code))]
+async fn query_fcitx5_state(connection: &zbus::Connection) -> zbus::Result<i32> {
+    let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(connection)
+        .destination(FCITX5_SERVICE)?
+        .path(FCITX5_PATH)?
+        .interface(FCITX5_INTERFACE)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    proxy.call("State", &()).await
+}
+
+/// Returns whether fcitx5 reports an active composing input method (`State() == 2`).
+/// Uses a lazy helper thread with a 200 ms timeout and short cache (500 ms when fcitx5 responds,
+/// 5 s when absent) so it never blocks a tokio worker or spawns external CLI tools.
+fn fcitx5_is_active() -> bool {
+    #[cfg(test)]
+    { false }
+    #[cfg(not(test))]
+    {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+        const ACTIVE_CACHE_TTL: Duration = Duration::from_millis(500);
+        const ABSENT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+        static CACHE: std::sync::Mutex<Option<(Instant, Duration, bool)>> = std::sync::Mutex::new(None);
+        {
+            let cache = CACHE.lock().unwrap();
+            if let Some((at, ttl, value)) = *cache {
+                if at.elapsed() < ttl {
+                    return value;
+                }
+            }
+        }
+
+        static REQUESTER: std::sync::OnceLock<Option<std::sync::Mutex<mpsc::SyncSender<mpsc::SyncSender<Option<i32>>>>>> =
+            std::sync::OnceLock::new();
+        let Some(requester) = REQUESTER.get_or_init(|| {
+            let (req_tx, req_rx) = mpsc::sync_channel::<mpsc::SyncSender<Option<i32>>>(1);
+            let spawned = std::thread::Builder::new()
+                .name("uu-ime-state".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                        return;
+                    };
+                    let mut conn: Option<zbus::Connection> = None;
+                    while let Ok(reply_tx) = req_rx.recv() {
+                        let state = rt.block_on(async {
+                            if conn.is_none() {
+                                conn = tokio::time::timeout(QUERY_TIMEOUT, async {
+                                    zbus::connection::Builder::session()?.method_timeout(QUERY_TIMEOUT).build().await
+                                }).await.ok().and_then(Result::ok);
+                            }
+                            let Some(c) = conn.as_ref() else { return None; };
+                            match tokio::time::timeout(QUERY_TIMEOUT, query_fcitx5_state(c)).await {
+                                Ok(Ok(state)) => Some(state),
+                                Ok(Err(zbus::Error::MethodError(_, _, _))) => None,
+                                _ => {
+                                    conn = None;
+                                    None
+                                }
+                            }
+                        });
+                        let _ = reply_tx.send(state);
+                    }
+                });
+            spawned.ok().map(|_| std::sync::Mutex::new(req_tx))
+        }) else {
+            return false;
+        };
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let state = requester
+            .lock()
+            .ok()
+            .and_then(|tx| tx.try_send(reply_tx).ok())
+            .and_then(|()| reply_rx.recv_timeout(QUERY_TIMEOUT).ok())
+            .flatten();
+        let (ttl, active) = match state {
+            Some(s) => (ACTIVE_CACHE_TTL, s == FCITX5_STATE_ACTIVE),
+            None => (ABSENT_CACHE_TTL, false),
+        };
+        *CACHE.lock().unwrap() = Some((Instant::now(), ttl, active));
+        active
+    }
+}
+
 fn uinput_layout_types_ascii(desktop: &str, gnome_layout: impl FnOnce() -> bool) -> bool {
     !desktop.split(':').any(|name| name.eq_ignore_ascii_case("gnome")) || gnome_layout()
 }
@@ -1659,6 +1824,70 @@ mod text_keysym_tests {
         assert!(first_source_types_ascii("[('xkb', 'ba+unicodeus')]"));
         assert!(!first_source_types_ascii("[('xkb', 'me+cyrillic')]"));
         assert!(!first_source_types_ascii("@a(ss) []"));
+    }
+    #[test]
+    fn wayland_text_mode_parses_disable_paste_and_default() {
+        assert_eq!(parse_wayland_text_mode(None), WaylandTextMode::Auto);
+        assert_eq!(parse_wayland_text_mode(Some("")), WaylandTextMode::Auto);
+        assert_eq!(parse_wayland_text_mode(Some("1")), WaylandTextMode::Auto);
+        assert_eq!(parse_wayland_text_mode(Some("0")), WaylandTextMode::Disabled);
+        assert_eq!(parse_wayland_text_mode(Some(" 0 ")), WaylandTextMode::Disabled);
+        assert_eq!(parse_wayland_text_mode(Some("paste")), WaylandTextMode::PasteOnly);
+        assert_eq!(parse_wayland_text_mode(Some(" PASTE ")), WaylandTextMode::PasteOnly);
+    }
+    #[test]
+    fn ascii_typing_defers_to_clipboard_when_fcitx5_active_or_paste_forced_unless_locked() {
+        // Active fcitx5 on an unlocked desktop skips key typing even when GNOME reports xkb:us.
+        assert!(!ascii_typing_allowed(WaylandTextMode::Auto, || false, || true, || true));
+        // Inactive fcitx5 preserves direct ASCII typing when layout allows it.
+        assert!(ascii_typing_allowed(WaylandTextMode::Auto, || false, || false, || true));
+        assert!(!ascii_typing_allowed(WaylandTextMode::Auto, || false, || false, || false));
+        // Lock screen cannot paste: keep direct ASCII typing even if fcitx5 was active.
+        assert!(ascii_typing_allowed(WaylandTextMode::Auto, || true, || true, || true));
+        // Explicit paste mode skips key typing when unlocked, but keeps typing on a lock screen.
+        assert!(!ascii_typing_allowed(WaylandTextMode::PasteOnly, || false, || false, || true));
+        assert!(ascii_typing_allowed(WaylandTextMode::PasteOnly, || true, || false, || true));
+        assert!(!ascii_typing_allowed(WaylandTextMode::Disabled, || true, || false, || true));
+    }
+    #[tokio::test]
+    #[ignore = "isolated D-Bus integration; requires dbus-daemon, never changes the real desktop"]
+    async fn query_fcitx5_state_reads_dbus_controller_on_private_bus() {
+        use std::sync::{Arc, atomic::{AtomicI32, Ordering}};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        struct FakeFcitx5 { state: Arc<AtomicI32> }
+        #[zbus::interface(name = "org.fcitx.Fcitx.Controller1")]
+        impl FakeFcitx5 {
+            fn state(&self) -> i32 { self.state.load(Ordering::SeqCst) }
+        }
+
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+            .kill_on_drop(true).spawn().unwrap();
+        let mut address = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        ).await.unwrap().unwrap();
+        let address = address.trim();
+
+        let state = Arc::new(AtomicI32::new(1));
+        let server = zbus::connection::Builder::address(address).unwrap()
+            .name(FCITX5_SERVICE).unwrap()
+            .serve_at(FCITX5_PATH, FakeFcitx5 { state: state.clone() }).unwrap()
+            .build().await.unwrap();
+        let client = zbus::connection::Builder::address(address).unwrap()
+            .build().await.unwrap();
+
+        assert_eq!(query_fcitx5_state(&client).await.unwrap(), 1);
+        state.store(FCITX5_STATE_ACTIVE, Ordering::SeqCst);
+        assert_eq!(query_fcitx5_state(&client).await.unwrap(), 2);
+        state.store(0, Ordering::SeqCst);
+        assert_eq!(query_fcitx5_state(&client).await.unwrap(), 0);
+
+        drop(server);
+        assert!(query_fcitx5_state(&client).await.is_err());
     }
 }
 
