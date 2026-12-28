@@ -114,8 +114,8 @@ pub struct Observed {
     pub media_packets:AtomicU64,
     pub encoder_codecs:AtomicU32,
     pub chroma:AtomicU32,
-    /// Request ids of CaptureSettingResponse messages that carried errors.
-    pub capture_setting_rejections:std::sync::Mutex<Vec<u64>>,
+    /// Request ids and outcomes of CaptureSettingResponse messages (true = rejected).
+    pub capture_setting_responses:std::sync::Mutex<Vec<(u64,bool)>>,
     /// Received RTP payload bytes and video packets vs. sequence span, for the network-status panel.
     pub media_bytes:AtomicU64,
     pub video_received:AtomicU64,
@@ -299,8 +299,8 @@ impl Peer {
                             if let Ok(mut slot)=state.screens.lock() { *slot=Some(src); }
                         }
                         feedback.receive(&message.data);pointer.receive(&message.data);
-                        if let Some(id)=wire::capture_setting_rejection(&message.data) {
-                            if let Ok(mut rejected)=state.capture_setting_rejections.lock() {rejected.push(id);}
+                        if let Some(response)=wire::capture_setting_response(&message.data) {
+                            if let Ok(mut responses)=state.capture_setting_responses.lock() {responses.push(response);}
                         }
                         let (codecs,chroma)=wire::media_control(&message.data);
                         if let Some(codecs)=codecs {state.encoder_codecs.store(codecs,Ordering::Release);}

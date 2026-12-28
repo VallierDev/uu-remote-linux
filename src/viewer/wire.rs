@@ -221,16 +221,23 @@ pub fn capture_setting(seq:u64,fields:&[(u32,u64)])->Vec<u8>{
     let mut rpc=Vec::new();bytes(1,&header,&mut rpc);bytes(2,&setting,&mut rpc);
     envelope(seq,21,&rpc)
 }
-/// Request id of a Message 22 RpcResponse for CaptureSettingRequest whose CaptureSettingResponse
-/// carries errors (field 1). An empty error list means the setting was applied.
-pub fn capture_setting_rejection(data:&[u8])->Option<u64>{
+/// Request id and outcome of a Message 22 RpcResponse for CaptureSettingRequest.
+/// `CaptureSettingResponse.errors` (field 1) non-empty means rejected; an empty list means
+/// the setting was applied. Neither a non-capture message nor a malformed response matches.
+pub fn capture_setting_response(data:&[u8])->Option<(u64,bool)>{
     let top=decode_wire(data).ok()?;
     let rpc=top.iter().find_map(|f|if f.number==22{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
     let fields=decode_wire(rpc).ok()?;
-    let rejected=fields.iter().any(|f|f.number==2&&match &f.value{WireValue::Bytes(b)=>decode_wire(b).is_ok_and(|g|g.iter().any(|x|x.number==1)),_=>false});
-    if !rejected{return None}
+    let response=fields.iter().find_map(|f|if f.number==2{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
+    let rejected=decode_wire(response).ok()?.iter().any(|x|x.number==1);
     let header=fields.iter().find_map(|f|if f.number==1{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
-    decode_wire(header).ok()?.into_iter().find_map(|f|if f.number==1{if let WireValue::Varint(v)=f.value{Some(v)}else{None}}else{None})
+    let id=decode_wire(header).ok()?.into_iter().find_map(|f|if f.number==1{if let WireValue::Varint(v)=f.value{Some(v)}else{None}}else{None})?;
+    Some((id,rejected))
+}
+/// Request id of a Message 22 RpcResponse for CaptureSettingRequest whose CaptureSettingResponse
+/// carries errors (field 1). An empty error list means the setting was applied.
+pub fn capture_setting_rejection(data:&[u8])->Option<u64>{
+    let(id,rejected)=capture_setting_response(data)?;rejected.then_some(id)
 }
 /// Message 3 SimpleAction {1 action, 5 value} as the official 安全 menu sends it.
 pub fn simple_action(seq:u64,action:u64,value:Option<u64>)->Vec<u8>{
@@ -296,8 +303,10 @@ pub fn media_control(data:&[u8])->(Option<u32>,Option<u32>){
         let mut errors=Vec::new();bytes(1,&error,&mut errors);
         let mut rejected=Vec::new();bytes(1,header,&mut rejected);bytes(2,&errors,&mut rejected);
         assert_eq!(capture_setting_rejection(&envelope(77,22,&rejected)),Some(77));
+        assert_eq!(capture_setting_response(&envelope(77,22,&rejected)),Some((77,true)));
         let mut applied=Vec::new();bytes(1,header,&mut applied);bytes(2,&[],&mut applied);
         assert_eq!(capture_setting_rejection(&envelope(78,22,&applied)),None);
+        assert_eq!(capture_setting_response(&envelope(78,22,&applied)),Some((77,false)));
         assert_eq!(capture_setting_rejection(&envelope(78,25,&[])),None);
         assert_eq!(capture_setting_rejection(&[255]),None);
     }
