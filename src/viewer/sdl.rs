@@ -624,6 +624,7 @@ impl Window {
             hud::Command::Quality(_)|hud::Command::Fps(_)|hud::Command::Chroma(_)|hud::Command::FollowRemote(_)
             |hud::Command::OneToOne(_)|hud::Command::Stats(_)|hud::Command::HideTab(_)
             |hud::Command::GrabKeys(_)|hud::Command::MacShortcuts(_)|hud::Command::FollowNaturalScroll(_)
+            |hud::Command::DecodeMode(_)|hud::Command::CodecPref(_)
         ) {
             let _=self.reload_shortcut_prefs_if_changed();
         }
@@ -3342,6 +3343,21 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let disk=shortcut_prefs::load_from_path(&prefs_file);
         assert_eq!(disk.local_shortcuts.len(),PRESET_OMARCHY_MAC.len());
         assert_eq!(disk.remote_shortcuts,vec!["Super+Tab".to_owned()]);
+
+        // New video preference commands persist too, so they must also reload the external
+        // shortcut config before saving or they would overwrite a just-saved whitelist edit.
+        let added=ext.add_text(ListKind::RemoteWhitelist,"Super+Shift+Z").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+        window.command(hud::Command::DecodeMode(2));
+        let disk=shortcut_prefs::load_from_path(&prefs_file);
+        assert!(disk.remote_shortcuts.contains(&added));
+        assert_eq!(window.state().decode_mode,2);
+        let added=ext.add_text(ListKind::RemoteWhitelist,"Super+Shift+Y").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+        window.command(hud::Command::CodecPref(1));
+        let disk=shortcut_prefs::load_from_path(&prefs_file);
+        assert!(disk.remote_shortcuts.contains(&added));
+        assert_eq!(window.state().codec_pref,1);
     }
 }
 

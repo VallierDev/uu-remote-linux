@@ -305,7 +305,7 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
     }
     #[test] fn missing_parameters_clear_when_decoder_produces_a_picture(){
         if !ffmpeg_available(){return}
-        let mut cli=Cli::new().unwrap();
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,2).unwrap();
         assert!(!cli.missing_startup_parameters());
         let mut broken=Vec::new();
         for _ in 0..20 {broken.extend_from_slice(&[0,0,0,1,0x41,0x9a,0x20,0,0,0,1,9,0xf0]);}
