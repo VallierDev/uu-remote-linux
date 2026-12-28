@@ -256,15 +256,15 @@ impl PowerAction {
 
 /// Parses Socket.IO `bmsg_push` power commands sent from the official viewer's device-list
 /// "More tools" menu (without establishing a WebRTC session).
-/// Official `UURemoteServer` (`SignalPushHandler.swift`) dispatches:
+/// Official `UURemoteServer` (`SignalPushHandler.swift` / `TransportRpcData.CodingKeys`):
 /// - `type == "device_reboot"` -> `restartComputer()`
-/// - `type == "transport_rpc"` with `action == "shutdown"` -> `shutdownComputer()`
+/// - `type == "transport_rpc"` with `data.p == "shutdown"` (`CodingKeys.action = "p"`) -> `shutdownComputer()`
 pub fn parse_signal_power_push(val: &serde_json::Value) -> Option<PowerAction> {
     match val.get("type").and_then(serde_json::Value::as_str)? {
         "device_reboot" => Some(PowerAction::Reboot),
         "transport_rpc" => {
             let data = val.get("data").unwrap_or(val);
-            match data.get("action").and_then(serde_json::Value::as_str) {
+            match data.get("p").or_else(|| data.get("action")).and_then(serde_json::Value::as_str) {
                 Some("shutdown") => Some(PowerAction::Shutdown),
                 _ => None,
             }
@@ -609,16 +609,16 @@ mod tests {
         assert_eq!(
             parse_signal_power_push(&serde_json::json!({
                 "type": "transport_rpc",
-                "data": {"call_id": "synthetic-id", "action": "shutdown", "need_response": true}
+                "data": {"call_id": "synthetic-id", "data": {}, "need_response": true, "p": "shutdown"}
             })),
             Some(PowerAction::Shutdown),
         );
         assert_eq!(
-            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "action": "shutdown"})),
+            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "p": "shutdown"})),
             Some(PowerAction::Shutdown),
         );
         assert_eq!(
-            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "data": {"action": "other"}})),
+            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "data": {"p": "other"}})),
             None,
         );
         assert_eq!(parse_signal_power_push(&serde_json::json!({"type": "wake_on_lan"})), None);
