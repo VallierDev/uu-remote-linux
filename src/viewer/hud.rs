@@ -187,6 +187,7 @@ impl Default for State {
     fn default() -> Self { Self { quality: 5, fps: 60, chroma: 1, follow_remote: true, one_to_one: false, volume: 100, auto_lock: false,
         host_mute: false, grab_keys: false, mac_shortcuts: false, follow_natural_scroll: false, watch: false, stats: false, hide_tab: false, fullscreen: false,
         screens: Vec::new(), current_screen: None, local_shortcuts: Vec::new(), remote_shortcuts: Vec::new() } }
+}
 
 enum Opt { Header(&'static str), Radio(&'static str, bool, Command), Screen(String, bool, Command), Check(&'static str, bool, Command, &'static str), Action(&'static str, Command, &'static str), Slider }
 fn categories() -> [&'static str; 10] {
