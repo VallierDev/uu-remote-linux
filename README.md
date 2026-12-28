@@ -476,6 +476,7 @@ systemctl --user restart uuremote-native.service
 | `UU_ASSIST_ALLOW=1` | 启动时就允许他人远程协助（覆盖窗口里保存的开关状态） |
 | `UU_PORT_MAPPING=0` | 关闭端口映射（对应官方被控端的开关） |
 | `UU_WOL_HELPER=1` | 实验性：让这台主机像官方 Windows 被控端一样充当「远程开机」辅助设备——登录后向网易上报本机局域网信息，收到云端唤醒请求时向同一局域网发送唤醒包（已在 NAS 上的无头 Linux 主机配合官方 iOS 控制端实测可远程开机） |
+| `UU_WOL_TARGET=1` | 实验性：将这台 Linux 主机注册为「远程开机」被唤醒目标（需主板 BIOS 与有线网卡开启 WOL）——登录后调用 `set_support_wol` 开启远程开机开关，并探测默认网关上的 UU 合作路由器插件（`http://<网关>:16363/router`），连同本机局域网信息及路由器信息一并上报网易云端，以便局域网辅助设备或合作路由器（如小米 AX3600）唤醒本机；与仅代发唤醒包的 `UU_WOL_HELPER=1` 独立，可单独或同时开启 |
 | `UU_USE_PROXY=1` | REST API 与 host/viewer WebSocket 信令共用环境 HTTP/HTTPS 代理策略；默认忽略代理、直连 |
 
 
