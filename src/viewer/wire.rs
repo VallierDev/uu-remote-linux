@@ -221,6 +221,24 @@ pub fn capture_setting(seq:u64,fields:&[(u32,u64)])->Vec<u8>{
     let mut rpc=Vec::new();bytes(1,&header,&mut rpc);bytes(2,&setting,&mut rpc);
     envelope(seq,21,&rpc)
 }
+/// Request id and outcome of a Message 22 RpcResponse for CaptureSettingRequest.
+/// `CaptureSettingResponse.errors` (field 1) non-empty means rejected; an empty list means
+/// the setting was applied. Neither a non-capture message nor a malformed response matches.
+pub fn capture_setting_response(data:&[u8])->Option<(u64,bool)>{
+    let top=decode_wire(data).ok()?;
+    let rpc=top.iter().find_map(|f|if f.number==22{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
+    let fields=decode_wire(rpc).ok()?;
+    let response=fields.iter().find_map(|f|if f.number==2{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
+    let rejected=decode_wire(response).ok()?.iter().any(|x|x.number==1);
+    let header=fields.iter().find_map(|f|if f.number==1{if let WireValue::Bytes(b)=&f.value{Some(*b)}else{None}}else{None})?;
+    let id=decode_wire(header).ok()?.into_iter().find_map(|f|if f.number==1{if let WireValue::Varint(v)=f.value{Some(v)}else{None}}else{None})?;
+    Some((id,rejected))
+}
+/// Request id of a Message 22 RpcResponse for CaptureSettingRequest whose CaptureSettingResponse
+/// carries errors (field 1). An empty error list means the setting was applied.
+pub fn capture_setting_rejection(data:&[u8])->Option<u64>{
+    let(id,rejected)=capture_setting_response(data)?;rejected.then_some(id)
+}
 /// Message 3 SimpleAction {1 action, 5 value} as the official 安全 menu sends it.
 pub fn simple_action(seq:u64,action:u64,value:Option<u64>)->Vec<u8>{
     let mut body=Vec::new();int(1,action,&mut body);if let Some(v)=value {int(5,v,&mut body);}
@@ -276,5 +294,20 @@ pub fn media_control(data:&[u8])->(Option<u32>,Option<u32>){
         assert_eq!(media_control(&msg),(Some(3),Some(1)));
         assert_eq!(media_control(&envelope(2,25,&[24,3])),(None,Some(3)));
         assert_eq!(media_control(&[255]),(None,None));
+    }
+    #[test] fn capture_setting_rejection_reports_the_request_id_only_on_errors(){
+        let request=capture_setting(77,&[(4,9)]);
+        let rpc=super::super::tools::blob(&request,21).unwrap();
+        let header=super::super::tools::blob(rpc,1).unwrap();
+        let mut error=Vec::new();int(1,7,&mut error);
+        let mut errors=Vec::new();bytes(1,&error,&mut errors);
+        let mut rejected=Vec::new();bytes(1,header,&mut rejected);bytes(2,&errors,&mut rejected);
+        assert_eq!(capture_setting_rejection(&envelope(77,22,&rejected)),Some(77));
+        assert_eq!(capture_setting_response(&envelope(77,22,&rejected)),Some((77,true)));
+        let mut applied=Vec::new();bytes(1,header,&mut applied);bytes(2,&[],&mut applied);
+        assert_eq!(capture_setting_rejection(&envelope(78,22,&applied)),None);
+        assert_eq!(capture_setting_response(&envelope(78,22,&applied)),Some((77,false)));
+        assert_eq!(capture_setting_rejection(&envelope(78,25,&[])),None);
+        assert_eq!(capture_setting_rejection(&[255]),None);
     }
 }

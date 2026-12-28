@@ -654,6 +654,7 @@ impl Window {
                 hud::Command::MacShortcuts(b)=>{st.mac_shortcuts=b;should_persist=true},
                 hud::Command::ShortcutSettings=>self.shortcut_settings=true,
                 hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;should_persist=true},
+                hud::Command::Screen(_)=>{},
                 hud::Command::Fullscreen=>{
                     st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
                     let _=self.canvas.window_mut().set_fullscreen(mode);
@@ -675,6 +676,13 @@ impl Window {
         if st.chroma!=d.chroma {c.push(hud::Command::Chroma(st.chroma));}
     }
     pub fn state(&self)->&hud::State{&self.chrome.state}
+    /// The host's ScreenSources message is a live inventory; it is not a saved preference.
+    pub fn set_screens(&mut self,src:Option<&super::rtc::ScreenSources>)->bool{
+        let choices=screen_choices(src);
+        let current=src.and_then(|s|u32::try_from(s.current_id).ok());
+        if self.chrome.state.screens==choices&&self.chrome.state.current_screen==current {return false}
+        self.chrome.state.screens=choices;self.chrome.state.current_screen=current;true
+    }
     pub fn sync_chroma(&mut self,chroma:u32){if chroma!=0 {self.chrome.state.chroma=chroma;}}
     pub fn set_stage(&mut self,stage:&str){self.chrome.stage=stage.into();}
     pub fn window_size(&self)->(u32,u32){self.canvas.window().size()}
@@ -1440,6 +1448,49 @@ fn follow_local_fields(mac:bool, quality:u64, screens:Option<&super::rtc::Screen
     }
     fields
 }
+fn screen_choices(src:Option<&super::rtc::ScreenSources>)->Vec<hud::ScreenChoice>{
+    src.map(|s|s.screens.iter().map(|i|hud::ScreenChoice{id:i.id,name:i.display_name.chars().filter(|c|!c.is_control()).take(120).collect(),primary:i.primary}).collect()).unwrap_or_default()
+}
+fn screen_sources_with_pending(screens:Option<super::rtc::ScreenSources>,pending:Option<u32>)->Option<super::rtc::ScreenSources>{
+    match pending {
+        Some(id)=>{let mut screens=screens?;if screens.screens.iter().any(|s|s.id==id) {if let Ok(id)=i32::try_from(id) {screens.current_id=id;}}Some(screens)},
+        None=>screens,
+    }
+}
+/// A setting-only CaptureSettingRequest (quality/FPS/chroma/follow-remote) must name the
+/// current or still-pending screen: a native multi-screen host treats an omitted field 4 as
+/// output 0 and would switch back there.
+fn with_screen_target(mut fields:Vec<(u32,u64)>,screens:Option<&super::rtc::ScreenSources>,pending:Option<u32>)->Vec<(u32,u64)>{
+    if fields.iter().any(|(field,_)|*field==4) {return fields}
+    let target=pending.or_else(||{let s=screens?;let id=u32::try_from(s.current_id).ok()?;s.screens.iter().any(|x|x.id==id).then_some(id)});
+    if let Some(id)=target {fields.push((4,u64::from(id)));}
+    fields
+}
+/// Apply CaptureSettingResponse outcomes for the pending screen switch. A matching success only
+/// confirms that request (ScreenSources may lag); a matching rejection clears the target.
+fn note_screen_switch_response(pending_screen:&mut Option<u32>,pending_screen_seq:&mut Option<u64>,confirmed:&mut bool,responses:&[(u64,bool)])->bool{
+    let Some(seq)=*pending_screen_seq else {return false};
+    if let Some((_,rejected))=responses.iter().find(|(id,_)|*id==seq) {
+        if *rejected {*pending_screen=None;*pending_screen_seq=None;*confirmed=false;true} else {*confirmed=true;false}
+    } else {false}
+}
+/// Only a successful response for this very request lets an observed screen match clear it.
+/// Before that, ScreenSources can still describe the screen from before the request.
+fn screen_target_confirmed(pending_screen:Option<u32>,confirmed:bool,screens:Option<&super::rtc::ScreenSources>)->bool{
+    confirmed&&pending_screen.is_some_and(|id|screens.is_some_and(|s|i32::try_from(id).is_ok_and(|id|s.current_id==id)))
+}
+/// CaptureSettingRequest for a deliberate screen switch. Field 4 is the host's screen id; a
+/// Windows/Linux host otherwise keeps the current window-size selection, and a live Wayland host
+/// resets a prior custom size on switch. Rebuild the same size request for the chosen screen.
+fn screen_switch_fields(mac:bool,quality:u64,follow_remote:bool,screens:Option<&super::rtc::ScreenSources>,id:u32,ww:u32,hh:u32)->Option<Vec<(u32,u64)>>{
+    let screens=screens?;
+    if !screens.screens.iter().any(|s|s.id==id) {return None}
+    if follow_remote {return Some(vec![(4,u64::from(id)),(10,3)])}
+    let mut target=screens.clone();target.current_id=i32::try_from(id).ok()?;
+    let mut fields=follow_local_fields(mac,quality,Some(&target),ww,hh);
+    if !fields.iter().any(|(field,_)|*field==4) {fields.push((4,u64::from(id)));}
+    Some(fields)
+}
 pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super::desktop::Decoder,view_only:bool,device:&str)->Result<(),String>{
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
@@ -1474,6 +1525,9 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     }else{None};
     let mut command_open=true;let mut requested=false;let mut type_requested=false;let mut restored=false;
     let mut last_follow_local:Option<Vec<(u32,u64)>>=None;
+    let mut pending_screen:Option<u32>=None;
+    let mut pending_screen_seq:Option<u64>=None;
+    let mut pending_screen_confirmed=false;
     let mut type_job:Option<TypeJob>=None;
     let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
     let mut audio=super::audio::Playback::new(&window._sdl,session.peer.audio.clone());
@@ -1562,6 +1616,12 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if audio.as_mut().is_some_and(|playback|playback.pump().is_err()) {
                     log::warn!("Viewer audio playback stopped");if let Some(playback)=audio.take(){playback.close().await;}
                 }
+                let observed_screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                if window.set_screens(observed_screens.as_ref()) {window.redraw();}
+                let responses:Vec<(u64,bool)>=session.peer.observed.capture_setting_responses.lock().map(|mut q|std::mem::take(&mut *q)).unwrap_or_default();
+                if note_screen_switch_response(&mut pending_screen,&mut pending_screen_seq,&mut pending_screen_confirmed,&responses) {log::info!("Viewer screen switch rejected by host: cleared pending screen");}
+                if screen_target_confirmed(pending_screen,pending_screen_confirmed,observed_screens.as_ref()) {pending_screen=None;pending_screen_seq=None;pending_screen_confirmed=false;}
+                if pending_screen.is_some_and(|id| observed_screens.as_ref().is_some_and(|s|!s.screens.iter().any(|x|x.id==id))) {pending_screen=None;pending_screen_seq=None;pending_screen_confirmed=false;}
                 let (quit,mut messages)=window.poll(&mut input);
                 window.sync_cursor(&session.peer.cursor);
                 if !window.has_picture() {window.loading_frame(false);}
@@ -1569,18 +1629,36 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 for command in window.take_commands() {
                     seq+=1;
                     let mut follow_local_to_cache:Option<Vec<(u32,u64)>>=None;
+                    let mut pending_screen_to_cache:Option<u32>=None;
+                    let mut pending_screen_seq_to_cache:Option<u64>=None;
                     let control=match command {
                         // A quality change can override (or be overridden by) the Mac follow-local
                         // quality preset; do not suppress a later Match-this-window resend.
-                        hud::Command::Quality(q)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(2,q)]))},
-                        hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&[(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))])),
-                        hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&[(7,u64::from(c))])),
-                        hud::Command::FollowRemote(true)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&[(10,3)]))},
+                        hud::Command::Quality(q)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&with_screen_target(vec![(2,q)],observed_screens.as_ref(),pending_screen)))},
+                        hud::Command::Fps(f)=>Some(super::wire::capture_setting(seq,&with_screen_target(vec![(1,match f{30=>1,60=>2,90=>3,_=>4}),(18,u64::from(f))],observed_screens.as_ref(),pending_screen))),
+                        hud::Command::Chroma(c)=>Some(super::wire::capture_setting(seq,&with_screen_target(vec![(7,u64::from(c))],observed_screens.as_ref(),pending_screen))),
+                        hud::Command::FollowRemote(true)=>{last_follow_local=None;Some(super::wire::capture_setting(seq,&with_screen_target(vec![(10,3)],observed_screens.as_ref(),pending_screen)))},
+                        hud::Command::Screen(id)=>{
+                            let (ww,hh)=window.window_size();
+                            let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            match screen_switch_fields(window.mac,window.state().quality,window.state().follow_remote,screens.as_ref(),id,ww,hh) {
+                                Some(fields)=>{
+                                    log::info!("Viewer screen switch requested: fields={:?}",fields.iter().map(|(field,_)|*field).collect::<Vec<_>>());
+                                    last_follow_local=None;
+                                    pending_screen_to_cache=Some(id);
+                                    pending_screen_seq_to_cache=Some(seq);
+                                    follow_local_to_cache=Some(fields.clone());
+                                    Some(super::wire::capture_setting(seq,&fields))
+                                }
+                                None=>{log::warn!("Viewer screen switch ignored: screen not in current inventory");None}
+                            }
+                        },
                         // An explicit click always resends: the host might have rejected the
                         // previous RPC (e.g. no active output) or the user changed quality since.
                         hud::Command::FollowRemote(false)=>{
                             let (ww,hh)=window.window_size();
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let screens=screen_sources_with_pending(screens,pending_screen);
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
                             log_follow_local_request(ww,hh,&fields);
                             follow_local_to_cache=Some(fields.clone());
@@ -1590,6 +1668,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::FollowLocalResize=>{
                             let (ww,hh)=window.window_size();
                             let screens=session.peer.observed.screens.lock().ok().and_then(|s|s.clone());
+                            let screens=screen_sources_with_pending(screens,pending_screen);
                             let fields=follow_local_fields(window.mac,window.state().quality,screens.as_ref(),ww,hh);
                             if last_follow_local.as_ref()==Some(&fields) { None } else {
                                 log_follow_local_request(ww,hh,&fields);
@@ -1613,7 +1692,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         match session.peer.send_control(data).await {
                             // Cache only a sent request: a CONTROL-not-open failure before setup
                             // must not suppress a later Match-this-window click.
-                            Ok(())=>{ if let Some(fields)=follow_local_to_cache { last_follow_local=Some(fields); } },
+                            Ok(())=>{ if let Some(fields)=follow_local_to_cache { last_follow_local=Some(fields); } if let Some(id)=pending_screen_to_cache { pending_screen=Some(id); pending_screen_seq=pending_screen_seq_to_cache; pending_screen_confirmed=false; } },
                             Err(e)=>{ log::warn!("Viewer control command not sent: {e}"); }
                         }
                     }
@@ -3266,5 +3345,68 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         assert_eq!(f,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(4,7)]);
         let none=follow_local_fields(false,5,None,1696,1200);
         assert_eq!(none,vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200)]);
+    }
+    #[test]
+    fn pending_screen_keeps_resize_on_the_selected_screen(){
+        let mut src=screen_sources();
+        let mut other=src.screens[0].clone();other.id=9;src.screens.push(other);
+        let resized=screen_sources_with_pending(Some(src.clone()),Some(9)).unwrap();
+        assert_eq!(resized.current_id,9);
+        assert_eq!(follow_local_fields(false,5,Some(&resized),1696,1200),vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(4,9)]);
+        assert_eq!(screen_sources_with_pending(Some(src.clone()),None).unwrap().current_id,7);
+        assert_eq!(screen_sources_with_pending(Some(src),Some(12345)).unwrap().current_id,7);
+    }
+    #[test]
+    fn screen_switch_response_matches_its_request_and_confirms_on_success(){
+        let mut pending=Some(9);let mut pending_seq=Some(3_000_001);let mut confirmed=false;
+        assert!(!note_screen_switch_response(&mut pending,&mut pending_seq,&mut confirmed,&[(3_000_000,true)]));
+        assert_eq!((pending,pending_seq,confirmed),(Some(9),Some(3_000_001),false));
+        assert!(!note_screen_switch_response(&mut pending,&mut pending_seq,&mut confirmed,&[(3_000_001,false)]));
+        assert_eq!((pending,pending_seq,confirmed),(Some(9),Some(3_000_001),true));
+        assert!(note_screen_switch_response(&mut pending,&mut pending_seq,&mut confirmed,&[(3_000_001,true)]));
+        assert_eq!((pending,pending_seq,confirmed),(None,None,false));
+        let mut none=None;let mut none_seq=None;
+        assert!(!note_screen_switch_response(&mut none,&mut none_seq,&mut confirmed,&[(3_000_001,true)]));
+    }
+    #[test]
+    fn delayed_screen_switch_keeps_its_target_until_its_own_response(){
+        let src=screen_sources();
+        let mut pending=Some(9);let mut pending_seq=Some(101);let mut confirmed=false;
+        assert_eq!(pending_seq,Some(101));
+        assert!(!screen_target_confirmed(pending,confirmed,Some(&src)));
+        pending=Some(7);pending_seq=Some(102);
+        // The old ScreenSources still reports screen 7, equal to the latest target: stale, not confirmation.
+        assert!(!screen_target_confirmed(pending,confirmed,Some(&src)));
+        note_screen_switch_response(&mut pending,&mut pending_seq,&mut confirmed,&[(101,false)]);
+        assert!(!confirmed);
+        let mut screen_nine=src.clone();screen_nine.current_id=9;
+        assert!(!screen_target_confirmed(pending,confirmed,Some(&screen_nine)));
+        note_screen_switch_response(&mut pending,&mut pending_seq,&mut confirmed,&[(102,false)]);
+        assert!(confirmed);
+        assert!(!screen_target_confirmed(pending,confirmed,Some(&screen_nine)));
+        let mut screen_seven=screen_nine.clone();screen_seven.current_id=7;
+        assert!(screen_target_confirmed(pending,confirmed,Some(&screen_seven)));
+    }
+    #[test]
+    fn setting_only_requests_carry_the_screen_target(){
+        let src=screen_sources();
+        assert_eq!(with_screen_target(vec![(2,4)],Some(&src),None),vec![(2,4),(4,7)]);
+        assert_eq!(with_screen_target(vec![(2,4)],Some(&src),Some(9)),vec![(2,4),(4,9)]);
+        assert_eq!(with_screen_target(vec![(4,9),(2,4)],Some(&src),None),vec![(4,9),(2,4)]);
+        assert_eq!(with_screen_target(vec![(2,4)],None,None),vec![(2,4)]);
+    }
+    #[test]
+    fn screen_switch_fields_preserve_follow_modes_and_require_known_id(){
+        let mut src=screen_sources();src.screens[0].display_name="left screen".into();
+        let mut other=src.screens[0].clone();other.id=9;other.display_name="right screen".into();src.screens.push(other);
+        assert_eq!(screen_switch_fields(false,5,true,Some(&src),9,1696,1200),Some(vec![(4,9),(10,3)]));
+        assert_eq!(screen_switch_fields(false,5,false,Some(&src),9,1696,1200),Some(vec![(5,1696),(6,1200),(10,2),(16,1696),(17,1200),(4,9)]));
+        assert_eq!(screen_switch_fields(true,4,false,Some(&src),9,1280,720),Some(vec![(5,1280),(6,720),(10,4),(16,2560),(17,1440),(4,9),(2,4)]));
+        assert_eq!(screen_switch_fields(false,5,true,Some(&src),12345,1696,1200),None);
+        assert_eq!(screen_switch_fields(false,5,true,None,9,1696,1200),None);
+        let mut zero=src.clone();zero.screens[0].id=0;
+        assert!(screen_switch_fields(true,4,false,Some(&zero),0,1280,720).unwrap().contains(&(4,0)));
+        let choices=screen_choices(Some(&src));
+        assert_eq!(choices.iter().map(|c|(c.id,c.name.as_str())).collect::<Vec<_>>(),vec![(7,"left screen"),(9,"right screen")]);
     }
 }
