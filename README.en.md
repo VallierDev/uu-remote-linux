@@ -518,6 +518,7 @@ Common environment variables:
 | `UU_LOGIN_WINDOW=0` | Do not open the login window automatically when credentials are missing |
 | `UU_PORT_MAPPING=0` | Disable port mapping (the official host's controlled-side switch) |
 | `UU_WOL_HELPER=1` | Experimental: act as a remote-boot helper like the official Windows host — report this host's LAN info after sign-in and send a magic packet to the LAN when the cloud asks to wake a PC (verified end to end with a headless Linux host on a NAS and the official iOS controller) |
+| `UU_WOL_TARGET=1` | Experimental: register this Linux host as a Wake-on-LAN target (requires BIOS and wired NIC WOL enabled) — calls `set_support_wol` after sign-in and probes the default gateway's cooperative UU router plugin (`http://<gateway>:16363/router`), reporting this host's LAN info and discovered router info to NetEase so a LAN helper or cooperative router (e.g. Xiaomi AX3600) can wake this host; independent of `UU_WOL_HELPER=1` (which wakes other PCs) and can be enabled alone or together |
 | `UU_USE_PROXY=1` | Share environment HTTP/HTTPS proxy policy between REST and host/viewer WebSocket signaling; proxies are ignored by default |
 
 
