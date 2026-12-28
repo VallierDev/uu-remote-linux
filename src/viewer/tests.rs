@@ -150,7 +150,7 @@ async fn complete_session_uses_loopback_signaling_and_virtual_rtc_through_echo()
             }
         });
         let room:JoinData=serde_json::from_value(json!({"token":"synthetic-room-ticket","signaling_list":[url],"report_token":"synthetic-report","report_url":""})).unwrap();
-        let options=Options{timeout:Duration::from_secs(3),legacy_prefix:false,ready_policy:ReadyPolicy::Explicit,clipboard:super::clipboard::Bridge::new(false)};
+        let options=Options{timeout:Duration::from_secs(3),legacy_prefix:false,ready_policy:ReadyPolicy::Explicit,clipboard:super::clipboard::Bridge::new(false),codec_pref:0};
         let mut session=Session::open(&room,&shape(),"synthetic-device","synthetic-client",options,viewer_settings).await.unwrap();
         assert_eq!(session.peer.channels.len(),5);
         let(tool_io,mut tool_rx)=super::tools::attach(&session.peer).unwrap();

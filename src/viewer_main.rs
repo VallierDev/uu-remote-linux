@@ -95,12 +95,14 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
     #[cfg(feature="viewer-sdl")]
     let mut desktop=if shape.capture_type==1 {
         if matches!(policy,ReadyPolicy::Explicit) {return Err("Desktop manual readiness has no verified activation protocol".into())}
+        let mut window=viewer::sdl::Window::new()?;
         // Library decoding with viewer-ffmpeg (FFmpeg 6.x headers); otherwise an ffmpeg CLI process.
         #[cfg(feature="viewer-ffmpeg")]
         let decoder:Box<dyn viewer::desktop::Decoder>=Box::new(viewer::decoder::Ffmpeg::new()?);
         #[cfg(not(feature="viewer-ffmpeg"))]
-        let decoder:Box<dyn viewer::desktop::Decoder>=Box::new(viewer::decoder_cli::Cli::new()?);
-        Some((viewer::sdl::Window::new()?,decoder))
+        let decoder:Box<dyn viewer::desktop::Decoder>=Box::new(viewer::decoder_cli::Cli::new_with_mode(window.state().decode_mode)?);
+        window.set_decode_mode_supported(decoder.supports_decode_mode());
+        Some((window,decoder))
     }else{None};
     let creds=credentials()?;
     let api=Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base());
@@ -131,7 +133,11 @@ async fn desktop_command(args:&[String],code:Option<String>)->Result<(),String> 
     #[cfg(not(feature="viewer-sdl"))]
     let mut clipboard=clipboard::Bridge::new(shape.capture_type==1);
     clipboard.set_target_mac(target_mac.ok());
-    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:legacy,ready_policy:policy,clipboard};
+    #[cfg(feature="viewer-sdl")]
+    let codec_pref=desktop.as_ref().map_or(0,|(window,_)|window.state().codec_pref);
+    #[cfg(not(feature="viewer-sdl"))]
+    let codec_pref=0u8;
+    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:legacy,ready_policy:policy,clipboard,codec_pref};
     let mut session=wait!(i18n::s("正在建立安全连接…","Establishing a secure connection…"),Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()))?;
     #[cfg(feature="viewer-sdl")]
     let result=if let Some((window,decoder))=desktop.as_mut(){viewer::sdl::run(&mut session,window,decoder.as_mut(),view_only,&args[1]).await}else{session.run().await};
@@ -232,7 +238,7 @@ async fn type_command(args:&[String])->Result<(),String>{
     let char_count=secret.chars_count();
     drop(secret);
     log::info!("Secure input prepared (new session): chars={} events={} delay_ms={} mac={}", char_count, event_count, delay.as_millis(), mac);
-    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
+    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false),codec_pref:0};
     let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;
     let result=viewer::secure_input::run_session(&mut session,actions.as_slice(),delay).await;
     session.close().await;
@@ -320,7 +326,7 @@ async fn tool_command(args:&[String])->Result<(),String>{
     let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base());
     let room=api.join(&args[1],false,true).await.map_err(|e|e.to_string())?;
     // Match the existing UI connection framing (9bb42d5); the host tolerates this prefix.
-    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
+    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false),codec_pref:0};
     let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;
     let result=async{
         let(io,rx)=viewer::tools::attach(&session.peer)?;
@@ -349,7 +355,7 @@ async fn power_command(args:&[String])->Result<(),String>{
     shape.capture_type=5;shape.feature_flag.clear();
     let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base());
     let room=api.join(&args[1],false,true).await.map_err(|e|e.to_string())?;
-    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
+    let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false),codec_pref:0};
     let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;
     let result=viewer::power::run(&mut session,action).await;
     session.close().await;

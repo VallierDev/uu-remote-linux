@@ -4,12 +4,14 @@ use std::{sync::atomic::Ordering,time::Duration};
 use tokio::sync::mpsc;
 use webrtc::api::setting_engine::SettingEngine;
 
-pub struct Options {pub timeout:Duration,pub legacy_prefix:bool,pub ready_policy:ReadyPolicy,pub clipboard:super::clipboard::Bridge}
+pub struct Options {pub timeout:Duration,pub legacy_prefix:bool,pub ready_policy:ReadyPolicy,pub clipboard:super::clipboard::Bridge,pub codec_pref:u8}
 pub struct Session {pub peer:Peer,signal:Signal,candidates:mpsc::Receiver<Value>,policy:ReadyPolicy}
 impl Session {
     pub async fn open(room:&JoinData,shape:&Shape,device:&str,client:&str,options:Options,settings:SettingEngine)->Result<Self,String> {
         shape.validate_session()?;
-        let shape=shape.video_preferences(std::env::var("UU_VIEWER_CODEC").is_ok_and(|v|v.eq_ignore_ascii_case("h264")));
+        // The saved Video codec choice wins over UU_VIEWER_CODEC; Auto (0) still honours the env var.
+        let codec_choice=match options.codec_pref {1=>"h264".to_owned(),2=>"h265".to_owned(),_=>std::env::var("UU_VIEWER_CODEC").unwrap_or_default()};
+        let shape=shape.video_preferences_for(&codec_choice);
         shape.validate_session()?;
         let app=wire::uuid();let ice=hex::encode(rand::random::<[u8;16]>());
         let timeout=if room.ws_connect_timeout_ms>0 {Duration::from_millis(room.ws_connect_timeout_ms as u64)}else{options.timeout};

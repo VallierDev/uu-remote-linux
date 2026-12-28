@@ -52,11 +52,21 @@ impl Desktop {
 /// `content` is the source picture size inside the (possibly padded) RGB canvas; None = full frame.
 pub struct Frame { pub width:u32, pub height:u32, pub rgb:Vec<u8>, pub content:Option<(u32,u32)> }
 pub trait Decoder { fn set_codec(&mut self,codec:super::media::Codec)->Result<(),String>; fn decode(&mut self, au:&[u8])->Result<Vec<Frame>,String>; fn reset(&mut self);
+    /// Select the video decoder backend when the implementation supports it:
+    /// 0 = auto (prefer hardware), 1 = hardware (VAAPI), 2 = software (FFmpeg).
+    fn set_decode_mode(&mut self,_mode:u8)->Result<(),String>{Ok(())}
+    /// Whether this decoder implements `set_decode_mode` with real backend choices.
+    fn supports_decode_mode(&self)->bool {false}
     /// Explicit decoder evidence that startup parameters are missing, not merely slow output.
     fn missing_startup_parameters(&self)->bool {false}
     /// Frames finished since the last call, without new input; an asynchronous decoder
     /// returns a picture here instead of holding it until the next access unit arrives.
-    fn poll(&mut self)->Vec<Frame> {Vec::new()} }
+    fn poll(&mut self)->Vec<Frame> {Vec::new()}
+    /// True when the decoder is currently using hardware (VAAPI) decoding.
+    fn hardware_active(&self)->bool {false}
+    /// One-shot: a software fallback lost an unconfirmed recovery picture; the caller must
+    /// request a fresh key frame and re-arm its gate.
+    fn take_recovery_request(&mut self)->bool {false} }
 pub trait FrameSink { fn present(&mut self,frame:&Frame)->Result<(),String>; }
 pub const STARTUP_PARAMETERS_MISSING:&str="viewer startup video parameters missing";
 #[derive(Default)]
@@ -91,20 +101,36 @@ fn h264_i_slice(rbsp:&[u8])->bool {
     };
     ue().is_some() && matches!(ue(),Some(2|7))
 }
+/// True when an access unit only carries parameter-set NALs (H.264 SPS/PPS; H.265 VPS/SPS/PPS).
+/// They contain no picture and need no reference frame, so KeyGate must let them reach the decoder
+/// and its parameter-set cache even while it waits for a random access point.
+fn is_parameter_set_au(codec:super::media::Codec,au:&[u8])->bool {
+    let mut i=0;let mut found=false;
+    while i+3<au.len() {
+        let start=if au[i..].starts_with(&[0,0,0,1]) {i+4} else if au[i..].starts_with(&[0,0,1]) {i+3} else {i+=1;continue};
+        let Some(&b)=au.get(start) else {break};
+        let parameter_set=match codec {super::media::Codec::H264=>matches!(b&0x1f,7|8),super::media::Codec::H265=>matches!((b>>1)&0x3f,32|33|34)};
+        if !parameter_set {return false}
+        found=true;i=start+1;
+    }
+    found
+}
 /// After a local reset, holds back pictures until a restart point arrives, but never longer
 /// than `limit`: a host that ignores PLI must not leave the window blank (#136).
 pub struct KeyGate { since:Option<std::time::Instant>, limit:std::time::Duration }
 impl KeyGate {
     pub fn new()->Self {Self{since:None,limit:std::time::Duration::from_millis(1500)}}
     pub fn arm(&mut self) {self.since.get_or_insert_with(std::time::Instant::now);}
-    /// False = drop this unit and keep asking for a key frame.
+    /// False = drop this unit and keep asking for a key frame. Parameter-set-only units pass
+    /// without clearing the wait (a post-switch resolution change sends new SPS/PPS first).
     pub fn admit(&mut self,codec:super::media::Codec,au:&[u8])->bool {
         let Some(since)=self.since else {return true};
         let timed_out=since.elapsed()>=self.limit;
         if timed_out || is_key_frame(codec,au) {
             if timed_out {log::debug!("Viewer desktop: no key frame within {:?} after reset; decoding on",self.limit);}
             self.since=None;true
-        } else {false}
+        } else if is_parameter_set_au(codec,au) {true}
+        else {false}
     }
 }
 fn present(sink:&mut dyn FrameSink,frame:&Frame)->Result<(),String> {
@@ -145,13 +171,15 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         if !gate.admit(au.codec,&au.data) {diagnose_au(2,au.codec,&au.data);diagnose_event(2);desktop.pli.store(true,Ordering::Release);}
         else {
             decoder.set_codec(au.codec)?;codec=Some(au.codec);
-            if let Some(frame)=decode(decoder,&au.data,au.codec,&desktop.pli).pop() {newest=Some(frame);}
+            let mut frames=decode(decoder,&au.data,au.codec,&desktop.pli);
+            if let Some(frame)=frames.pop() {newest=Some(frame);}
         }
         // A soft budget between calls: an in-progress decoder call cannot be interrupted.
         if elapsed()>=std::time::Duration::from_millis(4) {break}
     }
     // Asynchronous decoders may finish a picture even when no new input has arrived.
     if let Some(frame)=decoder.poll().pop() {newest=Some(frame);}
+    if decoder.take_recovery_request() {gate.arm();desktop.pli.store(true,Ordering::Release);}
     if let Some(frame)=newest {present(sink,&frame)?;}
     Ok(codec)
 }
@@ -189,6 +217,34 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         g.arm();assert!(!g.admit(Codec::H264,&p));
         assert!(g.admit(Codec::H264,&[0,0,0,1,0x65,0x88]));assert!(g.admit(Codec::H264,&p));
         g.limit=std::time::Duration::ZERO;g.arm();assert!(g.admit(Codec::H264,&p));
+    }
+    #[test] fn key_gate_admits_parameter_sets_without_clearing_the_wait(){
+        use crate::viewer::media::Codec;
+        let mut g=super::KeyGate::new();g.arm();
+        let sps=[0,0,0,1,0x67,0x42,0x00,0x0a];let pps=[0,0,0,1,0x68,0xce];
+        assert!(super::is_parameter_set_au(Codec::H264,&sps));assert!(super::is_parameter_set_au(Codec::H264,&pps));
+        assert!(g.admit(Codec::H264,&sps));assert!(g.admit(Codec::H264,&pps));
+        assert!(!g.admit(Codec::H264,&[0,0,0,1,0x41,0b1001_1000]));
+        assert!(g.admit(Codec::H264,&[0,0,0,1,0x65,0x88]));
+        let mut h=super::KeyGate::new();h.arm();assert!(h.admit(Codec::H265,&[0,0,0,1,0x40,1]));
+        assert!(!super::is_parameter_set_au(Codec::H264,&[0,0,0,1,0x65,0x88]));
+    }
+    #[test] fn parameter_sets_reach_decoder_while_key_gate_waits(){
+        struct SeenDec(Vec<Vec<u8>>);
+        impl Decoder for SeenDec {
+            fn set_codec(&mut self,_:crate::viewer::media::Codec)->Result<(),String>{Ok(())}
+            fn decode(&mut self,au:&[u8])->Result<Vec<Frame>,String>{self.0.push(au.to_vec());Ok(vec![])}
+            fn reset(&mut self){}
+        }
+        let desktop=Desktop::default();let mut d=SeenDec(Vec::new());let mut s=Sink(0);let mut gate=KeyGate::new();gate.arm();
+        let sps=vec![0,0,0,1,0x67,0x42,0x00,0x0a];
+        enqueue(&desktop,AccessUnit{codec:Codec::H264,data:sps.clone(),reset_before:false});
+        pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
+        assert_eq!(d.0.first(),Some(&sps));
+        assert!(!gate.admit(Codec::H264,&[0,0,0,1,0x41,0b1001_1000]));
+        enqueue(&desktop,AccessUnit{codec:Codec::H264,data:vec![0,0,0,1,0x65,0x88],reset_before:false});
+        pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
+        assert_eq!(d.0.len(),2);
     }
     use super::*;
     struct Mock(bool);impl Decoder for Mock {fn set_codec(&mut self,_:crate::viewer::media::Codec)->Result<(),String>{Ok(())} fn decode(&mut self,_:&[u8])->Result<Vec<Frame>,String>{if self.0{Err("synthetic".into())}else{Ok(vec![Frame{width:1,height:1,rgb:vec![0;3],content:None}])}} fn reset(&mut self){self.0=false;}}
@@ -269,6 +325,25 @@ fn pump_with_elapsed(desktop:&Desktop,decoder:&mut dyn Decoder,sink:&mut dyn Fra
         pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();assert_eq!(s.0,vec![102,104]);
         enqueue(&desktop,unit(105,false));d.pending=vec![picture(206)];
         pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();assert_eq!(s.0,vec![102,104,206]);
+    }
+    #[test] fn software_fallback_recovery_request_rearms_the_gate_and_requests_pli(){
+        struct Recovering{calls:u32,request:bool}
+        impl Decoder for Recovering {
+            fn set_codec(&mut self,_:Codec)->Result<(),String>{Ok(())}
+            fn decode(&mut self,_:&[u8])->Result<Vec<Frame>,String>{self.calls+=1;Ok(vec![])}
+            fn reset(&mut self){}
+            fn take_recovery_request(&mut self)->bool{std::mem::take(&mut self.request)}
+        }
+        let desktop=Desktop::default();let mut d=Recovering{calls:0,request:true};let mut s=Sink(0);let mut gate=KeyGate::new();
+        enqueue(&desktop,unit(0,true));
+        pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
+        assert_eq!(d.calls,1);assert!(desktop.pli.load(Ordering::Acquire));assert!(gate.since.is_some());
+        enqueue(&desktop,unit(1,false));
+        pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
+        assert_eq!(d.calls,1);
+        enqueue(&desktop,unit(2,true));
+        pump_with_elapsed(&desktop,&mut d,&mut s,&mut gate,||Duration::ZERO).unwrap();
+        assert_eq!(d.calls,2);
     }
     #[test] fn actual_queue_loss_still_resets_and_waits_for_a_key_frame(){
         let desktop=Desktop{units:Latest::new(8),..Default::default()};let mut d=BatchDecoder::default();let mut s=Pictures::default();let mut gate=KeyGate::new();

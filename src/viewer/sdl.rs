@@ -624,6 +624,7 @@ impl Window {
             hud::Command::Quality(_)|hud::Command::Fps(_)|hud::Command::Chroma(_)|hud::Command::FollowRemote(_)
             |hud::Command::OneToOne(_)|hud::Command::Stats(_)|hud::Command::HideTab(_)
             |hud::Command::GrabKeys(_)|hud::Command::MacShortcuts(_)|hud::Command::FollowNaturalScroll(_)
+            |hud::Command::DecodeMode(_)|hud::Command::CodecPref(_)
         ) {
             let _=self.reload_shortcut_prefs_if_changed();
         }
@@ -655,6 +656,8 @@ impl Window {
                 hud::Command::ShortcutSettings=>self.shortcut_settings=true,
                 hud::Command::FollowNaturalScroll(b)=>{st.follow_natural_scroll=b;should_persist=true},
                 hud::Command::Screen(_)=>{},
+                hud::Command::DecodeMode(m)=>{st.decode_mode=m;should_persist=true},
+                hud::Command::CodecPref(c)=>{st.codec_pref=c;should_persist=true},
                 hud::Command::Fullscreen=>{
                     st.fullscreen^=true;let mode=if st.fullscreen{sdl2::video::FullscreenType::Desktop}else{sdl2::video::FullscreenType::Off};
                     let _=self.canvas.window_mut().set_fullscreen(mode);
@@ -683,6 +686,7 @@ impl Window {
         if self.chrome.state.screens==choices&&self.chrome.state.current_screen==current {return false}
         self.chrome.state.screens=choices;self.chrome.state.current_screen=current;true
     }
+    pub fn set_decode_mode_supported(&mut self,supported:bool){self.chrome.state.decode_mode_supported=supported;}
     pub fn sync_chroma(&mut self,chroma:u32){if chroma!=0 {self.chrome.state.chroma=chroma;}}
     pub fn set_stage(&mut self,stage:&str){self.chrome.stage=stage.into();}
     pub fn window_size(&self)->(u32,u32){self.canvas.window().size()}
@@ -1491,6 +1495,13 @@ fn screen_switch_fields(mac:bool,quality:u64,follow_remote:bool,screens:Option<&
     if !fields.iter().any(|(field,_)|*field==4) {fields.push((4,u64::from(id)));}
     Some(fields)
 }
+/// A decode-mode switch before the first picture has no decoder state to discard and no
+/// reference chain to protect: arming KeyGate would drop the host's initial SPS/PPS before
+/// remember_parameter_sets() can cache them. Only re-arm after a picture was shown.
+fn arm_decode_mode_switch(desktop:&super::desktop::Desktop,gate:&mut super::desktop::KeyGate,has_picture:bool) {
+    if has_picture {desktop.reset.store(true,std::sync::atomic::Ordering::Release);gate.arm();}
+    desktop.pli.store(true,std::sync::atomic::Ordering::Release);
+}
 pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super::desktop::Decoder,view_only:bool,device:&str)->Result<(),String>{
     #[cfg(uu_gtk)]
     let mut files:Option<tokio::task::JoinHandle<Result<(),String>>>=None;
@@ -1537,11 +1548,13 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
     let mut stats_tick=tokio::time::interval(std::time::Duration::from_secs(1));
     let deadline=tokio::time::sleep(std::time::Duration::from_secs(30));tokio::pin!(deadline);
     window.set_stage(crate::i18n::s("正在传输画面…","Waiting for the remote picture…"));
+    if let Err(e)=decoder.set_decode_mode(window.state().decode_mode) { log::warn!("Viewer decode mode switch failed: {e}"); }
     if let Some(playback)=audio.as_mut(){playback.volume=window.state().volume;}
     window.sync_keyboard_grab();
     let started=std::time::Instant::now();let mut seq=3_000_000u64;
     let mut last=(0u64,0u64,0u64,0u64,std::time::Instant::now());
     let mut codec_name="--";
+    let mut decode_hw:Option<bool>=None;
     // After a local drop the decoder has no reference picture; P-frames would only smear blocks.
     let mut key_gate=super::desktop::KeyGate::new();
     let mut next_thumb=std::time::Instant::now()+std::time::Duration::from_secs(5);
@@ -1603,9 +1616,10 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if std::env::var("UU_VIEWER_DIAGNOSTICS").as_deref()==Ok("1") {super::desktop::diagnose_report();log::info!("DIAG network route={} rtt_ms={:?} video_received={} video_expected={}",route,rtt_ms,now.2,now.3);}
                 window.sync_chroma(o.chroma.load(r));
                 let size=window.last_frame.as_ref().map_or((0,0),|f|f.content.unwrap_or((f.width,f.height)));
+                decode_hw=Some(decoder.hardware_active());
                 window.set_net(hud::NetStats{elapsed:started.elapsed().as_secs(),route,fps:((now.0-last.0) as f64/secs).round() as u32,
                     kbps:(now.1-last.1) as f64*8./1000./secs,rtt_ms,loss:if expected>0 {lost as f64*100./expected as f64} else {0.},size,
-                    codec:codec_name,chroma:window.state().chroma});
+                    codec:codec_name,chroma:window.state().chroma,decode_hw});
                 last=now;
                 if std::time::Instant::now()>=next_thumb { if let Some(frame)=window.last_frame.as_ref() {
                     if let Err(e)=super::thumbs::save(device,frame){log::debug!("Viewer thumbnail not saved: {e}");}
@@ -1685,6 +1699,20 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                         hud::Command::Watch(on)=>{messages.extend(input.release_all());input.set_view_only(on||view_only);None},
                         hud::Command::FollowNaturalScroll(on)=>{input.set_follow_natural_scroll(on);None},
                         hud::Command::MacShortcuts(on)=>{messages.extend(input.set_mac_shortcuts(on));None},
+                        hud::Command::DecodeMode(mode)=>{
+                            match decoder.set_decode_mode(mode) {
+                                Ok(())=>{
+                                    arm_decode_mode_switch(&session.peer.desktop,&mut key_gate,window.has_picture());
+                                    log::info!("Viewer decode mode: {}",match mode{0=>"auto (prefer hardware)",1=>"hardware (VAAPI)",2=>"software (FFmpeg)",_=>"unknown"});
+                                }
+                                Err(e)=>log::warn!("Viewer decode mode switch failed: {e}"),
+                            }
+                            None
+                        },
+                        hud::Command::CodecPref(pref)=>{
+                            log::info!("Viewer codec preference: {} (applies on next connection)",match pref{1=>"H.264",2=>"H.265",_=>"auto"});
+                            None
+                        },
                         hud::Command::Disconnect=>return Ok(()),
                         _=>None,
                     };
@@ -1760,6 +1788,7 @@ pub async fn run(session:&mut Session,window:&mut Window,decoder:&mut dyn super:
                 if quit{return Ok(())}
                 if let Some(codec)=super::desktop::pump(&session.peer.desktop,decoder,window,&mut key_gate)? {
                     codec_name=if codec==super::media::Codec::H265 {"H.265"} else {"H.264"};
+                    decode_hw=Some(decoder.hardware_active());
                 }
             }
         }}
@@ -3314,6 +3343,21 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         let disk=shortcut_prefs::load_from_path(&prefs_file);
         assert_eq!(disk.local_shortcuts.len(),PRESET_OMARCHY_MAC.len());
         assert_eq!(disk.remote_shortcuts,vec!["Super+Tab".to_owned()]);
+
+        // New video preference commands persist too, so they must also reload the external
+        // shortcut config before saving or they would overwrite a just-saved whitelist edit.
+        let added=ext.add_text(ListKind::RemoteWhitelist,"Super+Shift+Z").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+        window.command(hud::Command::DecodeMode(2));
+        let disk=shortcut_prefs::load_from_path(&prefs_file);
+        assert!(disk.remote_shortcuts.contains(&added));
+        assert_eq!(window.state().decode_mode,2);
+        let added=ext.add_text(ListKind::RemoteWhitelist,"Super+Shift+Y").unwrap();
+        shortcut_prefs::save_to_path(&prefs_file,&ext).unwrap();
+        window.command(hud::Command::CodecPref(1));
+        let disk=shortcut_prefs::load_from_path(&prefs_file);
+        assert!(disk.remote_shortcuts.contains(&added));
+        assert_eq!(window.state().codec_pref,1);
     }
 }
 
@@ -3408,5 +3452,19 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
         assert!(screen_switch_fields(true,4,false,Some(&zero),0,1280,720).unwrap().contains(&(4,0)));
         let choices=screen_choices(Some(&src));
         assert_eq!(choices.iter().map(|c|(c.id,c.name.as_str())).collect::<Vec<_>>(),vec![(7,"left screen"),(9,"right screen")]);
+    }
+    #[test]
+    fn decode_mode_switch_before_picture_does_not_arm_key_gate(){
+        let desktop=super::super::desktop::Desktop::default();
+        let mut gate=super::super::desktop::KeyGate::new();
+        arm_decode_mode_switch(&desktop,&mut gate,false);
+        assert!(!desktop.reset.load(std::sync::atomic::Ordering::Acquire));
+        assert!(desktop.pli.load(std::sync::atomic::Ordering::Acquire));
+        assert!(gate.admit(super::super::media::Codec::H264,&[0,0,0,1,0x41]));
+        let desktop=super::super::desktop::Desktop::default();
+        let mut gate=super::super::desktop::KeyGate::new();
+        arm_decode_mode_switch(&desktop,&mut gate,true);
+        assert!(desktop.reset.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!gate.admit(super::super::media::Codec::H264,&[0,0,0,1,0x41]));
     }
 }
