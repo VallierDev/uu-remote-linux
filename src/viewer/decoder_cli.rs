@@ -11,22 +11,29 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::mpsc::{Receiver,TryRecvError};
 
-pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<Frame>, fixed:Option<(u32,u32)>, missing_parameters:Arc<AtomicBool>, produced:Arc<AtomicBool> }
+pub struct Cli { child:Child, input:Option<ChildStdin>, codec:Codec, frames:Receiver<Frame>, fixed:Option<(u32,u32)>, missing_parameters:Arc<AtomicBool>, produced:Arc<AtomicBool>, hardware_active:Arc<AtomicBool>, decode_mode:u8, hardware_attempted:bool, cached_parameters:Vec<Vec<u8>>, replay_parameters:bool, pending_aus:Vec<Vec<u8>>, recovery_requested:bool }
 
 impl Cli {
     /// `UU_VIEWER_SIZE=WxH` scales into a fixed canvas (default: native size); `UU_VIEWER_FFMPEG` the binary.
-    pub fn new()->Result<Self,String> {
+    pub fn new()->Result<Self,String> { Self::new_with_mode(0) }
+    pub fn new_with_mode(decode_mode:u8)->Result<Self,String> {
         let fixed=std::env::var("UU_VIEWER_SIZE").ok()
             .and_then(|v|{let (w,h)=v.split_once('x')?;Some((w.parse().ok()?,h.parse().ok()?))})
             .filter(|&(w,h):&(u32,u32)|(16..=8192).contains(&w)&&(16..=8192).contains(&h)&&w%2==0&&h%2==0);
-        Self::with_codec(Codec::H264,fixed)
+        Self::with_codec_mode(Codec::H264,fixed,decode_mode)
     }
-    fn with_codec(codec:Codec,fixed:Option<(u32,u32)>)->Result<Self,String> {
+    fn with_codec(codec:Codec,fixed:Option<(u32,u32)>)->Result<Self,String> { Self::with_codec_mode(codec,fixed,2) }
+    fn with_codec_mode(codec:Codec,fixed:Option<(u32,u32)>,decode_mode:u8)->Result<Self,String> {
         let ffmpeg=std::env::var("UU_VIEWER_FFMPEG").unwrap_or_else(|_|"ffmpeg".into());
         let mut filter=fixed.map(|(width,height)|format!("showinfo@uu_source=checksum=0,scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,")).unwrap_or_default();
         filter.push_str("format=pix_fmts=rgb24,showinfo@uu_frame=checksum=0");
         let passthrough=passthrough_args(&ffmpeg);
         let mut command=Command::new(&ffmpeg);
+        let hardware=decode_mode==1||(decode_mode==0&&std::path::Path::new(&vaapi_device()).exists());
+        if hardware {
+            let device=vaapi_device();
+            command.args(["-hwaccel","vaapi","-vaapi_device",&device]);
+        }
         // Keep packets consumed by the 32-byte probe: they can contain the stream's only IDR.
         command.args(["-hide_banner","-loglevel","info","-nostats","-nostdin","-threads","1","-probesize","32","-analyzeduration","0",
                 "-flags","low_delay","-f",codec.demuxer(),"-i","pipe:0","-an","-vf",&filter]);
@@ -41,16 +48,21 @@ impl Cli {
         let input=child.stdin.take().ok_or("ffmpeg stdin missing")?;
         let mut output=child.stdout.take().ok_or("ffmpeg stdout missing")?;
         let missing_parameters=Arc::new(AtomicBool::new(false));let produced=Arc::new(AtomicBool::new(false));
+        let hardware_active=Arc::new(AtomicBool::new(hardware));
         // showinfo emits one size before each RGB frame, including after filter reinitialization.
         // Keep only dimensions, not FFmpeg's other metadata, and bound the metadata backlog too.
         let (size_tx,size_rx)=std::sync::mpsc::sync_channel::<(u32,u32,Option<(u32,u32)>)>(64);
         if let Some(stderr)=child.stderr.take() {
             let missing=missing_parameters.clone();
+            let hw=hardware_active.clone();
             let _=std::thread::Builder::new().name("uu-viewer-ffmpeg-info".into()).spawn(move||{
                 let mut source=None;
                 for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
                     if is_missing_parameter_error(&line) && !missing.swap(true,Ordering::AcqRel) {
                         log::warn!("Viewer decoder: missing video parameter sets; waiting for a decodable startup picture");
+                    }
+                    if is_vaapi_setup_error(&line) && hw.swap(false,Ordering::AcqRel) {
+                        log::warn!("Viewer decoder: VAAPI setup failed");
                     }
                     if fixed.is_some() {if let Some(size)=parse_frame_size(&line,"uu_source") {source=Some(size);}}
                     if let Some((w,h))=parse_frame_size(&line,"uu_frame") {
@@ -73,11 +85,66 @@ impl Cli {
                 match tx.try_send(Frame{width,height,rgb:frame,content}) { Ok(())|Err(std::sync::mpsc::TrySendError::Full(_))=>{}, Err(_)=>break }
             }
         }).map_err(|e|format!("Decoder reader: {e}"))?;
-        Ok(Self{child,input:Some(input),codec,frames,fixed,missing_parameters,produced})
+        Ok(Self{child,input:Some(input),codec,frames,fixed,missing_parameters,produced,hardware_active,decode_mode,hardware_attempted:hardware,cached_parameters:Vec::new(),replay_parameters:false,pending_aus:Vec::new(),recovery_requested:false})
     }
 }
 fn is_missing_parameter_error(line:&str)->bool {line.contains("non-existing PPS") || line.contains("SPS unavailable") || line.contains("PPS id out of range")}
+fn is_vaapi_setup_error(line:&str)->bool {let line=line.to_ascii_lowercase();line.contains("vaapi")&&(line.contains("failed")||line.contains("error")||line.contains("no va display"))}
 
+fn is_parameter_set(codec:Codec,nal:&[u8])->bool {
+    if nal.is_empty() {return false}
+    match codec {Codec::H264=>matches!(nal[0]&0x1f,7|8),Codec::H265=>matches!((nal[0]>>1)&0x3f,32|33|34)}
+}
+/// True when an access unit carries a picture slice, not merely parameter sets.
+fn contains_slice(codec:Codec,au:&[u8])->bool {
+    let mut i=0;
+    while i+3<au.len() {
+        let start=if au[i..].starts_with(&[0,0,0,1]) {i+4} else if au[i..].starts_with(&[0,0,1]) {i+3} else {i+=1;continue};
+        if let Some(&b)=au.get(start) {
+            let slice=match codec {Codec::H264=>matches!(b&0x1f,1..=5),Codec::H265=>matches!((b>>1)&0x3f,0..=9|16..=21)};
+            if slice {return true}
+        }
+        i=start;
+    }
+    false
+}
+/// Annex-B parameter sets from an access unit, kept to replay them into a rebuilt decoder.
+fn collect_parameter_sets(codec:Codec,au:&[u8])->Vec<Vec<u8>> {
+    let mut out=Vec::new();let mut i=0;
+    while i+3<au.len() {
+        let start=if au[i..].starts_with(&[0,0,0,1]) {i+4} else if au[i..].starts_with(&[0,0,1]) {i+3} else {i+=1;continue};
+        let mut end=start;
+        while end<au.len() && !((end+3<au.len()&&&au[end..end+4]==[0,0,0,1])||(end+2<au.len()&&&au[end..end+3]==[0,0,1])) {end+=1}
+        if is_parameter_set(codec,&au[start..end]) {let mut v=vec![0,0,0,1];v.extend_from_slice(&au[start..end]);out.push(v);}
+        i=end;
+    }
+    out
+}
+
+struct BitReader<'a>{data:&'a [u8],at:usize}
+impl<'a> BitReader<'a>{
+    fn new(data:&'a [u8])->Self{Self{data,at:0}}
+    fn bit(&mut self)->Option<u8>{if self.at/8>=self.data.len(){return None}let bit=(self.data[self.at/8]>>(7-self.at%8))&1;self.at+=1;Some(bit)}
+    fn bits(&mut self,n:usize)->Option<u32>{let mut v=0u32;for _ in 0..n {v=(v<<1)|u32::from(self.bit()?);}Some(v)}
+    fn skip(&mut self,n:usize)->Option<()>{for _ in 0..n{self.bit()?;}Some(())}
+    fn ue(&mut self)->Option<u32>{let mut zeros=0usize;while self.bit()?==0 {zeros+=1;if zeros>31{return None}}let mut v=0u32;for _ in 0..zeros{v=(v<<1)|u32::from(self.bit()?);}Some((1u32<<zeros)-1+v)}
+}
+fn rbsp(data:&[u8])->Vec<u8>{let mut out=Vec::with_capacity(data.len());let mut zeros=0;for &b in data {if zeros>=2&&b==3 {zeros=0;continue}out.push(b);if b==0{zeros+=1}else{zeros=0}}out}
+/// The parameter-set id used as the cache key: H.264 SPS/PPS and H.265 VPS/SPS/PPS.
+fn parameter_set_id(codec:Codec,nal:&[u8])->Option<u32>{
+    let (typ,body)=match codec {Codec::H264 if !nal.is_empty()=>(nal[0]&0x1f,&nal[1..]),Codec::H265 if nal.len()>1=>((nal[0]>>1)&0x3f,&nal[2..]),_=>return None};
+    let data=rbsp(body);let mut r=BitReader::new(&data);
+    if codec==Codec::H264 {match typ {7=>{r.bits(8)?;r.bits(8)?;r.bits(8)?;r.ue()},8=>r.ue(),_=>None}}
+    else {match typ {32=>r.bits(4),33=>{r.bits(4)?;let max=r.bits(3)?;r.bit()?;r.skip(96)?;if max>0{return None}r.ue()},34=>r.ue(),_=>None}}
+}
+fn parameter_set_key(codec:Codec,nal:&[u8])->(u8,u32) {
+    let at=nal.windows(3).position(|w|w==[0,0,1]).map_or(0,|i|i+3);
+    let bytes=nal.get(at..).unwrap_or(&[]);
+    let kind=match codec {Codec::H264=>bytes.first().map_or(0,|b|b&0x1f),Codec::H265=>bytes.first().map_or(0,|b|(b>>1)&0x3f)};
+    (kind,parameter_set_id(codec,bytes).unwrap_or(u32::MAX))
+}
+
+fn vaapi_device()->String {std::env::var("UU_VAAPI_DEVICE").unwrap_or_else(|_|"/dev/dri/renderD128".into())}
 /// Only our named filter's per-frame record counts; setup/side-data lines are not RGB frames.
 fn parse_frame_size(line:&str,name:&str)->Option<(u32,u32)> {
     let rest=line.strip_prefix("[showinfo@")?.strip_prefix(name)?.strip_prefix(" @ ")?;
@@ -107,21 +174,103 @@ fn passthrough_args(ffmpeg:&str)->(&'static str,&'static str) {
 
 impl Decoder for Cli {
     fn missing_startup_parameters(&self)->bool {self.missing_parameters.load(Ordering::Acquire)&&!self.produced.load(Ordering::Acquire)}
+    fn hardware_active(&self)->bool {self.hardware_active.load(Ordering::Acquire)}
+    fn supports_decode_mode(&self)->bool {true}
+    fn take_recovery_request(&mut self)->bool {let requested=std::mem::take(&mut self.recovery_requested);requested&&!self.produced.load(Ordering::Acquire)}
     fn set_codec(&mut self,codec:Codec)->Result<(),String>{
-        if self.codec!=codec {*self=Self::with_codec(codec,self.fixed)?;}Ok(())
+        if self.codec!=codec {*self=Self::with_codec_mode(codec,self.fixed,self.decode_mode)?;}Ok(())
+    }
+    fn set_decode_mode(&mut self,mode:u8)->Result<(),String>{
+        if self.decode_mode!=mode {self.rebuild_with_mode(mode)?;}Ok(())
     }
     fn reset(&mut self) {}
     fn decode(&mut self,au:&[u8])->Result<Vec<Frame>,String> {
+        self.note_unconfirmed(au);
+        self.remember_parameter_sets(au);
+        if self.can_software_fallback() && self.child.try_wait().ok().flatten().is_some() {
+            log::warn!("Viewer decoder: VAAPI process exited before its first picture; rebuilding with software decoding");
+            self.rebuild_with_mode(2)?;
+            return self.finish_software_fallback();
+        }
+        match self.write_au(au) {
+            Ok(frames)=>{
+                if frames.is_empty() && self.can_software_fallback() && self.child.try_wait().ok().flatten().is_some() {
+                    log::warn!("Viewer decoder: VAAPI process exited before its first picture; rebuilding with software decoding");
+                    self.rebuild_with_mode(2)?;
+                    return self.finish_software_fallback();
+                }
+                Ok(frames)
+            }
+            Err(_) if self.can_software_fallback()=>{
+                log::warn!("Viewer decoder: VAAPI setup failed; rebuilding with software decoding");
+                self.rebuild_with_mode(2)?;
+                self.finish_software_fallback()
+            }
+            result=>result,
+        }
+    }
+    fn poll(&mut self)->Vec<Frame> {
+        if self.produced.load(Ordering::Acquire) {self.pending_aus.clear();}
+        let frames=self.take_frames();
+        let empty=frames.as_ref().is_err()||frames.as_ref().is_ok_and(|f|f.is_empty());
+        if empty && self.can_software_fallback() && (frames.is_err() || self.child.try_wait().ok().flatten().is_some()) {
+            log::warn!("Viewer decoder: VAAPI process exited before its first picture; rebuilding with software decoding");
+            if self.rebuild_with_mode(2).is_ok() {return self.finish_software_fallback().unwrap_or_default();}
+            return Vec::new();
+        }
+        frames.unwrap_or_default()
+    }
+}
+impl Cli {
+    fn rebuild_with_mode(&mut self,mode:u8)->Result<(),String>{
+        let cached=std::mem::take(&mut self.cached_parameters);
+        let pending=if self.produced.load(Ordering::Acquire){Vec::new()}else{std::mem::take(&mut self.pending_aus)};
+        let mut next=Self::with_codec_mode(self.codec,self.fixed,mode)?;
+        next.cached_parameters=cached;next.replay_parameters=!next.cached_parameters.is_empty();
+        next.pending_aus=pending;
+        *self=next;Ok(())
+    }
+    /// Keep access units sent before this decoder has shown a picture. A VAAPI process can
+    /// accept a recovery key frame on its pipe and only then exit asynchronously; replaying
+    /// the pending units into the rebuilt software decoder recovers that lost key frame.
+    fn note_unconfirmed(&mut self,au:&[u8]) {
+        if self.produced.load(Ordering::Acquire) {self.pending_aus.clear();return}
+        if self.hardware_attempted {
+            self.pending_aus.push(au.to_vec());
+            if self.pending_aus.len()>32 {self.pending_aus.remove(0);}
+        }
+    }
+    fn finish_software_fallback(&mut self)->Result<Vec<Frame>,String>{
+        let pending=std::mem::take(&mut self.pending_aus);
+        let has_picture=pending.iter().any(|au|contains_slice(self.codec,au));
+        let mut out=Vec::new();
+        for au in pending {out.extend(self.write_au(&au)?);out.extend(self.take_frames()?);}
+        // Only an actual picture access unit is a recovery input. Parameter sets alone (SPS/PPS,
+        // or just the first SPS before PPS arrives) have nothing to recover: arming the key gate
+        // here would drop the remaining initial parameter sets before remember_parameter_sets().
+        if has_picture && out.is_empty() {self.recovery_requested=true;}
+        Ok(out)
+    }
+    fn remember_parameter_sets(&mut self,au:&[u8]){
+        for p in collect_parameter_sets(self.codec,au) {
+            let key=parameter_set_key(self.codec,&p);
+            self.cached_parameters.retain(|old|parameter_set_key(self.codec,old)!=key);
+            self.cached_parameters.push(p);
+        }
+    }
+    fn can_software_fallback(&self)->bool {self.hardware_attempted&&!self.produced.load(Ordering::Acquire)}
+    fn write_au(&mut self,au:&[u8])->Result<Vec<Frame>,String> {
         let input=self.input.as_mut().ok_or("ffmpeg input closed")?;
         // The raw-stream parser ends an access unit only when the next one starts; an access unit
         // delimiter right after it releases the picture now instead of one remote frame later.
         let delimiter:&[u8]=match self.codec {Codec::H264=>&[0,0,0,1,0x09,0xf0],Codec::H265=>&[0,0,0,1,0x46,0x01,0x50]};
+        if self.replay_parameters {
+            for p in &self.cached_parameters {input.write_all(p).map_err(|_|"ffmpeg decoder exited")?;}
+            self.replay_parameters=false;
+        }
         input.write_all(au).and_then(|_|input.write_all(delimiter)).and_then(|_|input.flush()).map_err(|_|"ffmpeg decoder exited")?;
         self.take_frames()
     }
-    fn poll(&mut self)->Vec<Frame> {self.take_frames().unwrap_or_default()}
-}
-impl Cli {
     fn take_frames(&mut self)->Result<Vec<Frame>,String> {
         let mut out=Vec::new();
         loop {
@@ -150,6 +299,9 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
         assert!(is_missing_parameter_error("[h264 @ 0x00] non-existing PPS 0 referenced"));
         assert!(!is_missing_parameter_error("not enough frames to estimate rate; consider increasing probesize"));
         assert!(!is_missing_parameter_error("concealing 2 DC errors in P frame"));
+        assert!(is_vaapi_setup_error("[hevc @ 0x00] Failed setup for format vaapi: hwaccel initialisation returned error."));
+        assert!(is_vaapi_setup_error("[VAAPI @ 0x00] No VA display found for device /dev/dri/renderD128."));
+        assert!(!is_vaapi_setup_error("[VAAPI @ 0x00] VAAPI driver: iHD driver 24.1"));
     }
     #[test] fn missing_parameters_clear_when_decoder_produces_a_picture(){
         if !ffmpeg_available(){return}
@@ -177,6 +329,162 @@ impl Drop for Cli { fn drop(&mut self) { let _=self.child.kill(); let _=self.chi
             assert_eq!(super::passthrough_args(path.to_str().unwrap()),expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn software_decode_mode_never_reports_hardware(){
+        if !ffmpeg_available(){return}
+        let cli=Cli::with_codec_mode(Codec::H264,None,2).unwrap();
+        assert!(!cli.hardware_active());
+    }
+    #[test] fn hardware_startup_failure_rebuilds_software_decoder(){
+        if !ffmpeg_available(){return}
+        let _lock=crate::viewer::secure_input::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old=std::env::var_os("UU_VAAPI_DEVICE");
+        std::env::set_var("UU_VAAPI_DEVICE","/nonexistent/uu-viewer-test-vaapi");
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,1).unwrap();
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let mut frames=cli.decode(data).unwrap();
+        frames.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());if frames.is_empty(){frames.extend(cli.decode(data).unwrap_or_default());}}
+        match old {Some(v)=>std::env::set_var("UU_VAAPI_DEVICE",v),None=>std::env::remove_var("UU_VAAPI_DEVICE")}
+        assert!(!frames.is_empty(),"software fallback produced no frame");
+        assert!(!cli.hardware_active());
+    }
+    #[test] fn software_fallback_replays_an_unconfirmed_recovery_frame_after_a_shown_picture(){
+        if !ffmpeg_available(){return}
+        let _lock=crate::viewer::secure_input::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old=std::env::var_os("UU_VAAPI_DEVICE");
+        std::env::set_var("UU_VAAPI_DEVICE","/nonexistent/uu-viewer-test-vaapi");
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,2).unwrap();
+        let mut first=cli.decode(data).unwrap();first.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while first.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));first.extend(cli.poll());}
+        assert!(!first.is_empty());
+        cli.set_decode_mode(1).unwrap();
+        let mut frames=cli.decode(data).unwrap();frames.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());if frames.is_empty(){frames.extend(cli.decode(data).unwrap_or_default());}}
+        match old {Some(v)=>std::env::set_var("UU_VAAPI_DEVICE",v),None=>std::env::remove_var("UU_VAAPI_DEVICE")}
+        assert!(!frames.is_empty(),"software fallback lost the already-shown session's recovery frame");
+        assert!(!cli.hardware_active());
+    }
+    #[cfg(unix)] #[test] fn idle_poll_triggers_software_fallback_after_async_vaapi_exit(){
+        if !ffmpeg_available(){return}
+        use std::os::unix::fs::PermissionsExt;
+        let _lock=crate::viewer::secure_input::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_ffmpeg=std::env::var_os("UU_VIEWER_FFMPEG");
+        let real=old_ffmpeg.clone().and_then(|v|v.into_string().ok()).unwrap_or_else(||"ffmpeg".into());
+        let dir=std::env::temp_dir().join(format!("uu-viewer-vaapi-exit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script=dir.join("ffmpeg");
+        std::fs::write(&script,format!(r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-hwaccel" ]; then sleep 0.2; exit 1; fi
+done
+exec '{}' "$@"
+"#,real)).unwrap();
+        std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("UU_VIEWER_FFMPEG",&script);
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,2).unwrap();
+        let mut first=cli.decode(data).unwrap();first.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while first.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));first.extend(cli.poll());}
+        assert!(!first.is_empty());
+        cli.set_decode_mode(1).unwrap();
+        let mut after=cli.decode(data).unwrap();after.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while cli.child.try_wait().unwrap().is_none()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(cli.child.try_wait().unwrap().is_some(),"async VAAPI stub did not exit");
+        while after.is_empty()&&std::time::Instant::now()<until {after.extend(cli.poll());std::thread::sleep(std::time::Duration::from_millis(10));}
+        match old_ffmpeg {Some(v)=>std::env::set_var("UU_VIEWER_FFMPEG",v),None=>std::env::remove_var("UU_VIEWER_FFMPEG")}
+        std::fs::remove_dir_all(dir).ok();
+        assert!(!after.is_empty(),"idle poll did not trigger software fallback after async VAAPI exit");
+        assert!(!cli.hardware_active());
+    }
+    #[test] fn fallback_before_any_video_does_not_request_a_recovery_gate(){
+        if !ffmpeg_available(){return}
+        let _lock=crate::viewer::secure_input::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old=std::env::var_os("UU_VAAPI_DEVICE");
+        std::env::set_var("UU_VAAPI_DEVICE","/nonexistent/uu-viewer-test-vaapi");
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,1).unwrap();
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while cli.child.try_wait().unwrap().is_none()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(cli.child.try_wait().unwrap().is_some());
+        for _ in 0..50 {let _=cli.poll();if !cli.hardware_active(){break}std::thread::sleep(std::time::Duration::from_millis(10));}
+        let asked=cli.take_recovery_request();
+        match old {Some(v)=>std::env::set_var("UU_VAAPI_DEVICE",v),None=>std::env::remove_var("UU_VAAPI_DEVICE")}
+        assert!(!cli.hardware_active(),"VAAPI fallback did not rebuild software");
+        assert!(!asked,"a fallback with no pending input must not arm the key gate");
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let mut frames=cli.decode(data).unwrap();frames.extend(cli.poll());
+        let frame_until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while frames.is_empty()&&std::time::Instant::now()<frame_until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
+        assert!(!frames.is_empty(),"fallback before any video lost the initial parameter sets");
+    }
+    #[test] fn parameter_only_pending_does_not_request_a_recovery_gate(){
+        if !ffmpeg_available(){return}
+        let _lock=crate::viewer::secure_input::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old=std::env::var_os("UU_VAAPI_DEVICE");
+        std::env::set_var("UU_VAAPI_DEVICE","/nonexistent/uu-viewer-test-vaapi");
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let sets=collect_parameter_sets(Codec::H264,data);
+        let sps=sets.iter().find(|p|p.len()>4&&p[4]&0x1f==7).unwrap().clone();
+        assert!(!contains_slice(Codec::H264,&sps));
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,1).unwrap();
+        let _=cli.decode(&sps);
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while cli.hardware_active()&&std::time::Instant::now()<until {let _=cli.poll();std::thread::sleep(std::time::Duration::from_millis(10));}
+        let asked=cli.take_recovery_request();
+        match old {Some(v)=>std::env::set_var("UU_VAAPI_DEVICE",v),None=>std::env::remove_var("UU_VAAPI_DEVICE")}
+        assert!(!cli.hardware_active(),"VAAPI fallback did not rebuild software");
+        assert!(!asked,"a parameter-only pending input must not arm the key gate");
+        let mut frames=cli.decode(data).unwrap();frames.extend(cli.poll());
+        let frame_until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while frames.is_empty()&&std::time::Instant::now()<frame_until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
+        assert!(!frames.is_empty(),"parameter-only fallback lost the initial parameter sets");
+    }
+    #[test] fn decode_mode_switch_replays_cached_parameter_sets(){
+        if !ffmpeg_available(){return}
+        let data=include_bytes!("../../tests/fixtures/viewer/red-420.h264");
+        let mut cli=Cli::with_codec_mode(Codec::H264,None,2).unwrap();
+        let mut frames=cli.decode(data).unwrap();frames.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
+        assert!(!frames.is_empty());
+        assert!(!cli.cached_parameters.is_empty());
+        let mut stripped=data.to_vec();
+        for p in collect_parameter_sets(Codec::H264,data) {while let Some(i)=stripped.windows(p.len()).position(|w|w==p) {stripped.drain(i..i+p.len());}}
+        assert!(collect_parameter_sets(Codec::H264,&stripped).is_empty());
+        cli.rebuild_with_mode(2).unwrap();
+        assert!(cli.replay_parameters);
+        let mut after=cli.decode(&stripped).unwrap();after.extend(cli.poll());
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while after.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));after.extend(cli.poll());}
+        assert!(!after.is_empty(),"rebuilt decoder did not get its parameter sets replayed");
+    }
+    #[test] fn parameter_cache_tracks_latest_version_across_resolution_round_trip(){
+        if !ffmpeg_available(){return}
+        for (codec,small,large) in [
+            (Codec::H264,&include_bytes!("../../tests/fixtures/viewer/resize-small.h264")[..],&include_bytes!("../../tests/fixtures/viewer/resize-large.h264")[..]),
+            (Codec::H265,&include_bytes!("../../tests/fixtures/viewer/resize-small.hevc")[..],&include_bytes!("../../tests/fixtures/viewer/resize-large.hevc")[..]),
+        ] {
+            let mut cli=Cli::with_codec_mode(codec,None,2).unwrap();
+            let small_sets=collect_parameter_sets(codec,small);
+            let large_sets=collect_parameter_sets(codec,large);
+            cli.remember_parameter_sets(small);assert_eq!(cli.cached_parameters,small_sets);
+            cli.remember_parameter_sets(large);assert_eq!(cli.cached_parameters,large_sets);
+            cli.remember_parameter_sets(small);assert_eq!(cli.cached_parameters,small_sets);
+            let mut stripped=small.to_vec();
+            for p in &small_sets {while let Some(i)=stripped.windows(p.len()).position(|w|w==p) {stripped.drain(i..i+p.len());}}
+            assert!(collect_parameter_sets(codec,&stripped).is_empty());
+            cli.rebuild_with_mode(2).unwrap();assert!(cli.replay_parameters);
+            let mut frames=cli.decode(&stripped).unwrap();frames.extend(cli.poll());
+            let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+            while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
+            assert!(!frames.is_empty(),"{codec:?}: round-trip parameter sets did not decode");
+        }
     }
     #[test] fn ffmpeg_decodes_h264_and_hevc_420_and_444_to_rgb24(){
         if !ffmpeg_available(){return}
