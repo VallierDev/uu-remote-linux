@@ -143,6 +143,13 @@ fn parameter_set_key(codec:Codec,nal:&[u8])->(u8,u32) {
     let kind=match codec {Codec::H264=>bytes.first().map_or(0,|b|b&0x1f),Codec::H265=>bytes.first().map_or(0,|b|(b>>1)&0x3f)};
     (kind,parameter_set_id(codec,bytes).unwrap_or(u32::MAX))
 }
+/// Replay order: a PPS depends on its SPS (and an HEVC SPS depends on its VPS). Updating only
+/// the SPS evicts it from the middle of the cache; a plain remove+push would put PPS first.
+fn parameter_set_order(codec:Codec,nal:&[u8])->u8 {
+    let at=nal.windows(3).position(|w|w==[0,0,1]).map_or(0,|i|i+3);
+    let kind=match codec {Codec::H264=>nal.get(at).map_or(0,|b|b&0x1f),Codec::H265=>nal.get(at).map_or(0,|b|(b>>1)&0x3f)};
+    match codec {Codec::H264=>match kind{7=>0,8=>1,_=>2},Codec::H265=>match kind{32=>0,33=>1,34=>2,_=>3}}
+}
 
 fn vaapi_device()->String {std::env::var("UU_VAAPI_DEVICE").unwrap_or_else(|_|"/dev/dri/renderD128".into())}
 /// Only our named filter's per-frame record counts; setup/side-data lines are not RGB frames.
@@ -265,7 +272,9 @@ impl Cli {
         // delimiter right after it releases the picture now instead of one remote frame later.
         let delimiter:&[u8]=match self.codec {Codec::H264=>&[0,0,0,1,0x09,0xf0],Codec::H265=>&[0,0,0,1,0x46,0x01,0x50]};
         if self.replay_parameters {
-            for p in &self.cached_parameters {input.write_all(p).map_err(|_|"ffmpeg decoder exited")?;}
+            let mut order:Vec<usize>=(0..self.cached_parameters.len()).collect();
+            order.sort_by_key(|&i|parameter_set_order(self.codec,&self.cached_parameters[i]));
+            for i in order {input.write_all(&self.cached_parameters[i]).map_err(|_|"ffmpeg decoder exited")?;}
             self.replay_parameters=false;
         }
         input.write_all(au).and_then(|_|input.write_all(delimiter)).and_then(|_|input.flush()).map_err(|_|"ffmpeg decoder exited")?;
@@ -484,6 +493,31 @@ exec '{}' "$@"
             let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
             while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
             assert!(!frames.is_empty(),"{codec:?}: round-trip parameter sets did not decode");
+        }
+    }
+    #[test] fn updated_sps_replays_before_cached_pps(){
+        if !ffmpeg_available(){return}
+        for (codec,small,large) in [
+            (Codec::H264,&include_bytes!("../../tests/fixtures/viewer/resize-small.h264")[..],&include_bytes!("../../tests/fixtures/viewer/resize-large.h264")[..]),
+            (Codec::H265,&include_bytes!("../../tests/fixtures/viewer/resize-small.hevc")[..],&include_bytes!("../../tests/fixtures/viewer/resize-large.hevc")[..]),
+        ] {
+            let small_sets=collect_parameter_sets(codec,small);
+            let large_sets=collect_parameter_sets(codec,large);
+            let changed:Vec<Vec<u8>>=large_sets.iter().filter(|p|!small_sets.contains(p)).cloned().collect();
+            assert_eq!(changed.len(),1,"resize fixture should change only its SPS");
+            let mut cli=Cli::with_codec_mode(codec,None,2).unwrap();
+            cli.remember_parameter_sets(small);
+            for p in &changed {cli.remember_parameter_sets(p);}
+            let stored:Vec<u8>=cli.cached_parameters.iter().map(|p|parameter_set_order(codec,p)).collect();
+            assert!(!stored.windows(2).all(|w|w[0]<=w[1]),"fixture should leave the cache out of dependency order");
+            let mut stripped=large.to_vec();
+            for p in &large_sets {while let Some(i)=stripped.windows(p.len()).position(|w|w==p) {stripped.drain(i..i+p.len());}}
+            assert!(collect_parameter_sets(codec,&stripped).is_empty());
+            cli.rebuild_with_mode(2).unwrap();assert!(cli.replay_parameters);
+            let mut frames=cli.decode(&stripped).unwrap();frames.extend(cli.poll());
+            let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+            while frames.is_empty()&&std::time::Instant::now()<until {std::thread::sleep(std::time::Duration::from_millis(10));frames.extend(cli.poll());}
+            assert!(!frames.is_empty(),"{codec:?}: only-SPS update replay order broke decoding");
         }
     }
     #[test] fn ffmpeg_decodes_h264_and_hevc_420_and_444_to_rgb24(){
