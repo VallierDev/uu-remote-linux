@@ -950,6 +950,22 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         log::debug!("Assist bmsg_push shape: type={:?} keys={:?} data_keys={:?}",
                             val.get("type").and_then(serde_json::Value::as_str), keys(Some(&val)), keys(val.get("data")));
                     }
+                    if let Some(action) = system_actions::parse_signal_power_push(&val) {
+                        if assist.as_ref().is_none_or(|s| s.is_account()) {
+                            let need_response = val.get("data").unwrap_or(&val).get("need_response").and_then(serde_json::Value::as_bool);
+                            log::warn!("Signaling power push received: action={} need_response={:?}", action.as_str(), need_response);
+                            tokio::task::spawn_blocking(move || { let _ = system_actions::run_power_action(action); });
+                        } else {
+                            log::warn!("Ignoring signaling power push in guest assist mode: action={}", action.as_str());
+                        }
+                        continue;
+                    }
+                    if val.get("type").and_then(serde_json::Value::as_str) == Some("transport_rpc") {
+                        let data = val.get("data").unwrap_or(&val);
+                        let keys: Vec<&str> = data.as_object().map(|o| o.keys().map(String::as_str).take(16).collect()).unwrap_or_default();
+                        log::info!("Unhandled transport_rpc signaling push: data_keys={:?}", keys);
+                        continue;
+                    }
                     if val.get("type").and_then(serde_json::Value::as_str) == Some("wake_on_lan") {
                         // Key names only: the target carries a MAC and LAN address.
                         let data = val.get("data").unwrap_or(&val);

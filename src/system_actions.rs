@@ -245,6 +245,50 @@ fn restore_mute(state: &mut HostState) {
     if let Some(previous) = state.restore.take() { set_host_muted(previous); }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction { Reboot, Shutdown }
+
+impl PowerAction {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Reboot => "reboot", Self::Shutdown => "shutdown" }
+    }
+}
+
+/// Parses Socket.IO `bmsg_push` power commands sent from the official viewer's device-list
+/// "More tools" menu (without establishing a WebRTC session).
+/// Official `UURemoteServer` (`SignalPushHandler.swift`) dispatches:
+/// - `type == "device_reboot"` -> `restartComputer()`
+/// - `type == "transport_rpc"` with `action == "shutdown"` -> `shutdownComputer()`
+pub fn parse_signal_power_push(val: &serde_json::Value) -> Option<PowerAction> {
+    match val.get("type").and_then(serde_json::Value::as_str)? {
+        "device_reboot" => Some(PowerAction::Reboot),
+        "transport_rpc" => {
+            let data = val.get("data").unwrap_or(val);
+            match data.get("action").and_then(serde_json::Value::as_str) {
+                Some("shutdown") => Some(PowerAction::Shutdown),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Runs `systemctl --no-ask-password reboot|poweroff` (blocking; call from `spawn_blocking`).
+pub fn run_power_action(action: PowerAction) -> bool {
+    match action {
+        PowerAction::Reboot => {
+            let ok = quiet("systemctl", &["--no-ask-password", "reboot"]);
+            log::info!("reboot ok={ok}");
+            ok
+        }
+        PowerAction::Shutdown => {
+            let ok = quiet("systemctl", &["--no-ask-password", "poweroff"]);
+            log::info!("poweroff ok={ok}");
+            ok
+        }
+    }
+}
+
 impl PeerActions {
     pub(crate) fn new(kind: SessionKind) -> Self {
         Self { started: AtomicBool::new(false), kind }
@@ -265,8 +309,8 @@ impl PeerActions {
                 let ok = detached("gnome-system-monitor", &[]) || detached("plasma-systemmonitor", &[]) || detached("xfce4-taskmanager", &[]);
                 log::info!("System action show_taskmgr: ok={}", ok); return false
             }
-            REBOOT_SYSTEM => { log::warn!("System action reboot_system requested by viewer"); log::info!("reboot ok={}", quiet("systemctl", &["--no-ask-password", "reboot"])); return false }
-            SHUTDOWN_SYSTEM => { log::warn!("System action shutdown_system requested by viewer"); log::info!("poweroff ok={}", quiet("systemctl", &["--no-ask-password", "poweroff"])); return false }
+            REBOOT_SYSTEM => { log::warn!("System action reboot_system requested by viewer"); let _ = run_power_action(PowerAction::Reboot); return false }
+            SHUTDOWN_SYSTEM => { log::warn!("System action shutdown_system requested by viewer"); let _ = run_power_action(PowerAction::Shutdown); return false }
             _ => {}
         }
         let mut state = state().lock().unwrap();
@@ -557,5 +601,27 @@ mod tests {
     fn args_shape_never_contains_values() {
         let shape = args_shape(br#"{"enable":true,"secret":"abc"}"#);
         assert!(shape.contains("enable") && !shape.contains("abc"));
+    }
+    #[test]
+    fn parse_signal_power_push_handles_reboot_shutdown_and_unknown_events() {
+        assert_eq!(parse_signal_power_push(&serde_json::json!({"type": "device_reboot"})), Some(PowerAction::Reboot));
+        assert_eq!(parse_signal_power_push(&serde_json::json!({"type": "device_reboot", "data": {}})), Some(PowerAction::Reboot));
+        assert_eq!(
+            parse_signal_power_push(&serde_json::json!({
+                "type": "transport_rpc",
+                "data": {"call_id": "synthetic-id", "action": "shutdown", "need_response": true}
+            })),
+            Some(PowerAction::Shutdown),
+        );
+        assert_eq!(
+            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "action": "shutdown"})),
+            Some(PowerAction::Shutdown),
+        );
+        assert_eq!(
+            parse_signal_power_push(&serde_json::json!({"type": "transport_rpc", "data": {"action": "other"}})),
+            None,
+        );
+        assert_eq!(parse_signal_power_push(&serde_json::json!({"type": "wake_on_lan"})), None);
+        assert_eq!(parse_signal_power_push(&serde_json::json!({})), None);
     }
 }
