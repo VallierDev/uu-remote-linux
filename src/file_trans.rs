@@ -377,7 +377,7 @@ impl FileSession {
             control_mode,
             control_on_text: AtomicBool::new(false),
             seq,
-            next_request: AtomicU64::new(1 << 32),
+            next_request: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             current_file: AtomicU64::new(0),
             uploads: Mutex::new(HashMap::new()),
@@ -429,11 +429,10 @@ impl FileSession {
     /// the channel and waiting for it are separate steps because a download must decide the order
     /// its blocks go out: on an ordered channel the wire order is the order of these calls, and a
     /// reply awaited straight away lets whichever task got polled first jump the queue.
-    fn dispatch(&self, channel: OutboundChannel, case: u32, body: Enc, key: (u32, u64, u64, u64)) -> oneshot::Receiver<Vec<u8>> {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+    fn dispatch(&self, channel: OutboundChannel, request_id: u64, case: u32, body: Enc, key: (u32, u64, u64, u64)) -> oneshot::Receiver<Vec<u8>> {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(key, tx);
-        let header = Enc::default().uint(1, id);
+        let header = Enc::default().uint(1, request_id);
         self.send_on(channel, 21, Enc::default().msg(1, header).msg(8, Enc::default().msg(case, body)));
         rx
     }
@@ -455,16 +454,15 @@ impl FileSession {
     }
 
     /// Host-initiated RpcRequest{1 header, 8 ftp{case}}; resolves with the response's ftp payload.
-    async fn request(&self, channel: OutboundChannel, case: u32, body: Enc, key: (u32, u64, u64, u64)) -> Option<Vec<u8>> {
-        let reply = self.dispatch(channel, case, body, key);
+    async fn request(&self, channel: OutboundChannel, request_id: u64, case: u32, body: Enc, key: (u32, u64, u64, u64)) -> Option<Vec<u8>> {
+        let reply = self.dispatch(channel, request_id, case, body, key);
         self.await_reply(key, reply).await
     }
 
     /// Sends a request the viewer does not answer. Used for the file result notice: waiting for a
     /// response that never comes would stall the transfer by a full timeout per file.
-    fn notify(&self, channel: OutboundChannel, case: u32, body: Enc) {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let header = Enc::default().uint(1, id);
+    fn notify(&self, channel: OutboundChannel, request_id: u64, case: u32, body: Enc) {
+        let header = Enc::default().uint(1, request_id);
         self.send_on(channel, 21, Enc::default().msg(1, header).msg(8, Enc::default().msg(case, body)));
     }
 
@@ -796,10 +794,20 @@ impl FileSession {
                 let infos: Vec<FileInfo> = files.iter().map(|(i, _)| i.clone()).collect();
                 body = body.text(4, &folder).bytes(5, &list_data(&infos));
                 self.respond(rid, 2, body);
+                // Official host behavior: every host-initiated download RPC (file_ask, file_block,
+                // file complete, task complete) reuses the incoming send_request's header request_id
+                // so Windows viewers can route replies back to the download task (#305).
+                let download_rid = if rid != 0 {
+                    rid
+                } else if id.task != 0 {
+                    id.task
+                } else {
+                    self.next_request.fetch_add(1, Ordering::Relaxed)
+                };
                 let me = self.clone();
                 tokio::spawn(async move {
                     let _turn = me.downloading.clone().lock_owned().await;
-                    me.run_download(id.task, files).await;
+                    me.run_download(id.task, download_rid, files).await;
                 });
             }
             Err(code) => {
@@ -809,19 +817,19 @@ impl FileSession {
         }
     }
 
-    async fn run_download(self: &Arc<Self>, task: u64, files: Vec<(FileInfo, PathBuf)>) {
-        let ok = self.download_files(task, &files).await;
+    async fn run_download(self: &Arc<Self>, task: u64, request_id: u64, files: Vec<(FileInfo, PathBuf)>) {
+        let ok = self.download_files(task, request_id, &files).await;
         let canceled = self.canceled_downloads.lock().unwrap().remove(&task);
-        // Official host (FileTransferDownloadCoordinator.startDownloadTransfer, 0x1001cd860): after the
+        // Official host (FileTransferDownloadCoordinator.startDownloadTransfer): after the
         // last file it sends, without waiting, complete{id{task, file_index = -1}, error}. The viewer
         // treats an index past its list as the task end and marks the download accepted.
         let id = TaskId { task, index: u64::MAX }; // int32 -1, sign-extended varint
         let err = if ok { FT_SUCCEEDED } else if canceled { FT_CANCELED } else { FT_UNEXPECTED };
-        self.notify(OutboundChannel::Control, 9, Enc::default().msg(1, id.enc()).uint(2, err));
+        self.notify(OutboundChannel::Control, request_id, 9, Enc::default().msg(1, id.enc()).uint(2, err));
         log::info!("File transfer download task done: task={} files={} ok={} canceled={}", task, files.len(), ok, canceled);
     }
 
-    async fn download_files(self: &Arc<Self>, task: u64, files: &[(FileInfo, PathBuf)]) -> bool {
+    async fn download_files(self: &Arc<Self>, task: u64, request_id: u64, files: &[(FileInfo, PathBuf)]) -> bool {
         // Block ids follow the viewer's own uploads (observed 0-based); file indexes are 1-based.
         let first_block = self.first_upload_block.lock().unwrap().unwrap_or(0);
         for (index, (info, path)) in files.iter().enumerate() {
@@ -834,7 +842,7 @@ impl FileSession {
             // Replies carry no file index we can trust, and block ids restart per file, so every
             // key from here on is attributed to this file until the next one starts.
             self.current_file.store(id.index, Ordering::Relaxed);
-            let Some(confirm) = self.request(OutboundChannel::Control, 3, Enc::default().msg(1, id.enc()).uint(2, info.modified).uint(3, info.size), Self::pending_key(3, id.task, id.index, 0)).await else {
+            let Some(confirm) = self.request(OutboundChannel::Control, request_id, 3, Enc::default().msg(1, id.enc()).uint(2, info.modified).uint(3, info.size), Self::pending_key(3, id.task, id.index, 0)).await else {
                 if self.is_download_canceled(task) {
                     log::info!("File transfer download canceled while waiting for file_confirm: task={} index={}", task, index);
                 } else {
@@ -851,10 +859,10 @@ impl FileSession {
                 return false;
             }
             if skip || (err != FT_SUCCEEDED && err != 0) { continue; }
-            let result = self.send_file(id, path, resume.min(info.size), first_block).await;
+            let result = self.send_file(id, request_id, path, resume.min(info.size), first_block).await;
             let code = match result { Ok(()) => FT_SUCCEEDED, Err(c) => c };
             // The viewer acknowledges blocks and file_confirm but never answers this notice.
-            self.notify(OutboundChannel::Control, 9, Enc::default().msg(1, id.enc()).uint(2, code));
+            self.notify(OutboundChannel::Control, request_id, 9, Enc::default().msg(1, id.enc()).uint(2, code));
             log::info!("File transfer download file done: task={} index={} bytes={} result={}", task, index, info.size, code);
             // A file that did not finish must fail the task: run_download reports the task result to
             // the viewer, and claiming success handed it a truncated file as a completed download.
@@ -867,7 +875,7 @@ impl FileSession {
         true
     }
 
-    async fn send_file(self: &Arc<Self>, id: TaskId, path: &Path, resume: u64, first_block: u64) -> Result<(), u64> {
+    async fn send_file(self: &Arc<Self>, id: TaskId, request_id: u64, path: &Path, resume: u64, first_block: u64) -> Result<(), u64> {
         let mut file = std::fs::File::open(path).map_err(|e| io_error(&e))?;
         file.seek(SeekFrom::Start(resume)).map_err(|e| io_error(&e))?;
         let (block, window) = (self.block_size, self.block_window);
@@ -904,7 +912,7 @@ impl FileSession {
             }
             let key = Self::pending_key(4, id.task, id.index, block_id);
             let body = Enc::default().msg(1, id.enc()).uint(2, block_id).bytes(3, &buf);
-            let reply = self.dispatch(OutboundChannel::Data, 4, body, key);
+            let reply = self.dispatch(OutboundChannel::Data, request_id, 4, body, key);
             let me = self.clone();
             let replied = replied.clone();
             inflight += 1;
@@ -1117,7 +1125,7 @@ mod tests {
         });
         let missing = std::env::temp_dir().join(format!("uu-missing-{}", std::process::id()));
         let files = vec![(FileInfo { rel_path: "gone.bin".into(), size: 4096, modified: 0 }, missing)];
-        assert!(!s.download_files(9, &files).await);
+        assert!(!s.download_files(9, 9, &files).await);
     }
 
     #[tokio::test]
@@ -1156,7 +1164,7 @@ mod tests {
             }
         });
         let files = vec![(FileInfo { rel_path: "f.bin".into(), size: 10, modified: 0 }, file)];
-        assert!(s.download_files(9, &files).await);
+        assert!(s.download_files(9, 9, &files).await);
         let mut order = Vec::new();
         while let Ok(frame) = frames.try_recv() {
             let message = decode_wire(&frame).unwrap();
@@ -1209,7 +1217,7 @@ mod tests {
         let files = ["a.bin", "b.bin"].iter()
             .map(|name| (FileInfo { rel_path: (*name).into(), size: 10, modified: 0 }, dir.join(name)))
             .collect::<Vec<_>>();
-        assert!(s.download_files(9, &files).await);
+        assert!(s.download_files(9, 9, &files).await);
         let mut sent = Vec::new();
         while let Ok(frame) = frames.try_recv() {
             let message = decode_wire(&frame).unwrap();
@@ -1273,10 +1281,14 @@ mod tests {
             let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv()).await.unwrap().unwrap();
             let outer = decode_wire(&frame).unwrap();
             if let Some(rsp) = get_bytes(&outer, 22) {
-                let ftp = decode_wire(get_bytes(&decode_wire(rsp).unwrap(), 4).unwrap()).unwrap();
+                let rsp = decode_wire(rsp).unwrap();
+                assert_eq!(get_uint(&decode_wire(get_bytes(&rsp, 1).unwrap()).unwrap(), 1), 42);
+                let ftp = decode_wire(get_bytes(&rsp, 4).unwrap()).unwrap();
                 ctrl_kinds.push(("rsp", ftp[0].number));
             } else if let Some(req) = get_bytes(&outer, 21) {
-                let ftp = decode_wire(get_bytes(&decode_wire(req).unwrap(), 8).unwrap()).unwrap();
+                let req = decode_wire(req).unwrap();
+                assert_eq!(get_uint(&decode_wire(get_bytes(&req, 1).unwrap()).unwrap(), 1), 42);
+                let ftp = decode_wire(get_bytes(&req, 8).unwrap()).unwrap();
                 ctrl_kinds.push(("req", ftp[0].number));
             }
         }
@@ -1286,10 +1298,85 @@ mod tests {
         while let Ok(frame) = file_rx.try_recv() {
             let outer = decode_wire(&frame).unwrap();
             let req = decode_wire(get_bytes(&outer, 21).unwrap()).unwrap();
+            assert_eq!(get_uint(&decode_wire(get_bytes(&req, 1).unwrap()).unwrap(), 1), 42);
             let ftp = decode_wire(get_bytes(&req, 8).unwrap()).unwrap();
             data_cases.push(ftp[0].number);
         }
         assert_eq!(data_cases, vec![4, 4]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_reuses_send_request_id_on_wire_for_file_ask_blocks_and_completes() {
+        // End-to-end wire check (#305): inspect actual outbound frames on ctrl_rx / file_rx
+        // before replying through handle_on, verifying header.request_id matches the incoming
+        // send_request header request_id on file_ask, every file_block, and both completes.
+        let dir = std::env::temp_dir().join(format!("uu-ft-rid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        std::fs::write(&file, b"abcdefghij").unwrap();
+
+        let (file_tx, mut file_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let mut s = FileSession::new_with_mode(file_tx, Some(ctrl_tx), ControlChannelMode::Auto, Arc::new(AtomicU64::new(1)));
+        { let session = Arc::get_mut(&mut s).unwrap(); session.block_size = 4; session.block_window = 2; }
+
+        let task_id = 3u64;
+        let send_rid = 3u64;
+        let req = Enc::default().msg(1, TaskId { task: task_id, index: 0 }.enc()).text(2, &file.to_string_lossy());
+        let rpc = Enc::default().msg(1, Enc::default().uint(1, send_rid)).msg(8, Enc::default().msg(2, req));
+        let msg = crate::initialization::envelope(1, 1, 21, &rpc.0);
+        assert!(s.handle_on(&decode_wire(&msg).unwrap(), "TEXT_DATA_CHANNEL"));
+
+        // 1. send_response on TEXT_DATA_CHANNEL
+        let send_rsp_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv()).await.unwrap().unwrap();
+        let send_rsp = decode_wire(get_bytes(&decode_wire(&send_rsp_frame).unwrap(), 22).unwrap()).unwrap();
+        assert_eq!(get_uint(&decode_wire(get_bytes(&send_rsp, 1).unwrap()).unwrap(), 1), send_rid);
+
+        // 2. file_ask on TEXT_DATA_CHANNEL -> verify header.request_id before replying with file_confirm
+        let ask_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv()).await.unwrap().unwrap();
+        let ask_rpc = decode_wire(get_bytes(&decode_wire(&ask_frame).unwrap(), 21).unwrap()).unwrap();
+        let ask_rid = get_uint(&decode_wire(get_bytes(&ask_rpc, 1).unwrap()).unwrap(), 1);
+        assert_eq!(ask_rid, send_rid);
+        let ask_ftp = decode_wire(get_bytes(&ask_rpc, 8).unwrap()).unwrap();
+        assert!(get_bytes(&ask_ftp, 3).is_some());
+
+        let confirm_ftp = Enc::default().msg(3, Enc::default().msg(1, TaskId { task: task_id, index: 0 }.enc()).uint(3, FT_SUCCEEDED));
+        let confirm_rpc = Enc::default().msg(1, Enc::default().uint(1, 0)).msg(4, confirm_ftp);
+        let confirm_msg = crate::initialization::envelope(2, 2, 22, &confirm_rpc.0);
+        assert!(s.handle_on(&decode_wire(&confirm_msg).unwrap(), "TEXT_DATA_CHANNEL"));
+
+        // 3. Three file_blocks on FILE_DATA_CHANNEL -> verify each header.request_id then ack via handle_on
+        let mut received_data = Vec::new();
+        for expected_block in 0..3u64 {
+            let blk_frame = tokio::time::timeout(std::time::Duration::from_secs(2), file_rx.recv()).await.unwrap().unwrap();
+            let blk_rpc = decode_wire(get_bytes(&decode_wire(&blk_frame).unwrap(), 21).unwrap()).unwrap();
+            let blk_rid = get_uint(&decode_wire(get_bytes(&blk_rpc, 1).unwrap()).unwrap(), 1);
+            assert_eq!(blk_rid, send_rid);
+            let blk_ftp = decode_wire(get_bytes(&blk_rpc, 8).unwrap()).unwrap();
+            let blk_body = decode_wire(get_bytes(&blk_ftp, 4).unwrap()).unwrap();
+            assert_eq!(get_uint(&blk_body, 2), expected_block);
+            received_data.extend_from_slice(get_bytes(&blk_body, 3).unwrap());
+
+            let ack_ftp = Enc::default().msg(4, Enc::default().msg(1, TaskId { task: task_id, index: 0 }.enc()).uint(2, expected_block).uint(3, FT_SUCCEEDED));
+            let ack_rpc = Enc::default().msg(1, Enc::default().uint(1, 0)).msg(4, ack_ftp);
+            let ack_msg = crate::initialization::envelope(10 + expected_block, 2, 22, &ack_rpc.0);
+            assert!(s.handle_on(&decode_wire(&ack_msg).unwrap(), "TEXT_DATA_CHANNEL"));
+        }
+        assert_eq!(received_data, b"abcdefghij");
+
+        // 4. File-level complete (index=1) and task-level complete (index=-1) on TEXT_DATA_CHANNEL
+        let mut complete_indexes = Vec::new();
+        for _ in 0..2 {
+            let done_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv()).await.unwrap().unwrap();
+            let done_rpc = decode_wire(get_bytes(&decode_wire(&done_frame).unwrap(), 21).unwrap()).unwrap();
+            assert_eq!(get_uint(&decode_wire(get_bytes(&done_rpc, 1).unwrap()).unwrap(), 1), send_rid);
+            let done_ftp = decode_wire(get_bytes(&done_rpc, 8).unwrap()).unwrap();
+            let done_body = decode_wire(get_bytes(&done_ftp, 9).unwrap()).unwrap();
+            assert_eq!(get_uint(&done_body, 2), FT_SUCCEEDED);
+            complete_indexes.push(TaskId::parse(&done_body).index);
+        }
+        assert_eq!(complete_indexes, vec![1, u64::MAX]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1315,7 +1402,7 @@ mod tests {
         let s = FileSession::new(tx, Arc::new(AtomicU64::new(1)));
         let files = vec![(FileInfo { rel_path: "wait.bin".into(), size: 7, modified: 0 }, file)];
         let runner = s.clone();
-        let dl = tokio::spawn(async move { runner.run_download(9, files).await });
+        let dl = tokio::spawn(async move { runner.run_download(9, 9, files).await });
         for _ in 0..200 {
             if s.pending.lock().unwrap().contains_key(&FileSession::pending_key(3, 9, 1, 0)) { break; }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;

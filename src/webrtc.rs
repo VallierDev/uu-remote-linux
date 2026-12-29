@@ -2394,7 +2394,7 @@ impl WebRtcSession {
                                                     if let Err(e) = chan.send(&bytes::Bytes::from(message)).await { log::warn!("Settings report failed: {}", e); }
                                                 }
                                             });
-                                        } else if action == sa::CAPTURE_DESKTOP && channel_name == "CONTROL_DATA_CHANNEL" {
+                                        } else if action == sa::CAPTURE_DESKTOP && matches!(channel_name.as_str(), "CONTROL_DATA_CHANNEL" | "TEXT_DATA_CHANNEL") {
                                             if message_role.is_desktop() && !message_role.stream_ended() {
                                                 log::info!("SimpleAction 4 (capture_desktop) received on a desktop connection");
                                             } else if let Some(request) = message_role.request.get() {
