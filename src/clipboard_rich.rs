@@ -162,7 +162,7 @@ impl State{
             log::info!("Clipboard data request: format id={} blocks={}",number(ask,1).unwrap_or(0),data.as_ref().map_or(0,|d|d.chunks(BLOCK_BYTES).len()));
             if let Some(data)=data{
                 for (index,part) in data.chunks(BLOCK_BYTES).enumerate(){
-                    let mut block=Vec::new();string(1,key,&mut block);int(2,index as u64,&mut block);nested(3,part,&mut block);
+                    let mut block=Vec::new();string(1,key,&mut block);int(2,(index+1) as u64,&mut block);nested(3,part,&mut block);
                     out.messages.push((21,request(next(),3,&block)));
                 }
             }
@@ -250,7 +250,7 @@ mod tests{
         assert_eq!(number(confirm,1),Ok(1));assert_eq!(number(confirm,3),Ok(1));
         let block=bytes(bytes(&out.messages[1].1,9).unwrap().unwrap(),3).unwrap().unwrap();
         assert_eq!(text_field(block,1),Ok("test-key"));
-        assert_eq!(number(block,2),Ok(0));
+        assert_eq!(number(block,2),Ok(1));
         assert_eq!(bytes(block,3).unwrap().unwrap(),&[0x41,0,0x2d,0x4e,0x3d,0xd8,0x42,0xde,13,0,10,0,0x42,0,13,0,10,0,0,0]);
     }
     #[test] fn mac_utf8_text_round_trips_both_directions(){
