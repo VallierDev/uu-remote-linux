@@ -30,7 +30,7 @@ pub fn run() -> Result<(),String> {
             Ok(result["ok"]==true)
         };
         for (name,text) in [("unicode", "UU incoming 中文🙂\nsecond line".to_owned()),("empty",String::new()),("maximum_utf8","中".repeat(crate::clipboard::MAX_TEXT/3))] {
-            bridge.incoming.send_replace(Some(text.clone()));
+            bridge.incoming.send_replace(Some(crate::clipboard_rich::ClipboardItem::Text(text.clone())));
             let deadline=Instant::now()+Duration::from_secs(6);let mut matched=false;
             while Instant::now()<deadline { if check("read",&text)? {matched=true;break;} std::thread::sleep(Duration::from_millis(100)); }
             if !matched { return Err(format!("Desktop clipboard incoming {name} mismatch")); }
@@ -46,12 +46,12 @@ pub fn run() -> Result<(),String> {
         if !check("set",external)? { return Err("GTK clipboard ownership failed".into()); }
         let deadline=Instant::now()+Duration::from_secs(6);let mut matched=false;
         while Instant::now()<deadline {
-            if outgoing.has_changed().unwrap_or(false) && outgoing.borrow_and_update().as_deref()==Some(external) {matched=true;break;}
+            if outgoing.has_changed().unwrap_or(false) && *outgoing.borrow_and_update()==Some(crate::clipboard_rich::ClipboardItem::Text(external.into())) {matched=true;break;}
             std::thread::sleep(Duration::from_millis(100));
         }
         if !matched { return Err("Desktop clipboard outgoing Unicode mismatch".into()); }
         println!("Desktop clipboard outgoing unicode: passed");
-        bridge.incoming.send_replace(Some("x".repeat(crate::clipboard::MAX_TEXT+1)));
+        bridge.incoming.send_replace(Some(crate::clipboard_rich::ClipboardItem::Text("x".repeat(crate::clipboard::MAX_TEXT+1))));
         std::thread::sleep(Duration::from_millis(400));
         if !check("read",external)? { return Err("Oversized text altered native clipboard".into()); }
         println!("Desktop clipboard incoming oversized rejection: passed");
@@ -62,7 +62,7 @@ pub fn run() -> Result<(),String> {
         if !check("set","")? { return Err("GTK empty fixture setup failed".into()); }
         let deadline=Instant::now()+Duration::from_secs(6);let mut matched=false;
         while Instant::now()<deadline {
-            if outgoing.has_changed().unwrap_or(false) && outgoing.borrow_and_update().as_deref()==Some("") {matched=true;break;}
+            if outgoing.has_changed().unwrap_or(false) && *outgoing.borrow_and_update()==Some(crate::clipboard_rich::ClipboardItem::Text(String::new())) {matched=true;break;}
             std::thread::sleep(Duration::from_millis(100));
         }
         if !matched { return Err("Desktop clipboard outgoing empty text mismatch".into()); }
