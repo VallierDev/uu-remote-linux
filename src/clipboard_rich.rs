@@ -401,20 +401,37 @@ fn dib_to_png_inner(data:&[u8],pixel_offset_override:Option<usize>)->Result<Vec<
             (png::ColorType::Rgb,rgb)
         }
         16=>{
-            let (rm,gm,bm)=if compression==3{(r_mask,g_mask,b_mask)}else{(0x7C00,0x03E0,0x001F)};
-            let mut rgb=vec![0u8;w*h*3];
-            for y in 0..h{
-                let src_y=if top_down{y}else{h-1-y};
-                let row=&pixels[src_y*stride..src_y*stride+w*2];
-                let dst=&mut rgb[y*w*3..(y+1)*w*3];
-                for x in 0..w{
-                    let p=u32::from(le_u16(row,x*2));
-                    dst[x*3]=extract_mask(p,rm);
-                    dst[x*3+1]=extract_mask(p,gm);
-                    dst[x*3+2]=extract_mask(p,bm);
+            let (rm,gm,bm,am)=if compression==3{(r_mask,g_mask,b_mask,a_mask)}else{(0x7C00,0x03E0,0x001F,0)};
+            if am!=0{
+                let mut rgba=vec![0u8;w*h*4];
+                for y in 0..h{
+                    let src_y=if top_down{y}else{h-1-y};
+                    let row=&pixels[src_y*stride..src_y*stride+w*2];
+                    let dst=&mut rgba[y*w*4..(y+1)*w*4];
+                    for x in 0..w{
+                        let p=u32::from(le_u16(row,x*2));
+                        dst[x*4]=extract_mask(p,rm);
+                        dst[x*4+1]=extract_mask(p,gm);
+                        dst[x*4+2]=extract_mask(p,bm);
+                        dst[x*4+3]=extract_mask(p,am);
+                    }
                 }
+                (png::ColorType::Rgba,rgba)
+            }else{
+                let mut rgb=vec![0u8;w*h*3];
+                for y in 0..h{
+                    let src_y=if top_down{y}else{h-1-y};
+                    let row=&pixels[src_y*stride..src_y*stride+w*2];
+                    let dst=&mut rgb[y*w*3..(y+1)*w*3];
+                    for x in 0..w{
+                        let p=u32::from(le_u16(row,x*2));
+                        dst[x*3]=extract_mask(p,rm);
+                        dst[x*3+1]=extract_mask(p,gm);
+                        dst[x*3+2]=extract_mask(p,bm);
+                    }
+                }
+                (png::ColorType::Rgb,rgb)
             }
-            (png::ColorType::Rgb,rgb)
         }
         8=>{
             let palette=&data[palette_offset..palette_offset+palette_bytes];
@@ -918,6 +935,39 @@ mod tests{
         let mut pixels=vec![0u8;reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut pixels).unwrap();
         assert_eq!(&pixels[..4],&[255,0,0,0]);
+    }
+    #[test]
+    fn dibv5_16bit_explicit_alpha_mask_preserves_rgba(){
+        // 1x1 16-bit BI_BITFIELDS DIBV5 (ARGB1555) with a_mask=0x8000 and transparent red pixel 0x7c00.
+        let mut dib=vec![0u8;124+4];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&16u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib[40..44].copy_from_slice(&0x7c00u32.to_le_bytes()); // r_mask
+        dib[44..48].copy_from_slice(&0x03e0u32.to_le_bytes()); // g_mask
+        dib[48..52].copy_from_slice(&0x001fu32.to_le_bytes()); // b_mask
+        dib[52..56].copy_from_slice(&0x8000u32.to_le_bytes()); // a_mask
+        dib[124..126].copy_from_slice(&0x7c00u16.to_le_bytes()); // transparent red
+        let png=dib_to_png(&dib).unwrap();
+        let dec=png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader=dec.read_info().unwrap();
+        assert_eq!(reader.info().color_type,png::ColorType::Rgba);
+        let mut pixels=vec![0u8;reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(&pixels[..4],&[255,0,0,0]);
+
+        // Same header with opaque green pixel (0x83e0) -> [0, 255, 0, 255].
+        dib[124..126].copy_from_slice(&0x83e0u16.to_le_bytes());
+        let png=dib_to_png(&dib).unwrap();
+        let dec=png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader=dec.read_info().unwrap();
+        assert_eq!(reader.info().color_type,png::ColorType::Rgba);
+        let mut pixels=vec![0u8;reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(&pixels[..4],&[0,255,0,255]);
     }
     #[test]
     fn dibv5_extended_header_skips_clr_used_palette_and_rejects_overflow(){
