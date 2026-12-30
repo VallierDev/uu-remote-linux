@@ -276,6 +276,22 @@ fn extract_mask(pixel:u32,mask:u32)->u8{
 
 /// Convert a Windows CF_DIB / CF_DIBV5 payload (BITMAPINFOHEADER..V5 + pixels) into PNG bytes.
 pub(crate) fn dib_to_png(data:&[u8])->Result<Vec<u8>,&'static str>{
+    dib_to_png_inner(data,None)
+}
+
+/// Convert a full BMP file (`BITMAPFILEHEADER` + DIB + pixels) into PNG bytes, honoring `bfOffBits`.
+pub(crate) fn bmp_to_png(bmp:&[u8])->Result<Vec<u8>,&'static str>{
+    if bmp.len()<54||bmp.len()>MAX_IMAGE_WIRE+14||&bmp[0..2]!=b"BM"{
+        return Err("invalid BMP header");
+    }
+    let bf_off_bits=le_u32(bmp,10) as usize;
+    if bf_off_bits<54||bf_off_bits>bmp.len(){
+        return Err("invalid BMP pixel offset");
+    }
+    dib_to_png_inner(&bmp[14..],Some(bf_off_bits-14))
+}
+
+fn dib_to_png_inner(data:&[u8],pixel_offset_override:Option<usize>)->Result<Vec<u8>,&'static str>{
     if data.len()<40||data.len()>MAX_IMAGE_WIRE{return Err("invalid DIB size");}
     let bi_size=le_u32(data,0) as usize;
     if bi_size<40||bi_size>data.len(){return Err("invalid DIB header size");}
@@ -319,6 +335,12 @@ pub(crate) fn dib_to_png(data:&[u8])->Result<Vec<u8>,&'static str>{
     if palette_entries>max_palette_entries{return Err("invalid DIB palette");}
     let palette_bytes=palette_entries*4;
     pixel_offset=pixel_offset.checked_add(palette_bytes).ok_or("invalid DIB offset")?;
+    if let Some(explicit_offset)=pixel_offset_override{
+        if explicit_offset<pixel_offset||explicit_offset>data.len(){
+            return Err("invalid BMP pixel offset");
+        }
+        pixel_offset=explicit_offset;
+    }
     let stride=((usize::try_from(width).map_err(|_|"DIB overflow")?*usize::from(bit_count)+31)/32)*4;
     let pixel_bytes=stride.checked_mul(usize::try_from(height).map_err(|_|"DIB overflow")?).ok_or("DIB overflow")?;
     if pixel_offset.checked_add(pixel_bytes).is_none_or(|end|end>data.len()){
@@ -925,5 +947,37 @@ mod tests{
         let mut bad_bpp=dib;
         bad_bpp[14..16].copy_from_slice(&4u16.to_le_bytes());
         assert_eq!(dib_to_png(&bad_bpp),Err("unsupported DIB bit depth"));
+    }
+    #[test]
+    fn bmp_to_png_honors_bf_off_bits_gap_and_rejects_invalid_offsets(){
+        // 1x1 24-bit BMP with 14-byte file header + 40-byte DIB header + 4-byte gap (bfOffBits=58) + red pixel.
+        let mut bmp=vec![0u8;14+40+4+4];
+        let bmp_len=bmp.len() as u32;
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&bmp_len.to_le_bytes());
+        bmp[10..14].copy_from_slice(&58u32.to_le_bytes()); // bfOffBits
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());  // width
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());  // height
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());  // planes
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes()); // bitCount
+        bmp[54..58].copy_from_slice(&[0,0,0,0]);           // 4-byte gap
+        bmp[58..62].copy_from_slice(&[0,0,255,0]);         // BGR red pixel + padding
+        let png=bmp_to_png(&bmp).unwrap();
+        let dec=png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader=dec.read_info().unwrap();
+        let mut pixels=vec![0u8;reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(&pixels[..3],&[255,0,0]);
+
+        // bfOffBits pointing inside header must be rejected.
+        let mut inside=bmp.clone();
+        inside[10..14].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(bmp_to_png(&inside),Err("invalid BMP pixel offset"));
+
+        // bfOffBits beyond EOF must be rejected.
+        let mut past_eof=bmp;
+        past_eof[10..14].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(bmp_to_png(&past_eof),Err("invalid BMP pixel offset"));
     }
 }

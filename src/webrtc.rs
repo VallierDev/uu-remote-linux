@@ -683,10 +683,11 @@ fn deliver_raw_clipboard_transfer(
         }
         return;
     }
+    let generation = crate::clipboard::reserve_generation(&sink);
     tokio::spawn(async move {
         let Ok(_permit) = gate.acquire_owned().await else { return; };
         match tokio::task::spawn_blocking(move || raw.decode()).await {
-            Ok(Ok(item)) => crate::clipboard::deliver_or_hold(&sink, item),
+            Ok(Ok(item)) => { crate::clipboard::deliver_or_hold_if_current(&sink, generation, item); }
             Ok(Err(reason)) => log::warn!("Clipboard image decode rejected: {reason}"),
             Err(_) => log::warn!("Clipboard image decode task failed"),
         }
@@ -1348,7 +1349,7 @@ impl WebRtcSession {
                 let channel_actions = peer_actions.clone();
                 // Bridge sink plus the text that arrived before it existed. One mutex for both, so
                 // publishing the sink and handing the held text over cannot be split by a newer copy.
-                let clipboard_input: Arc<std::sync::Mutex<crate::clipboard::SinkState>> = Arc::new(std::sync::Mutex::new((None, None)));
+                let clipboard_input: Arc<std::sync::Mutex<crate::clipboard::SinkState>> = Arc::new(std::sync::Mutex::new(crate::clipboard::SinkState::default()));
                 let clipboard_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
                 // Case-10 RPC text and the field-17 ClipboardChange stream each need their own
                 // reassembly window; one shared buffer would splice fragments across the two.
@@ -1781,17 +1782,17 @@ impl WebRtcSession {
                                   // One locked transition: inbound text can reach the bridge as soon as
                                   // the sink is visible, so the text held from before the bridge existed
                                   // is handed over in the same step and can never beat a newer copy.
-                                  let (sink, held) = {
+                                  {
                                       let mut state = clipboard_sink.lock().unwrap();
-                                      state.0 = Some(bridge.incoming);
-                                      (state.0.clone(), state.1.take())
-                                  };
-                                  if let (Some(sink), Some(item)) = (sink, held) {
-                                      match &item {
-                                          crate::clipboard_rich::ClipboardItem::Text(t) => log::info!("Held clipboard text applied: bytes={}", t.len()),
-                                          crate::clipboard_rich::ClipboardItem::ImagePng(b) => log::info!("Held clipboard image applied: bytes={}", b.len()),
+                                      state.sink = Some(bridge.incoming);
+                                      let held = state.held.take();
+                                      if let (Some(sink), Some(item)) = (&state.sink, held) {
+                                          match &item {
+                                              crate::clipboard_rich::ClipboardItem::Text(t) => log::info!("Held clipboard text applied: bytes={}", t.len()),
+                                              crate::clipboard_rich::ClipboardItem::ImagePng(b) => log::info!("Held clipboard image applied: bytes={}", b.len()),
+                                          }
+                                          sink.send_replace(Some(item));
                                       }
-                                      sink.send_replace(Some(item));
                                   }
                                   if let Some(bridge) = &mac_portal_bridge {
                                       bridge.send_replace(match screen.portal.clone() {
@@ -1865,7 +1866,7 @@ impl WebRtcSession {
                                           }
                                       }
                                   }
-                                  clipboard_cleanup.lock().unwrap().0=None;
+                                  clipboard_cleanup.lock().unwrap().sink=None;
                                   rich_outgoing.lock().unwrap().set_accept_images(false);
                                   if let Some(bridge) = &mac_portal_bridge {
                                       bridge.send_replace(PortalClipboardState::Unavailable);

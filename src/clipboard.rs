@@ -1,5 +1,5 @@
 //! Session-scoped native clipboard worker (text and Wayland PNG images). No content is logged.
-use crate::clipboard_rich::{dib_to_png, ClipboardItem, MAX_IMAGE_PNG, MAX_IMAGE_WIRE};
+use crate::clipboard_rich::{bmp_to_png, ClipboardItem, MAX_IMAGE_PNG, MAX_IMAGE_WIRE};
 use tokio::sync::watch;
 
 // Keep worst-case UTF-16 plus protobuf framing below webrtc0.10's65535-byte reader.
@@ -12,41 +12,89 @@ pub struct ClipboardBridge {
     pub ready: tokio::sync::oneshot::Receiver<bool>,
 }
 
-/// The inbound sink pair shared by every clipboard receive branch: the bridge sender once
-/// the worker is up, plus the newest item held while it is still starting.
-pub type SinkState = (Option<watch::Sender<Option<ClipboardItem>>>, Option<ClipboardItem>);
+/// The inbound sink state shared by every clipboard receive branch: the bridge sender once
+/// the worker is up, the newest item held while it is still starting, and a monotonic
+/// generation counter so slow background decodes never overwrite a newer clipboard update.
+#[derive(Default)]
+pub struct SinkState {
+    pub sink: Option<watch::Sender<Option<ClipboardItem>>>,
+    pub held: Option<ClipboardItem>,
+    pub generation: u64,
+}
+
+fn deliver_locked(state: &mut SinkState, item: ClipboardItem) {
+    let (kind, len) = match &item {
+        ClipboardItem::Text(t) => ("text", t.len()),
+        ClipboardItem::ImagePng(b) => ("image", b.len()),
+    };
+    match &state.sink {
+        Some(sink) => {
+            log::info!("Native clipboard {kind} received: bytes={len}");
+            sink.send_replace(Some(item));
+        }
+        None => {
+            log::info!("Native clipboard {kind} held for bridge: bytes={len}");
+            state.held = Some(item);
+        }
+    }
+}
+
+/// Reserve a generation token for an inbound item that will be decoded asynchronously.
+pub fn reserve_generation(state: &std::sync::Mutex<SinkState>) -> u64 {
+    let mut state = state.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    state.generation
+}
 
 /// Deliver inbound clipboard content to the bridge, or hold the newest copy under the same lock
 /// so content arriving before the bridge publishes its sink (rich offer answered early, first
 /// desktop copy while the worker starts) is replayed at ready instead of dropped.
 pub fn deliver_or_hold(state: &std::sync::Mutex<SinkState>, item: ClipboardItem) {
-    let (kind, len) = match &item {
-        ClipboardItem::Text(t) => ("text", t.len()),
-        ClipboardItem::ImagePng(b) => ("image", b.len()),
-    };
     let mut state = state.lock().unwrap();
-    match state.0.clone() {
-        Some(sink) => {
-            log::info!("Native clipboard {kind} received: bytes={len}");
-            drop(state);
-            sink.send_replace(Some(item));
-        }
-        None => {
-            log::info!("Native clipboard {kind} held for bridge: bytes={len}");
-            state.1 = Some(item);
-        }
+    state.generation = state.generation.wrapping_add(1);
+    deliver_locked(&mut state, item);
+}
+
+/// Deliver an asynchronously decoded clipboard item only if no newer inbound update has
+/// superseded its reserved generation.
+pub fn deliver_or_hold_if_current(
+    state: &std::sync::Mutex<SinkState>,
+    generation: u64,
+    item: ClipboardItem,
+) -> bool {
+    let mut state = state.lock().unwrap();
+    if state.generation != generation {
+        log::info!("Native clipboard stale decoded item dropped");
+        return false;
     }
+    deliver_locked(&mut state, item);
+    true
 }
 
 #[cfg(test)]
 mod sink_tests {
-    use super::{deliver_or_hold, ClipboardItem, WatchBackoff};
+    use super::{
+        deliver_or_hold, deliver_or_hold_if_current, reserve_generation, ClipboardItem, SinkState,
+        WatchBackoff,
+    };
     use std::time::Duration;
     #[test] fn text_before_the_bridge_is_ready_is_held_and_newest_copy_wins() {
-        let state = std::sync::Mutex::new((None, None));
+        let state = std::sync::Mutex::new(SinkState::default());
         deliver_or_hold(&state, ClipboardItem::Text("older".into()));
         deliver_or_hold(&state, ClipboardItem::Text("newer".into()));
-        assert_eq!(state.lock().unwrap().1, Some(ClipboardItem::Text("newer".into())));
+        assert_eq!(state.lock().unwrap().held, Some(ClipboardItem::Text("newer".into())));
+    }
+    #[test] fn stale_async_decode_does_not_overwrite_newer_sync_update() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let state = std::sync::Mutex::new(SinkState { sink: Some(tx), held: None, generation: 0 });
+        let stale_gen = reserve_generation(&state);
+        deliver_or_hold(&state, ClipboardItem::Text("newer text".into()));
+        assert!(!deliver_or_hold_if_current(&state, stale_gen, ClipboardItem::ImagePng(vec![1, 2, 3])));
+        assert_eq!(*rx.borrow(), Some(ClipboardItem::Text("newer text".into())));
+
+        let current_gen = reserve_generation(&state);
+        assert!(deliver_or_hold_if_current(&state, current_gen, ClipboardItem::ImagePng(vec![4, 5, 6])));
+        assert_eq!(*rx.borrow(), Some(ClipboardItem::ImagePng(vec![4, 5, 6])));
     }
     #[test] fn watch_backoff_disables_after_repeated_fast_exits_and_resets_after_healthy_run() {
         let mut backoff = WatchBackoff::default();
@@ -273,7 +321,7 @@ async fn read_wayland_clipboard() -> WaylandReadOutcome {
                 return WaylandReadOutcome::EmptyOrUnsupported;
             }
             if !child.wait().await.is_ok_and(|s| s.success()) { return WaylandReadOutcome::TransientError; }
-            match tokio::task::spawn_blocking(move || dib_to_png(&bytes[14..])).await {
+            match tokio::task::spawn_blocking(move || bmp_to_png(&bytes)).await {
                 Ok(Ok(png)) => WaylandReadOutcome::Item(ClipboardItem::ImagePng(png)),
                 _ => WaylandReadOutcome::EmptyOrUnsupported,
             }
